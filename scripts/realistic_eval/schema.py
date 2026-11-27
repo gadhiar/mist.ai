@@ -1021,6 +1021,14 @@ def _seal_rule(value: dict, path: str, errors: list[str]) -> None:
         _err(errors, _at(path, "sha256"), "does not match the record's content")
 
 
+def _capture_requests_rule(value: dict, path: str, errors: list[str]) -> None:
+    # A turn the fast path answers never reaches a model (D5), so its capture records the
+    # fast-path intent and no request. Any non-null `stages.fast_path` counts as fired; a
+    # turn the fast path did not take records null there and needs at least one request.
+    if not value["requests"] and value["stages"]["fast_path"] is None:
+        _err(errors, _at(path, "requests"), "needs at least one request unless the fast path fired")
+
+
 CAPTURE = obj(
     {
         "case_id": ID,
@@ -1038,14 +1046,13 @@ CAPTURE = obj(
                 },
                 strict=False,
             ),
-            min_len=1,
         ),
         "tool_surface": any_value,
         "sha256": HEX64,
     },
     _with_schema(REC_CAPTURE),
     strict=False,
-    rules=[_seal_rule],
+    rules=[_capture_requests_rule, _seal_rule],
 )
 
 NULLABLE_NUMBER = nullable(is_number)

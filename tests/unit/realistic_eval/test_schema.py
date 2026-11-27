@@ -679,6 +679,24 @@ def test_capture_seal_must_match_its_content():
     assert any(e.startswith("sha256:") for e in errors)
 
 
+def test_fast_path_capture_may_hold_no_llm_request():
+    """A fast-path turn never reaches a model, so its capture records the intent and no request."""
+    capture = _capture()
+    capture["stages"] = {"fast_path": "clock.now", "routed": None, "policy": None}
+    capture["requests"] = []
+
+    assert schema.validate(schema.REC_CAPTURE, schema.seal(capture)) == []
+
+
+def test_capture_without_a_fast_path_needs_an_llm_request():
+    capture = _capture()
+    capture["requests"] = []
+
+    errors = schema.validate(schema.REC_CAPTURE, schema.seal(capture))
+
+    assert [e for e in errors if e.startswith("requests:")], errors
+
+
 def test_seal_ignores_the_previous_seal():
     capture = _capture()
 
