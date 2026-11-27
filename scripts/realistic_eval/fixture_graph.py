@@ -70,6 +70,7 @@ class ConceptEmbedder:
         self._hashed_from = len(names)
 
     def generate_embedding(self, text: str) -> list[float]:
+        """Embed `text` as the class docstring describes."""
         vector = [0.0] * self.dimension
         span = self.dimension - self._hashed_from - 1
         for token in _TOKEN.findall(text.lower()):
@@ -84,6 +85,7 @@ class ConceptEmbedder:
         return [value / norm for value in vector]
 
     def generate_embeddings(self, texts: list[str]) -> list[list[float]]:
+        """Embed each text in order."""
         return [self.generate_embedding(text) for text in texts]
 
 
@@ -152,7 +154,7 @@ class FixtureGraphStore(GraphStore):
         """Do nothing: the persona comes from the export, not from a seeded node."""
 
     def get_mist_identity_context(self) -> dict:
-        """Return the persona export, which is `get_mist_identity_context()`'s own output."""
+        """Return the persona export, which is the live graph's own identity context."""
         return {
             "identity": dict(self._persona.get("identity", {})),
             "traits": [dict(row) for row in self._persona.get("traits", [])],
@@ -253,18 +255,23 @@ class EmptyVectorStore:
     """A `VectorStoreProvider` with no documents, so the factory builds no LanceDB store."""
 
     def store_chunks(self, chunks: list) -> list[str]:
+        """Store nothing; no ids."""
         return []
 
     def search(
         self, query_embedding: list[float], limit: int = 10, filters: dict | None = None
     ) -> list:
+        """Find nothing."""
         return []
 
     def delete_by_source(self, source_id: str) -> int:
+        """Delete nothing."""
         return 0
 
     def get_chunk(self, chunk_id: str) -> None:
+        """Hold no chunk."""
         return None
 
     def count(self) -> int:
+        """Hold no chunks."""
         return 0

@@ -110,6 +110,7 @@ class FixtureClock:
         self._now = _aware_utc(now)
 
     def now(self) -> datetime:
+        """The case's instant, unless `set` moved it."""
         return self._now
 
     def set(self, now: datetime) -> None:
@@ -117,6 +118,7 @@ class FixtureClock:
         self._now = _aware_utc(now)
 
     async def sleep(self, seconds: float) -> None:
+        """Wait until cancelled, whatever `seconds` says."""
         await asyncio.Event().wait()
 
 
@@ -191,6 +193,7 @@ class FixtureLightsProvider:
         return copy.deepcopy(self._home)
 
     def live_context(self) -> str:
+        """The home as it stands, as `GetLiveContext` text."""
         return home_live_context(self._home)
 
     async def start(self) -> None:
@@ -200,25 +203,31 @@ class FixtureLightsProvider:
         """Stop nothing: the home is in memory."""
 
     def status(self) -> CapabilityStatus:
+        """Always available: the home is in memory."""
         return CapabilityStatus(
             name="lights", state="available", reason=None, checked_at=self._clock.now()
         )
 
     def catalog(self) -> LightCatalog:
+        """The lights catalog parsed from the current home."""
         return parse_live_context(self.live_context())
 
     def resolve(self, target: str) -> LightTarget | None:
+        """Resolve a spoken target against the current catalog."""
         return self.catalog().resolve(target)
 
     def provider_tools(self) -> tuple[str, ...]:
+        """The tools a connected Home Assistant server lists."""
         return PROVIDER_TOOLS
 
     async def power(self, target: LightTarget, on: bool) -> None:
+        """Record the call and switch every covered light."""
         self.calls.append(LightsCall("power", target.kind, target.value, on=on))
         for entity in self._covered(target):
             entity["state"] = "on" if on else "off"
 
     async def adjust(self, target: LightTarget, adjustment: LightAdjustment) -> None:
+        """Record the call, turn every covered light on and apply the settings."""
         settings = {
             name: value
             for name, value in (
@@ -234,6 +243,7 @@ class FixtureLightsProvider:
             entity["attributes"] = {**entity.get("attributes", {}), **settings}
 
     async def read_status(self, target: LightTarget | None) -> StatusReading:
+        """Record the call and read the home, truncated as Home Assistant's reading is."""
         self.calls.append(
             LightsCall("status", target.kind if target else "all", target.value if target else "")
         )
@@ -260,6 +270,7 @@ class RecordingEventSink:
         self.payloads: list[dict[str, object]] = []
 
     def emit(self, payload: dict[str, object]) -> None:
+        """Keep a copy of the payload."""
         self.payloads.append(dict(payload))
 
 
@@ -304,6 +315,7 @@ class FixtureWorld:
     _db: CapabilitiesDb = field(repr=False)
 
     def capability(self, name: str) -> Capability:
+        """The attached capability called `name`; KeyError if the case does not enable it."""
         for capability in self.capabilities:
             if capability.name == name:
                 return capability
@@ -446,7 +458,9 @@ async def _seed(world: FixtureWorld, case: Mapping) -> None:
     now = world.clock.now()
     for alarm in state.get("alarms", ()):
         if alarm["state"] != "scheduled":
-            raise FixtureWorldError(f"alarm {alarm['alarm_id']}: cannot seed state {alarm['state']}")
+            raise FixtureWorldError(
+                f"alarm {alarm['alarm_id']}: cannot seed state {alarm['state']}"
+            )
         args = SetArgs(
             time=alarm["time"],
             day=alarm.get("day"),
@@ -457,7 +471,9 @@ async def _seed(world: FixtureWorld, case: Mapping) -> None:
         await _seed_call(world, "alarms", ALARMS_SET, args, alarm["alarm_id"])
     for timer in state.get("timers", ()):
         if timer["state"] != "running":
-            raise FixtureWorldError(f"timer {timer['timer_id']}: cannot seed state {timer['state']}")
+            raise FixtureWorldError(
+                f"timer {timer['timer_id']}: cannot seed state {timer['state']}"
+            )
         elapsed = timer["duration_s"] - timer["remaining_s"]
         if elapsed < 0:
             raise FixtureWorldError(f"timer {timer['timer_id']}: remaining_s exceeds duration_s")
