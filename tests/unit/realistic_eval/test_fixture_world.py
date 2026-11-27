@@ -22,7 +22,6 @@ from scripts.realistic_eval.fixture_world import (
 )
 
 
-
 def _case(synthetic_cases: list[dict], case_id: str) -> dict:
     return copy.deepcopy(next(case for case in synthetic_cases if case["case_id"] == case_id))
 
@@ -103,10 +102,20 @@ async def test_seeded_alarm_and_timers_are_listed_by_the_capabilities(synthetic_
     case = _case(synthetic_cases, "F1-g01.r1")
     state = case["state"]
     state["timers"] = [
-        {"timer_id": "timer-rice", "label": "rice", "duration_s": 1080, "remaining_s": 600,
-         "state": "running"},
-        {"timer_id": "timer-tea", "label": "tea", "duration_s": 240, "remaining_s": 95,
-         "state": "running"},
+        {
+            "timer_id": "timer-rice",
+            "label": "rice",
+            "duration_s": 1080,
+            "remaining_s": 600,
+            "state": "running",
+        },
+        {
+            "timer_id": "timer-tea",
+            "label": "tea",
+            "duration_s": 240,
+            "remaining_s": 95,
+            "state": "running",
+        },
     ]
     assert state["alarms"]
     world = await _world(case, tmp_path)
@@ -202,6 +211,18 @@ async def test_tool_surface_matches_the_factory_host(synthetic_cases, tmp_path, 
             row.pop("refined_schema")
         assert world_surface == factory_surface
         assert [c.name for c in world.capabilities] == [c.name for c in build.capabilities]
+        # The router decides alike: same capabilities, reasons and drops per utterance.
+        for utterance in (
+            "dim the kitchen lights",
+            "set a timer for ten minutes for the rice",
+            "wake me up at seven tomorrow",
+            "what time is it",
+            "tell me about the lake trip",
+        ):
+            ours = world.host.plan_turn("parity", utterance, [])
+            theirs = build.host.plan_turn("parity", utterance, [])
+            assert ours.route == theirs.route, utterance
+            assert ours.offered == theirs.offered, utterance
     finally:
         await world.close()
         await build.host.stop()
