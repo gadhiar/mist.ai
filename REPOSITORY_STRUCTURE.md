@@ -85,6 +85,10 @@ Python backend repository. Frontend is in a separate repo at `./mist-frontend/` 
   - `speech_bench.py` - Speech suites CLI: runs 1 to 9 and the report; it also designs voices
   - `speech/` - The speech suites (`tts`, `cache`, `stt`, `turn`, `fit`, `lowtier`, `chain`, `game-session`, `listen-pack`, `voice-design`, `report`), their committed inputs, and `report.py`, which writes `numbers.json` and `REPORT.md`
   - `speech/probes/` - The engine code the speech-bench containers run (synthesis, recognition, end of turn, the load generator)
+- `realistic_eval/` - The realistic diagnostic eval of MIST's turn requests; `scripts/realistic_eval/README.md` holds the layout, commands and exit codes. Authored content and results live in a data home outside the repository
+  - Built (T1): `schema.py` (the 12 record kinds, the F1-F14 taxonomy, mixes and floors, canonical JSON and hashing), `check.py` (standard-library checker for staged content: schema, 8-word overlap guard, floors, persona sample lines), `life.py` (imports the reviewed life-fact sheet), `provenance.py` (refuses diagnostic records as training data), `splits.py` (dev/test split by group per family and the 120-group subset), `manifest.py` (per-case hashes and counts)
+  - Planned: `render.py`, `fixture_world.py`, `fixture_graph.py`, `dispatch.py`, `capture.py` (T2: render and freeze turn requests); `oracles.py` (T3: oracle and null transforms); `arms/__init__.py`, `arms/llama_arm.py`, `loop.py`, `run.py`, `arms.example.json` (T4: llama-server arms); `cc/__init__.py`, `cc/__main__.py`, `cc/prepare.py`, `cc/parse.py`, `cc/names.py`, `mcp_stub.py`, `usage.py` (T5: Claude Code arm); `cc_run.py`, `cc_probe.py` (T6: host runner and probes); `e2e.py` (T7: end-to-end driver); `grade.py`, `contract.py`, `markers.py` (T8: graders); `judge.py`, `rubric.py` (T9: judge); `attribute.py`, `report.py` (T10: attribution and report); `home_template.jinja`, `home.py`, `export_tools.py`, `gold.py`, `expand.py` (T11: home import, tool export, gold calls, expansion)
+  - Deferred, not built: `arms/claude_api.py`, `arms/translate.py`, `requirements-host.txt` (T17: optional API replay arm)
 
 ### Container builds (`docker/`)
 - `backend/` - The `mist-backend` Dockerfile
@@ -541,6 +545,7 @@ Frontend lives in a separate repo at `./mist-frontend/`. See that repo's contrib
 - **Eval harness:** `scripts/eval_harness/` runs V1-V8 gauntlets; reports in `data/ingest/`
 - **Room device firmware:** `tests/unit/firmware/` (the configs, `build.py` and the README in `test_configs.py`; `mist_core` compiled and run on the host from `cpp/` by `test_core.py`)
 - **Memory read path:** `tests/unit/memory/` (fakes in `tests/fakes/memory_fakes.py`); `tests/fixtures/memory_recall/` holds the synthetic recall fixture (facts, conversations, episodes, vault notes, corrections, probes) that `scripts/eval_harness/memory_recall.py` scores
+- **Realistic eval:** `tests/unit/realistic_eval/`; `fixtures/` holds synthetic groups, cases and a persona spec covering F1-F14 in both registers, invented names only
 
 ---
 
