@@ -18,7 +18,9 @@ capabilities run on the code's default settings over the case's `state.capabilit
 Production's daily instance, as of 2026-11-27, sets no `MIST_CAPABILITY_POLICY_FILE`, no
 `MIST_CAPABILITIES`, no lights default target and no alarm or ring overrides, so it runs on
 the same defaults, and a lights act the policy holds for confirmation is held as production
-holds it.
+holds it. That instance builds clock, alarms, timers and lights and no music: an unset
+`MIST_CAPABILITIES` names all five, but the factory builds music only when a Spotify client id
+is set, and none is. That is why the schema's `daily` profile leaves music out.
 
 Output is counts only: no case text, no prompt text. Exit 0 when every case is captured, 2
 on a bad argument or a case file that does not read or validate (nothing is rendered), and
