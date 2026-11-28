@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+from datetime import datetime
 
 import pytest
 
+from backend.event_store.models import ConversationTurnEvent
 from backend.extraction_backlog import admin
-from backend.extraction_contract.models import ErrorCode
+from backend.extraction_backlog.turn_actions import turn_actions
+from backend.extraction_contract.models import ErrorCode, TurnAction
 from backend.knowledge.extraction_cache import (
     OUTCOME_EXTRACTED,
     OUTCOME_SKIPPED,
@@ -802,6 +805,88 @@ class TestEpochAndContract:
         await wait_until(lambda: dispatcher.snapshot().backlog_depth == 0)
 
         assert len(world.service.received) == 1
+
+
+def _log_turn_with_tool_calls(world, ts, *, turn_index: int, utterance: str, tool_calls):
+    if world.event_store.get_session("s1") is None:
+        world.event_store.start_session("s1", input_modality="text")
+    return world.event_store.append_turn(
+        ConversationTurnEvent(
+            session_id="s1",
+            turn_index=turn_index,
+            timestamp=datetime.fromisoformat(ts(turn_index)),
+            user_utterance=utterance,
+            system_response="Done.",
+            ontology_version=ONTOLOGY_VERSION,
+            tool_calls=tool_calls,
+        )
+    )
+
+
+class TestTurnActions:
+    """Every request carries `turn_actions` of its stored turn row's `tool_calls`."""
+
+    @pytest.mark.asyncio
+    async def test_the_request_carries_the_rows_capability_actions(self, backlog_world, ts):
+        # Arrange
+        world = backlog_world
+        tool_calls = [
+            {"name": "search_memory", "args": {"query": "standup"}, "kind": "knowledge"},
+            {
+                "name": "alarms.set",
+                "args": {"time": "6:15"},
+                "kind": "capability",
+                "actions": [
+                    {
+                        "tool": "alarms.set",
+                        "capability": "alarms",
+                        "status": "ok",
+                        "args": "set an alarm for 6:15 am on weekdays",
+                    },
+                    {
+                        "tool": "timers.start",
+                        "capability": "timers",
+                        "status": "invalid_args",
+                        "args": '{"minutes":"ten-ish"}',
+                    },
+                ],
+            },
+        ]
+        event_id = _log_turn_with_tool_calls(
+            world,
+            ts,
+            turn_index=0,
+            utterance="I start work at seven on weekdays now",
+            tool_calls=tool_calls,
+        )
+        dispatcher = world.build_dispatcher()
+
+        # Act
+        await dispatcher.start()
+        assert await dispatcher.drain(timeout=5.0)
+
+        # Assert
+        (request,) = world.service.received
+        assert request.event_id == event_id
+        assert request.actions == turn_actions(tool_calls)
+        assert request.actions == [
+            TurnAction(
+                tool="alarms.set", arguments="set an alarm for 6:15 am on weekdays", status="ok"
+            ),
+            TurnAction(tool="timers.start", arguments="", status="invalid_args"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_row_with_no_tool_calls_sends_no_actions(self, backlog_world, ts):
+        world = backlog_world
+        world.log_turn(session_id="s1", turn_index=0, timestamp=ts(0), utterance="I use rust daily")
+        dispatcher = world.build_dispatcher()
+
+        await dispatcher.start()
+        assert await dispatcher.drain(timeout=5.0)
+
+        (request,) = world.service.received
+        assert request.actions == []
 
 
 class TestFirstActivation:
