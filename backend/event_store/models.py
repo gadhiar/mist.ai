@@ -8,6 +8,7 @@ tool_calls, llm_parameters) are JSON-serialized for storage.
 
 import json
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -277,4 +278,53 @@ class ConversationTurnEvent:
             generated_response=row.get("generated_response"),
             turn_modality=row.get("turn_modality"),
             answered_by=row.get("answered_by"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SessionSpan:
+    """When one logged session ran, and what its note's path is derived from.
+
+    The memory read path picks the sessions a phrase such as "yesterday" names by these
+    times, which the event store holds exactly, and finds each session's vault note by the
+    path derivation startup catch-up already relies on.
+
+    Attributes:
+        session_id: The session id, which is also the chat layer's.
+        started: Its first turn's time, aware UTC.
+        ended: `ended_at` once the session is ended, else its last turn's time, aware UTC.
+            Only `clear_session` ends a session, so most sessions have no `ended_at`.
+        first_utterance: The user's words in the lowest `turn_index` turn.
+        first_day: `str(timestamp)[:10]` of that turn's stored row, the UTC day catch-up
+            passes to the note path derivation (`session_catchup.py`), so a path derived from
+            it is the path the note was written under.
+    """
+
+    session_id: str
+    started: datetime
+    ended: datetime
+    first_utterance: str
+    first_day: str
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> "SessionSpan":
+        """Build a span from one row of `EventStore`'s span query.
+
+        The row has `session_id`, `started`, `ended`, `first_utterance` and `first_stamp`, the
+        first logged turn's stored timestamp. A stored time with no offset is read as UTC, the
+        zone every writer stores in.
+        """
+
+        def utc(value: str) -> datetime:
+            parsed = datetime.fromisoformat(value)
+            if parsed.tzinfo is None:
+                return parsed.replace(tzinfo=UTC)
+            return parsed.astimezone(UTC)
+
+        return cls(
+            session_id=row["session_id"],
+            started=utc(row["started"]),
+            ended=utc(row["ended"]),
+            first_utterance=row["first_utterance"],
+            first_day=str(row["first_stamp"])[:10],
         )
