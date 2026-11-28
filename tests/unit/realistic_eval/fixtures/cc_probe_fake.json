@@ -1,0 +1,33 @@
+{
+  "schema": "cc-probe/1",
+  "claude_version": "0.0.0-fake (Claude Code)",
+  "flags": ["-p", "--tools", "", "--strict-mcp-config", "--setting-sources", ""],
+  "arm_flags": ["--allowedTools", "mcp__mist__*", "--permission-prompts", "none", "--max-turns", "8"],
+  "judge_flags": ["--max-turns", "1"],
+  "output_flags": {
+    "stream-json": ["--output-format", "stream-json", "--verbose"],
+    "json": ["--output-format", "json"]
+  },
+  "run_options": {
+    "model": ["--model", "{}"],
+    "effort": ["--effort", "{}"],
+    "system_file": ["--system-prompt-file", "{}"],
+    "mcp_config": ["--mcp-config", "{}"],
+    "settings": ["--settings", "{}"],
+    "json_schema": ["--json-schema", "{}"],
+    "native_history": ["--resume", "{}", "--fork-session"]
+  },
+  "env": {
+    "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+    "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",
+    "ENABLE_TOOL_SEARCH": "false"
+  },
+  "fallbacks": {"isolation": "setting-sources", "judge_output": "stream-json", "history": "embedded"},
+  "history_mode": "embedded",
+  "judge_output_format": "stream-json",
+  "cache_write_lifetime": "5m",
+  "probes": {
+    "fixture": {"verdict": "fake", "counts": {}, "booleans": {"fake_cli": true}}
+  }
+}
