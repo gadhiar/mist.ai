@@ -19,6 +19,7 @@ from backend.capabilities.lights.capability import (
     KNOWN_TARGETS_NAMED,
     LightAdjustment,
     LightsCapability,
+    LightsChange,
     StatusReading,
 )
 from backend.capabilities.lights.catalog import (
@@ -85,6 +86,8 @@ class StubProvider:
         self.tool_names: tuple[str, ...] = ("HassTurnOff", "HassTurnOn")
         self.loaded = True
         self.misses = 0
+        # What power and adjust report for the "all lights" target.
+        self.change: LightsChange | None = None
         self.started = False
         self.stopped = False
 
@@ -113,13 +116,15 @@ class StubProvider:
     def provider_tools(self) -> tuple[str, ...]:
         return self.tool_names
 
-    async def power(self, target: LightTarget, on: bool) -> None:
+    async def power(self, target: LightTarget, on: bool) -> LightsChange | None:
         self.calls.append(("power", target, on))
         self._raise()
+        return self.change if target.kind == "all" else None
 
-    async def adjust(self, target: LightTarget, adjustment: LightAdjustment) -> None:
+    async def adjust(self, target: LightTarget, adjustment: LightAdjustment) -> LightsChange | None:
         self.calls.append(("adjust", target, adjustment))
         self._raise()
+        return self.change if target.kind == "all" else None
 
     async def read_status(self, target: LightTarget | None) -> StatusReading:
         self.calls.append(("status", target, None))
@@ -296,7 +301,8 @@ class TestRefinement:
             assert "enum" not in target
             assert target["type"] == "string"
             assert target["description"] == (
-                'Known targets: "Attic", "Attic Light", "Desk Strip", "Kitchen", "Kitchen Light".'
+                'Known targets: "all lights", "Attic", "Attic Light", "Desk Strip", "Kitchen",'
+                ' "Kitchen Light".'
             )
 
     def test_the_rest_of_the_schema_is_left_as_it_was(self):
@@ -319,9 +325,10 @@ class TestRefinement:
         listed = re.findall(r'"([^"]+)"', description)
 
         assert more is not None
-        assert listed
-        assert listed == list(catalog.targets()[: len(listed)])
-        assert len(listed) + int(more.group(1)) == 200
+        assert listed[0] == "all lights"
+        assert listed == list(catalog.described_targets()[: len(listed)])
+        # The 200 lights and "all lights".
+        assert len(listed) + int(more.group(1)) == 201
         assert _added_tokens(capability) <= capability.refine_allowance_tokens
         assert {_target(capability, tool)["description"] for tool in TARGET_TOOLS} == {description}
 
@@ -356,8 +363,8 @@ class TestRefinement:
         provider.catalog_value = _catalog("Study")
         second = _target(capability)["description"]
 
-        assert first == 'Known targets: "Kitchen", "Kitchen Light".'
-        assert second == 'Known targets: "Study", "Study Light".'
+        assert first == 'Known targets: "all lights", "Kitchen", "Kitchen Light".'
+        assert second == 'Known targets: "all lights", "Study", "Study Light".'
 
     def test_the_decode_grammar_still_sees_a_free_string(self):
         capability = _capability()
@@ -647,6 +654,77 @@ class TestAdjust:
         assert is_brief_sentence(outcome.summary)
 
 
+ALL = LightTarget(kind="all", value="all lights")
+THREE = ("Bedroom Light", "Kitchen Light", "Living Room Light")
+
+
+class TestAllLights:
+    @pytest.mark.asyncio
+    async def test_every_light_changed_is_ok_and_names_them(self):
+        provider = StubProvider()
+        provider.change = LightsChange(changed=THREE, unchanged=())
+
+        outcome = await _invoke(_capability(provider), POWER, target="all lights", on=False)
+
+        assert (outcome.status, outcome.summary) == ("ok", "All lights off.")
+        assert outcome.data == {"target": "all lights", "on": False, "changed": list(THREE)}
+        assert provider.calls == [("power", ALL, False)]
+
+    @pytest.mark.asyncio
+    async def test_a_partial_change_names_what_changed_and_what_did_not(self):
+        provider = StubProvider()
+        provider.change = LightsChange(
+            changed=THREE[:2], unchanged=THREE[2:], reason="Living Room Light: unreachable"
+        )
+
+        outcome = await _invoke(_capability(provider), POWER, target="every light", on=True)
+
+        assert outcome.status == "error"
+        assert outcome.summary == "2 of 3 lights turned on; Living Room Light did not."
+        assert outcome.reason == "2 of 3 lights turned on; Living Room Light did not"
+        assert outcome.data == {
+            "target": "all lights",
+            "on": True,
+            "changed": list(THREE[:2]),
+            "unchanged": list(THREE[2:]),
+            "errors": "Living Room Light: unreachable",
+        }
+
+    @pytest.mark.asyncio
+    async def test_no_light_changed_is_an_error_with_the_reason(self):
+        provider = StubProvider()
+        provider.change = LightsChange(changed=(), unchanged=THREE, reason="all refused")
+
+        outcome = await _invoke(_capability(provider), ADJUST, target="all", brightness_pct=30)
+
+        assert (outcome.status, outcome.summary, outcome.reason) == (
+            "error",
+            "None of the 3 lights changed.",
+            "all refused",
+        )
+        assert outcome.data["unchanged"] == list(THREE)
+
+    @pytest.mark.asyncio
+    async def test_all_lights_adjust_reads_naturally(self):
+        provider = StubProvider()
+        provider.change = LightsChange(changed=THREE, unchanged=())
+
+        outcome = await _invoke(
+            _capability(provider), ADJUST, target="all lights", brightness_pct=30
+        )
+
+        assert outcome.summary == "All lights set to 30 percent."
+        assert is_brief_sentence(outcome.summary)
+
+    @pytest.mark.asyncio
+    async def test_a_target_ending_in_a_light_word_reads_naturally_when_dimmed(self):
+        capability = _capability(StubProvider(_catalog(names=("Desk Lamp",))))
+
+        outcome = await _invoke(capability, ADJUST, target="desk lamp", brightness_pct=40)
+
+        assert outcome.summary == "Desk Lamp set to 40 percent."
+
+
 class TestStatusRead:
     @pytest.mark.asyncio
     async def test_status_renders_the_read_template_with_data(self):
@@ -808,6 +886,19 @@ class TestOverHomeAssistant:
             assert outcome.status == "invalid_args"
             assert "Bedroom Lamp" in outcome.summary
             assert self._calls_to(server, TURN_ON) == []
+        finally:
+            await capability.stop()
+
+    @pytest.mark.asyncio
+    async def test_all_lights_reaches_home_assistant_as_the_light_domain(self):
+        server = FakeHomeAssistant()
+        capability, _ = await self._connected(server)
+        try:
+            outcome = await _invoke(capability, POWER, target="all lights", on=True)
+
+            assert (outcome.status, outcome.summary) == ("ok", "All lights on.")
+            assert outcome.data["changed"] == ["Bedroom Lamp"]
+            assert self._calls_to(server, TURN_ON) == [{"domain": ["light"]}]
         finally:
             await capability.stop()
 

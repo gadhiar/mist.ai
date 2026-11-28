@@ -5,7 +5,13 @@ from __future__ import annotations
 import pytest
 
 from backend.capabilities.home_registry import HomeEntity, HomeSnapshot
-from backend.capabilities.lights.catalog import EMPTY_CATALOG, LightCatalog, LightTarget
+from backend.capabilities.lights.catalog import (
+    ALL_LIGHTS,
+    EMPTY_CATALOG,
+    LightCatalog,
+    LightTarget,
+    all_lights,
+)
 from tests.unit.capabilities.fakes import DEFAULT_START
 
 
@@ -84,6 +90,40 @@ class TestCatalog:
         assert EMPTY_CATALOG.is_empty
         assert not CATALOG.is_empty
         assert EMPTY_CATALOG.resolve("bedroom") is None
+
+
+class TestAllLights:
+    @pytest.mark.parametrize("said", ["all lights", "All the lights", "every light", "all"])
+    def test_the_all_lights_phrases_resolve_to_every_light(self, said):
+        assert CATALOG.resolve(said) == LightTarget(kind="all", value=ALL_LIGHTS)
+        assert all_lights(said) == LightTarget(kind="all", value="all lights")
+
+    def test_a_light_named_like_the_phrase_wins(self):
+        catalog = LightCatalog(lights=(_light("All"),))
+
+        assert catalog.resolve("all") == LightTarget(kind="name", value="All")
+
+    def test_other_words_are_not_the_all_lights_target(self):
+        assert all_lights("all bedroom lights") is None
+        assert all_lights("lights") is None
+
+    def test_the_all_lights_target_covers_every_light(self):
+        assert CATALOG.lights_for(LightTarget(kind="all", value=ALL_LIGHTS)) == CATALOG.lights
+
+    def test_described_targets_add_all_lights_sorted_and_targets_stay_as_they_were(self):
+        assert CATALOG.described_targets() == (
+            "all lights",
+            "Bedroom",
+            "Bedroom Lamp",
+            "Big Light",
+            "Ceiling Light",
+            "Desk Strip",
+            "Kitchen",
+            "Living Room",
+            "Sofa Lamp",
+        )
+        assert ALL_LIGHTS not in CATALOG.targets()
+        assert EMPTY_CATALOG.described_targets() == ()
 
 
 class TestMatchingKey:

@@ -45,8 +45,14 @@ from ..contracts import CapabilityState, CapabilityStatus
 from ..home_registry import HomeEntity, HomeRegistry, live_context_body
 from ..mcp.connection import McpConnection
 from ..mcp.transport import McpToolResult
-from .capability import LightAdjustment, StatusReading
-from .catalog import EMPTY_CATALOG, LIGHT_LIST_NOT_LOADED, LightCatalog, LightTarget
+from .capability import LightAdjustment, LightsChange, StatusReading
+from .catalog import (
+    EMPTY_CATALOG,
+    LIGHT_LIST_NOT_LOADED,
+    LightCatalog,
+    LightTarget,
+    all_lights,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +66,8 @@ STATUS_TEXT_MAX_CHARS = 1500
 """The most of a status tool's text that reaches the model."""
 
 _POLL_S = 1.0
+# The failures of one light's call in the all-lights fallback, which mark that light unchanged.
+_LIGHT_FAILURES = (CapabilityInvocationError, CapabilityUnavailableError, McpTransportError)
 _NAME = "lights"
 _DOMAIN = ["light"]
 
@@ -240,7 +248,7 @@ class HomeAssistantLightsProvider:
         if _resolve(LIVE_CONTEXT, self._listed()) is not None:
             self._registry.note_miss()
             raise CapabilityUnavailableError(LIGHT_LIST_NOT_LOADED)
-        return LightTarget(kind="name", value=" ".join(target.split()))
+        return all_lights(target) or LightTarget(kind="name", value=" ".join(target.split()))
 
     def note_miss(self) -> None:
         """Ask the registry for a read because a target matched nothing."""
@@ -254,11 +262,11 @@ class HomeAssistantLightsProvider:
 
     # -- Calls -----------------------------------------------------------------------------
 
-    async def power(self, target: LightTarget, on: bool) -> None:
+    async def power(self, target: LightTarget, on: bool) -> LightsChange | None:
         """Call `HassTurnOn` or `HassTurnOff` for the target's lights.
 
         The tool is resolved first, so a missing one gives the same reason as `status` rather
-        than Home Assistant's unknown-tool error.
+        than Home Assistant's unknown-tool error. The all-lights target is `_act`'s.
 
         Raises:
             CapabilityUnavailableError: The connection is down, with its reason; or Home
@@ -269,9 +277,9 @@ class HomeAssistantLightsProvider:
         # "lacks HassTurnOn" would hide.
         if self._connection.state().state == "available":
             tool = self._require(tool)
-        await self._call(tool, _target_slots(target))
+        return await self._act(tool, target, {})
 
-    async def adjust(self, target: LightTarget, adjustment: LightAdjustment) -> None:
+    async def adjust(self, target: LightTarget, adjustment: LightAdjustment) -> LightsChange | None:
         """Call `HassLightSet` with the settings given.
 
         Raises:
@@ -279,15 +287,79 @@ class HomeAssistantLightsProvider:
                 it more than once.
         """
         tool = self._require(LIGHT_SET)
-        slots = _target_slots(target)
-        for slot, value in (
-            ("brightness", adjustment.brightness_pct),
-            ("color", adjustment.color),
-            ("temperature", adjustment.kelvin),
-        ):
-            if value is not None:
-                slots[slot] = value
-        await self._call(tool, slots)
+        settings = {
+            slot: value
+            for slot, value in (
+                ("brightness", adjustment.brightness_pct),
+                ("color", adjustment.color),
+                ("temperature", adjustment.kelvin),
+            )
+            if value is not None
+        }
+        return await self._act(tool, target, settings)
+
+    async def _act(
+        self, tool: str, target: LightTarget, settings: Mapping[str, object]
+    ) -> LightsChange | None:
+        """Call `tool` on the target; for all lights, say which lights changed.
+
+        All lights go as the light domain alone, one call. If Home Assistant refuses that, the
+        call is made once per light of the registry's snapshot by name, so a light with no area
+        is not missed; the calls run concurrently, so many lights still finish inside the
+        host's invoke bound.
+
+        Raises:
+            CapabilityInvocationError: Home Assistant refused a name or area call, or refused
+                the domain call while no light list is known.
+        """
+        slots = {**_target_slots(target), **settings}
+        if target.kind != "all":
+            await self._call(tool, slots)
+            return None
+        names = _light_names(self.catalog())
+        try:
+            await self._call(tool, slots)
+        except CapabilityInvocationError as exc:
+            if not names:
+                raise
+            logger.info(
+                "Home Assistant refused %s for the light domain (%s); calling %d lights by name",
+                tool,
+                exc,
+                len(names),
+            )
+            return await self._each_light(tool, names, settings)
+        return LightsChange(changed=names, unchanged=())
+
+    async def _each_light(
+        self, tool: str, names: tuple[str, ...], settings: Mapping[str, object]
+    ) -> LightsChange:
+        """Call `tool` once per light name, concurrently, and sort the lights by the answers.
+
+        A failure `_call` raises for one light marks that light unchanged; anything else is a
+        bug and propagates.
+        """
+        results = await asyncio.gather(
+            *(
+                self._call(tool, {"name": name, "domain": list(_DOMAIN), **settings})
+                for name in names
+            ),
+            return_exceptions=True,
+        )
+        changed: list[str] = []
+        unchanged: list[str] = []
+        reasons: list[str] = []
+        for name, result in zip(names, results, strict=True):
+            if isinstance(result, _LIGHT_FAILURES):
+                unchanged.append(name)
+                reasons.append(f"{name}: {str(result) or type(result).__name__}")
+            elif isinstance(result, BaseException):
+                raise result
+            else:
+                changed.append(name)
+        return LightsChange(
+            changed=tuple(changed), unchanged=tuple(unchanged), reason="; ".join(reasons) or None
+        )
 
     async def read_status(self, target: LightTarget | None) -> StatusReading:
         """Read `GetLiveContext`, handing its text to the registry, or else `HassGetState`.
@@ -422,7 +494,17 @@ def _unresolved_reason(tools: Sequence[str], listed: frozenset[str]) -> str:
 
 
 def _target_slots(target: LightTarget) -> dict[str, object]:
+    if target.kind == "all":
+        return {"domain": list(_DOMAIN)}
     return {target.kind: target.value, "domain": list(_DOMAIN)}
+
+
+def _light_names(catalog: LightCatalog) -> tuple[str, ...]:
+    """Return each light's first name, in snapshot order, without case duplicates."""
+    seen: dict[str, str] = {}
+    for light in catalog.lights:
+        seen.setdefault(light.names[0].casefold(), light.names[0])
+    return tuple(seen.values())
 
 
 def _reading(text: str, lights: tuple[HomeEntity, ...] | None) -> StatusReading:

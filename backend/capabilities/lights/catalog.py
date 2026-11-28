@@ -25,6 +25,12 @@ LIGHT_DOMAIN = "light"
 LIGHT_LIST_NOT_LOADED = "the light list has not loaded yet"
 """Why a call is `unavailable` while Home Assistant lists `GetLiveContext` and no read answered."""
 
+ALL_LIGHTS = "all lights"
+"""The target that acts on every light at once, sent to Home Assistant as the light domain."""
+
+# The ways of saying the all-lights target, already in `_key` form.
+_ALL_LIGHTS_KEYS = frozenset({"all lights", "all the lights", "all light", "all", "every light"})
+
 # The ASCII apostrophe, the left and right single quotation marks and the modifier apostrophe.
 _APOSTROPHES = re.compile("['‘’ʼ]")
 _PUNCTUATION = re.compile(r"[^\w\s]")
@@ -64,14 +70,15 @@ _TENS = {
 
 @dataclass(frozen=True, slots=True)
 class LightTarget:
-    """A target resolved against the catalog: a light by name, or every light in an area.
+    """A target resolved against the catalog: a light by name, every light in an area, or all.
 
     Attributes:
-        kind: Which Home Assistant slot carries `value`.
-        value: The catalog's spelling, or the user's words when there is no catalog.
+        kind: Which Home Assistant slot carries `value`; `all` sends the light domain alone.
+        value: The catalog's spelling, the user's words when there is no catalog, or
+            `ALL_LIGHTS`.
     """
 
-    kind: Literal["name", "area"]
+    kind: Literal["name", "area", "all"]
     value: str
 
 
@@ -105,10 +112,20 @@ class LightCatalog:
         """Return the names and areas together, sorted ignoring case, without case duplicates."""
         return _unique((*self.names, *self.areas))
 
-    def resolve(self, text: str) -> LightTarget | None:
-        """Match `text` to a light name, else an area (module docstring for the matching).
+    def described_targets(self) -> tuple[str, ...]:
+        """Return the targets and `ALL_LIGHTS`, sorted as `targets`; empty with no light.
 
-        A name wins over an area spelled the same, because it is the narrower action.
+        These are what the tools' target description names. `targets` leaves `ALL_LIGHTS`
+        out, since the fast path and the router read it as the home's own names.
+        """
+        return _unique((*self.targets(), ALL_LIGHTS)) if self.lights else ()
+
+    def resolve(self, text: str) -> LightTarget | None:
+        """Match `text` to a light name, else an area, else the all-lights target.
+
+        A name wins over an area spelled the same, because it is the narrower action, and both
+        win over the all-lights words, so a light called "All" is still that light. The module
+        docstring describes the matching.
         """
         key = _key(text)
         for name in self.names:
@@ -117,11 +134,11 @@ class LightCatalog:
         for area in self.areas:
             if _key(area) == key:
                 return LightTarget(kind="area", value=area)
-        return None
+        return all_lights(text)
 
     def lights_for(self, target: LightTarget | None) -> tuple[HomeEntity, ...]:
-        """Return the lights a target covers; every light for None."""
-        if target is None:
+        """Return the lights a target covers; every light for None or the all-lights target."""
+        if target is None or target.kind == "all":
             return self.lights
         key = _key(target.value)
         field = "names" if target.kind == "name" else "areas"
@@ -133,6 +150,15 @@ class LightCatalog:
 
 
 EMPTY_CATALOG = LightCatalog()
+
+
+def all_lights(text: str) -> LightTarget | None:
+    """Return the all-lights target when `text` says it ("all lights", "every light"), else None.
+
+    It needs no catalog, so a server without `GetLiveContext` can still be asked for every
+    light.
+    """
+    return LightTarget(kind="all", value=ALL_LIGHTS) if _key(text) in _ALL_LIGHTS_KEYS else None
 
 
 def _key(text: str) -> str:

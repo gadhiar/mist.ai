@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import pytest
 
 from backend.capabilities.home_registry import REFRESH_S, HomeRegistry
-from backend.capabilities.lights.capability import LightAdjustment
+from backend.capabilities.lights.capability import LightAdjustment, LightsChange
 from backend.capabilities.lights.catalog import LIGHT_LIST_NOT_LOADED, LightTarget
 from backend.capabilities.lights.home_assistant import (
     STATUS_TEXT_MAX_CHARS,
@@ -246,6 +246,112 @@ class TestAdjust:
                     LightTarget(kind="area", value="Kitchen"), LightAdjustment(brightness_pct=5)
                 )
             assert rig.calls_to(LIGHT_SET) == []
+
+
+ALL = LightTarget(kind="all", value="all lights")
+# A third light with no area, which an area-by-area fallback would miss.
+THREE_LIGHTS = LIVE_CONTEXT_TEXT + "- names: Desk Strip\n  domain: light\n  state: 'off'\n"
+
+
+def _many_lights(count: int) -> str:
+    entries = "".join(
+        f"- names: Fake Light {n:02d}\n  domain: light\n  state: 'off'\n" for n in range(count)
+    )
+    return "Live Context: An overview of the areas and the devices in this smart home:\n" + (
+        entries
+    )
+
+
+class TestAllLights:
+    @pytest.mark.asyncio
+    async def test_all_lights_sends_the_light_domain_alone_and_every_light_changes(self):
+        async with _running(live_context=THREE_LIGHTS) as rig:
+            change = await rig.provider.power(ALL, True)
+
+            assert rig.calls_to(TURN_ON) == [{"domain": ["light"]}]
+            assert change == LightsChange(
+                changed=("Bedroom Lamp", "Ceiling Light", "Desk Strip"), unchanged=()
+            )
+
+    @pytest.mark.asyncio
+    async def test_all_lights_adjust_sends_the_light_domain_with_the_settings(self):
+        async with _running() as rig:
+            change = await rig.provider.adjust(ALL, LightAdjustment(brightness_pct=30))
+
+            assert rig.calls_to(LIGHT_SET) == [{"domain": ["light"], "brightness": 30}]
+            assert change == LightsChange(changed=("Bedroom Lamp", "Ceiling Light"), unchanged=())
+
+    @pytest.mark.asyncio
+    async def test_a_name_or_area_call_reports_no_per_light_change(self):
+        async with _running() as rig:
+            assert await rig.provider.power(LightTarget(kind="area", value="Kitchen"), True) is None
+
+    @pytest.mark.asyncio
+    async def test_a_refused_domain_call_falls_back_to_each_light_by_name(self):
+        server = FakeHomeAssistant()
+        server.refuse_domain_only = True
+        async with _running(server, live_context=THREE_LIGHTS) as rig:
+            change = await rig.provider.power(ALL, False)
+
+            assert rig.calls_to(TURN_OFF) == [
+                {"domain": ["light"]},
+                {"name": "Bedroom Lamp", "domain": ["light"]},
+                {"name": "Ceiling Light", "domain": ["light"]},
+                {"name": "Desk Strip", "domain": ["light"]},
+            ]
+            assert change == LightsChange(
+                changed=("Bedroom Lamp", "Ceiling Light", "Desk Strip"), unchanged=()
+            )
+
+    @pytest.mark.asyncio
+    async def test_the_fallback_names_the_lights_that_did_not_change(self):
+        server = FakeHomeAssistant()
+        server.refuse_domain_only = True
+        server.refuse_names = {"Ceiling Light"}
+        async with _running(server, live_context=THREE_LIGHTS) as rig:
+            change = await rig.provider.adjust(ALL, LightAdjustment(color="red"))
+
+            assert change is not None
+            assert change.changed == ("Bedroom Lamp", "Desk Strip")
+            assert change.unchanged == ("Ceiling Light",)
+            assert "Unable to find a device named Ceiling Light" in (change.reason or "")
+
+    @pytest.mark.asyncio
+    async def test_thirty_lights_fall_back_concurrently_inside_the_invoke_bound(self):
+        server = FakeHomeAssistant()
+        server.refuse_domain_only = True
+        async with _running(server, live_context=_many_lights(30)) as rig:
+            delay_s = 1.0
+            server.call_delay_s = delay_s
+            server.sleep = rig.clock.sleep
+            baseline = rig.clock.pending
+            started = rig.clock.now()
+
+            call = asyncio.create_task(rig.provider.power(ALL, True))
+            await rig.clock.wait_for_sleepers(baseline + 1)
+            await rig.clock.advance(delay_s)
+            # Every per-light call is in flight at once.
+            await rig.clock.wait_for_sleepers(baseline + 30)
+            await rig.clock.advance(delay_s)
+            change = await call
+
+            assert change is not None
+            assert len(change.changed) == 30
+            assert change.unchanged == ()
+            assert (rig.clock.now() - started).total_seconds() < 8.0
+            assert rig.clock.stalled == []
+
+    @pytest.mark.asyncio
+    async def test_a_refused_domain_call_with_no_light_list_raises(self):
+        server = FakeHomeAssistant(omit=[LIVE_CONTEXT], include_get_state=True)
+        server.refuse_domain_only = True
+        async with _running(server) as rig:
+            assert rig.provider.resolve("all lights") == ALL
+
+            with pytest.raises(CapabilityInvocationError, match="Name or area is required"):
+                await rig.provider.power(ALL, True)
+
+            assert rig.calls_to(TURN_ON) == [{"domain": ["light"]}]
 
 
 class TestReadStatus:

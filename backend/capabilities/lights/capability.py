@@ -135,6 +135,21 @@ class LightAdjustment:
 
 
 @dataclass(frozen=True, slots=True)
+class LightsChange:
+    """What a call on every light changed, light by light.
+
+    Attributes:
+        changed: The lights that took the change, by their first name.
+        unchanged: The lights that did not.
+        reason: Home Assistant's text for each light that did not, or None.
+    """
+
+    changed: tuple[str, ...]
+    unchanged: tuple[str, ...]
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class StatusReading:
     """What a provider read for `lights.status`.
 
@@ -191,12 +206,21 @@ class LightsProvider(Protocol):
         """Return the backend's own tool names, sorted; empty while disconnected."""
         ...
 
-    async def power(self, target: LightTarget, on: bool) -> None:
-        """Switch the target's lights on or off."""
+    async def power(self, target: LightTarget, on: bool) -> LightsChange | None:
+        """Switch the target's lights on or off.
+
+        Returns:
+            For the all-lights target, which lights changed; None for a name or an area, which
+            Home Assistant answers as one.
+        """
         ...
 
-    async def adjust(self, target: LightTarget, adjustment: LightAdjustment) -> None:
-        """Change the target's brightness, color or color temperature."""
+    async def adjust(self, target: LightTarget, adjustment: LightAdjustment) -> LightsChange | None:
+        """Change the target's brightness, color or color temperature.
+
+        Returns:
+            As `power`.
+        """
         ...
 
     async def read_status(self, target: LightTarget | None) -> StatusReading:
@@ -319,7 +343,7 @@ class LightsCapability(Capability):
         """
         if tool not in _TARGET_TOOLS:
             return schema
-        description = self._target_description(self._provider.catalog().targets())
+        description = self._target_description(self._provider.catalog().described_targets())
         if description is None:
             return schema
         return _with_target_description(schema, description)
@@ -362,15 +386,19 @@ class LightsCapability(Capability):
         target = self._resolve(args.target or self._untargeted(ctx))
         if isinstance(target, ToolOutcome):
             return target
-        await self._provider.power(target, args.on)
+        change = await self._provider.power(target, args.on)
         state = "on" if args.on else "off"
+        data: dict[str, object] = {"target": target.value, "on": args.on}
+        if change is not None:
+            incomplete = _incomplete(change, f"turned {state}", data)
+            if incomplete is not None:
+                return incomplete
+            data["changed"] = list(change.changed)
         if _ends_in_light_word(target.value):
             summary = f"{_capitalised(target.value)} {state}."
         else:
             summary = ok_summary("lights.power", target=target.value, state=state)
-        return ToolOutcome(
-            status="ok", summary=summary, data={"target": target.value, "on": args.on}
-        )
+        return ToolOutcome(status="ok", summary=summary, data=data)
 
     async def _adjust(self, args: AdjustArgs, ctx: InvocationContext) -> ToolOutcome:
         target = self._resolve(args.target or self._untargeted(ctx))
@@ -379,11 +407,7 @@ class LightsCapability(Capability):
         adjustment = LightAdjustment(
             brightness_pct=args.brightness_pct, color=args.color, kelvin=args.kelvin
         )
-        await self._provider.adjust(target, adjustment)
-        if args.color is None and args.kelvin is None:
-            summary = ok_summary("lights.adjust", target=target.value, percent=args.brightness_pct)
-        else:
-            summary = f"{_capitalised(_lights_phrase(target.value))} set to {_settings(args)}."
+        change = await self._provider.adjust(target, adjustment)
         data: dict[str, object] = {"target": target.value}
         data.update(
             (key, value)
@@ -394,6 +418,16 @@ class LightsCapability(Capability):
             )
             if value is not None
         )
+        if change is not None:
+            incomplete = _incomplete(change, "changed", data)
+            if incomplete is not None:
+                return incomplete
+            data["changed"] = list(change.changed)
+        # The shared template adds "lights", which a target such as "Desk Lamp" already ends in.
+        if args.color is None and args.kelvin is None and not _ends_in_light_word(target.value):
+            summary = ok_summary("lights.adjust", target=target.value, percent=args.brightness_pct)
+        else:
+            summary = f"{_capitalised(_lights_phrase(target.value))} set to {_settings(args)}."
         return ToolOutcome(status="ok", summary=summary, data=data)
 
     async def _status(self, args: StatusArgs) -> ToolOutcome:
@@ -517,6 +551,42 @@ def _expect(args: BaseModel, model: type[_Args]) -> _Args:
     if not isinstance(args, model):
         raise TypeError(f"expected {model.__name__}, got {type(args).__name__}")
     return args
+
+
+def _incomplete(change: LightsChange, done: str, data: dict[str, object]) -> ToolOutcome | None:
+    """Return the outcome of an all-lights call some light did not take; None when all did.
+
+    A partial result is an `error` that names both sides, never an `ok` for every light nor a
+    failure that hides the lights that did change.
+    """
+    if not change.unchanged:
+        return None
+    total = len(change.changed) + len(change.unchanged)
+    detail: dict[str, object] = {
+        **data,
+        "changed": list(change.changed),
+        "unchanged": list(change.unchanged),
+    }
+    if change.reason is not None:
+        detail["errors"] = change.reason
+    if not change.changed:
+        return ToolOutcome(
+            status="error",
+            summary=f"None of the {total} lights changed.",
+            reason=change.reason or "no light changed",
+            data=detail,
+        )
+    sentence = f"{len(change.changed)} of {total} lights {done}; {_named(change.unchanged)} did not"
+    return ToolOutcome(status="error", summary=f"{sentence}.", reason=sentence, data=detail)
+
+
+def _named(names: Sequence[str], most: int = 3) -> str:
+    shown = list(names[:most])
+    if len(names) > most:
+        shown.append(f"{len(names) - most} more")
+    if len(shown) == 1:
+        return shown[0]
+    return f"{', '.join(shown[:-1])} and {shown[-1]}"
 
 
 def _quoted(name: str) -> str:
