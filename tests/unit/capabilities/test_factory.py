@@ -546,6 +546,27 @@ class TestLights:
         assert "HassTurnOn" in {call.name for call in server.calls}
 
     @pytest.mark.asyncio
+    async def test_lights_resolve_targets_from_the_wired_home_registry(self, enabled, build):
+        server = FakeHomeAssistant()
+
+        result, rig = build(
+            {"MIST_CAPABILITIES": "lights", "MIST_HA_MCP_URL": HA_URL},
+            secrets={"MIST_HA_TOKEN": HA_TOKEN},
+            transport_factory=lambda url, token: server.transport(),
+        )
+        host = result.host
+        await host.start()
+        await _until(lambda: _statuses(host)["lights"][0] == "available")
+        await rig.clock.advance(1.0)
+        await _until(lambda: any(call.name == "GetLiveContext" for call in server.calls))
+        await host.pre_llm("s1", "t1", "turn on the bedroom lamp")
+
+        # The registry's spelling, not the words said: the target resolved against the
+        # snapshot the factory's registry read.
+        turned_on = [dict(c.arguments) for c in server.calls if c.name == "HassTurnOn"]
+        assert turned_on == [{"name": "Bedroom Lamp", "domain": ["light"]}]
+
+    @pytest.mark.asyncio
     async def test_a_connection_change_is_broadcast_without_the_poll(self, enabled, build):
         server = FakeHomeAssistant()
 

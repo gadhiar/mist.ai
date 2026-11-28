@@ -17,12 +17,13 @@ from dataclasses import dataclass
 
 import pytest
 
-from backend.capabilities.lights.capability import LightAdjustment
-from backend.capabilities.lights.catalog import LightTarget
+from backend.capabilities.home_registry import REFRESH_S, HomeRegistry
+from backend.capabilities.lights.capability import LightAdjustment, LightsChange
+from backend.capabilities.lights.catalog import LIGHT_LIST_NOT_LOADED, LightTarget
 from backend.capabilities.lights.home_assistant import (
-    CATALOG_REFRESH_S,
     STATUS_TEXT_MAX_CHARS,
     HomeAssistantLightsProvider,
+    live_context_reader,
 )
 from backend.capabilities.mcp.connection import BackoffPolicy, McpConnection
 from backend.capabilities.mcp.transport import McpToolResult
@@ -45,6 +46,7 @@ from tests.unit.capabilities.mcp.fake_home_assistant import (
 )
 
 LOGGER = "backend.capabilities.lights.home_assistant"
+REGISTRY_LOGGER = "backend.capabilities.home_registry"
 TIMEOUT_S = 4.5
 
 LIVE_CONTEXT_TEXT = (
@@ -65,10 +67,17 @@ class Rig:
     server: FakeHomeAssistant
     clock: FakeClock
     connection: McpConnection
+    registry: HomeRegistry
     provider: HomeAssistantLightsProvider
 
     def calls_to(self, name: str) -> list[dict[str, object]]:
         return [dict(call.arguments) for call in self.server.calls if call.name == name]
+
+
+async def _drain() -> None:
+    """Let tasks the registry spawned run to their next wait."""
+    for _ in range(20):
+        await asyncio.sleep(0)
 
 
 async def _until(predicate: Callable[[], bool], timeout_s: float = 2.0) -> None:
@@ -82,8 +91,11 @@ async def _until(predicate: Callable[[], bool], timeout_s: float = 2.0) -> None:
 
 def _build(server: FakeHomeAssistant, clock: FakeClock) -> Rig:
     connection = McpConnection(server.transport, clock, BackoffPolicy(jitter=lambda d: d))
-    provider = HomeAssistantLightsProvider(connection, clock, call_timeout_s=TIMEOUT_S)
-    return Rig(server, clock, connection, provider)
+    registry = HomeRegistry(live_context_reader(connection, call_timeout_s=TIMEOUT_S), clock)
+    provider = HomeAssistantLightsProvider(
+        connection, clock, registry=registry, call_timeout_s=TIMEOUT_S
+    )
+    return Rig(server, clock, connection, registry, provider)
 
 
 @contextlib.asynccontextmanager
@@ -113,8 +125,11 @@ class TestConstruction:
         server = FakeHomeAssistant()
         clock = FakeClock()
         connection = McpConnection(server.transport, clock, BackoffPolicy(jitter=lambda d: d))
+        registry = HomeRegistry(live_context_reader(connection, call_timeout_s=1.0), clock)
         with pytest.raises(ValueError, match="call_timeout_s"):
-            HomeAssistantLightsProvider(connection, clock, call_timeout_s=bad)
+            HomeAssistantLightsProvider(connection, clock, registry=registry, call_timeout_s=bad)
+        with pytest.raises(ValueError, match="call_timeout_s"):
+            live_context_reader(connection, call_timeout_s=bad)
 
 
 class TestPower:
@@ -144,6 +159,38 @@ class TestPower:
         async with _running(server) as rig:
             assert rig.provider.catalog().is_empty
             assert rig.provider.resolve("porch") == LightTarget(kind="name", value="porch")
+            assert rig.calls_to(LIVE_CONTEXT) == []
+
+    @pytest.mark.asyncio
+    async def test_with_live_context_listed_and_no_read_answered_a_target_is_not_loaded(self):
+        server = FakeHomeAssistant()
+        # The on-connect read is refused, so no read has answered.
+        server.call_script.append(tool_error("context unavailable"))
+        async with _running(server) as rig:
+            assert rig.registry.snapshot().refreshed_at is None
+
+            with pytest.raises(CapabilityUnavailableError) as raised:
+                rig.provider.resolve("bedroom lamp")
+
+            assert str(raised.value) == LIGHT_LIST_NOT_LOADED == "the light list has not loaded yet"
+
+    @pytest.mark.asyncio
+    async def test_targets_resolve_from_the_registrys_snapshot(self):
+        async with _running() as rig:
+            rig.registry.update(LIVE_CONTEXT_TEXT.replace("Kitchen", "Study"))
+
+            assert rig.provider.resolve("study") == LightTarget(kind="area", value="Study")
+            assert rig.provider.resolve("kitchen") is None
+
+    @pytest.mark.asyncio
+    async def test_a_miss_reads_the_live_context_again(self):
+        async with _running() as rig:
+            await rig.clock.advance(30.0)
+
+            rig.provider.note_miss()
+            await _drain()
+
+            assert len(rig.calls_to(LIVE_CONTEXT)) == 2
 
     @pytest.mark.asyncio
     async def test_a_tool_error_raises_with_home_assistants_text(self):
@@ -199,6 +246,112 @@ class TestAdjust:
                     LightTarget(kind="area", value="Kitchen"), LightAdjustment(brightness_pct=5)
                 )
             assert rig.calls_to(LIGHT_SET) == []
+
+
+ALL = LightTarget(kind="all", value="all lights")
+# A third light with no area, which an area-by-area fallback would miss.
+THREE_LIGHTS = LIVE_CONTEXT_TEXT + "- names: Desk Strip\n  domain: light\n  state: 'off'\n"
+
+
+def _many_lights(count: int) -> str:
+    entries = "".join(
+        f"- names: Fake Light {n:02d}\n  domain: light\n  state: 'off'\n" for n in range(count)
+    )
+    return "Live Context: An overview of the areas and the devices in this smart home:\n" + (
+        entries
+    )
+
+
+class TestAllLights:
+    @pytest.mark.asyncio
+    async def test_all_lights_sends_the_light_domain_alone_and_every_light_changes(self):
+        async with _running(live_context=THREE_LIGHTS) as rig:
+            change = await rig.provider.power(ALL, True)
+
+            assert rig.calls_to(TURN_ON) == [{"domain": ["light"]}]
+            assert change == LightsChange(
+                changed=("Bedroom Lamp", "Ceiling Light", "Desk Strip"), unchanged=()
+            )
+
+    @pytest.mark.asyncio
+    async def test_all_lights_adjust_sends_the_light_domain_with_the_settings(self):
+        async with _running() as rig:
+            change = await rig.provider.adjust(ALL, LightAdjustment(brightness_pct=30))
+
+            assert rig.calls_to(LIGHT_SET) == [{"domain": ["light"], "brightness": 30}]
+            assert change == LightsChange(changed=("Bedroom Lamp", "Ceiling Light"), unchanged=())
+
+    @pytest.mark.asyncio
+    async def test_a_name_or_area_call_reports_no_per_light_change(self):
+        async with _running() as rig:
+            assert await rig.provider.power(LightTarget(kind="area", value="Kitchen"), True) is None
+
+    @pytest.mark.asyncio
+    async def test_a_refused_domain_call_falls_back_to_each_light_by_name(self):
+        server = FakeHomeAssistant()
+        server.refuse_domain_only = True
+        async with _running(server, live_context=THREE_LIGHTS) as rig:
+            change = await rig.provider.power(ALL, False)
+
+            assert rig.calls_to(TURN_OFF) == [
+                {"domain": ["light"]},
+                {"name": "Bedroom Lamp", "domain": ["light"]},
+                {"name": "Ceiling Light", "domain": ["light"]},
+                {"name": "Desk Strip", "domain": ["light"]},
+            ]
+            assert change == LightsChange(
+                changed=("Bedroom Lamp", "Ceiling Light", "Desk Strip"), unchanged=()
+            )
+
+    @pytest.mark.asyncio
+    async def test_the_fallback_names_the_lights_that_did_not_change(self):
+        server = FakeHomeAssistant()
+        server.refuse_domain_only = True
+        server.refuse_names = {"Ceiling Light"}
+        async with _running(server, live_context=THREE_LIGHTS) as rig:
+            change = await rig.provider.adjust(ALL, LightAdjustment(color="red"))
+
+            assert change is not None
+            assert change.changed == ("Bedroom Lamp", "Desk Strip")
+            assert change.unchanged == ("Ceiling Light",)
+            assert "Unable to find a device named Ceiling Light" in (change.reason or "")
+
+    @pytest.mark.asyncio
+    async def test_thirty_lights_fall_back_concurrently_inside_the_invoke_bound(self):
+        server = FakeHomeAssistant()
+        server.refuse_domain_only = True
+        async with _running(server, live_context=_many_lights(30)) as rig:
+            delay_s = 1.0
+            server.call_delay_s = delay_s
+            server.sleep = rig.clock.sleep
+            baseline = rig.clock.pending
+            started = rig.clock.now()
+
+            call = asyncio.create_task(rig.provider.power(ALL, True))
+            await rig.clock.wait_for_sleepers(baseline + 1)
+            await rig.clock.advance(delay_s)
+            # Every per-light call is in flight at once.
+            await rig.clock.wait_for_sleepers(baseline + 30)
+            await rig.clock.advance(delay_s)
+            change = await call
+
+            assert change is not None
+            assert len(change.changed) == 30
+            assert change.unchanged == ()
+            assert (rig.clock.now() - started).total_seconds() < 8.0
+            assert rig.clock.stalled == []
+
+    @pytest.mark.asyncio
+    async def test_a_refused_domain_call_with_no_light_list_raises(self):
+        server = FakeHomeAssistant(omit=[LIVE_CONTEXT], include_get_state=True)
+        server.refuse_domain_only = True
+        async with _running(server) as rig:
+            assert rig.provider.resolve("all lights") == ALL
+
+            with pytest.raises(CapabilityInvocationError, match="Name or area is required"):
+                await rig.provider.power(ALL, True)
+
+            assert rig.calls_to(TURN_ON) == [{"domain": ["light"]}]
 
 
 class TestReadStatus:
@@ -359,10 +512,10 @@ class TestCatalogRefresh:
 
     @pytest.mark.asyncio
     async def test_refreshes_every_ten_minutes(self):
-        assert CATALOG_REFRESH_S == 600.0
+        assert REFRESH_S == 600.0
         async with _running() as rig:
             rig.server.live_context = LIVE_CONTEXT_TEXT.replace("Kitchen", "Study")
-            await rig.clock.advance(CATALOG_REFRESH_S - 2)
+            await rig.clock.advance(REFRESH_S - 2)
             assert len(rig.calls_to(LIVE_CONTEXT)) == 1
             assert "Kitchen" in rig.provider.catalog().areas
             await rig.clock.advance(2.0)
@@ -404,23 +557,41 @@ class TestCatalogRefresh:
     async def test_a_failed_refresh_keeps_the_catalog_and_the_loop(self, caplog):
         async with _running() as rig:
             rig.server.call_script.append(McpTransportError("connection reset"))
-            with caplog.at_level(logging.WARNING, logger=LOGGER):
-                await rig.clock.advance(CATALOG_REFRESH_S)
+            with caplog.at_level(logging.WARNING, logger=REGISTRY_LOGGER):
+                await rig.clock.advance(REFRESH_S)
             assert rig.provider.catalog().areas == ("Bedroom", "Kitchen")
-            assert any("refresh" in r.getMessage() for r in caplog.records if r.name == LOGGER)
+            assert any(
+                "read failed" in r.getMessage() for r in caplog.records if r.name == REGISTRY_LOGGER
+            )
             await _until(lambda: rig.provider.status().state == "available")
 
     @pytest.mark.asyncio
     async def test_a_refresh_bug_ends_the_loop_visibly(self, caplog):
         async with _running() as rig:
             rig.server.call_script.append(unexpected_error())
-            with caplog.at_level(logging.ERROR, logger=LOGGER):
-                await rig.clock.advance(CATALOG_REFRESH_S)
+            with caplog.at_level(logging.ERROR, logger=REGISTRY_LOGGER):
+                await rig.clock.advance(REFRESH_S)
                 await _until(lambda: rig.provider.status().state == "degraded")
             status = rig.provider.status()
-            assert "catalog refresh" in (status.reason or "")
-            errors = [r for r in caplog.records if r.name == LOGGER and r.levelno == logging.ERROR]
+            assert "home registry refresh died" in (status.reason or "")
+            errors = [
+                r
+                for r in caplog.records
+                if r.name == REGISTRY_LOGGER and r.levelno == logging.ERROR
+            ]
             assert len(errors) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_connect_read_bug_ends_the_connection_watch_visibly(self, caplog):
+        server = FakeHomeAssistant()
+        server.call_script.append(unexpected_error())
+        async with _running(server, connect=False) as rig:
+            with caplog.at_level(logging.ERROR, logger=LOGGER):
+                await _until(lambda: rig.connection.state().state == "available")
+                await rig.clock.advance(1.0)
+                await _until(lambda: rig.provider.status().state == "degraded")
+
+            assert "lights connection watch died" in (rig.provider.status().reason or "")
 
     @pytest.mark.asyncio
     async def test_every_call_passes_the_constructor_timeout(self):
@@ -440,6 +611,48 @@ class TestCatalogRefresh:
             pass
         assert rig.clock.pending == 0
         assert rig.connection.state().reason == "stopped"
+
+
+class TestLiveContextReader:
+    """The reader the factory hands the home registry."""
+
+    @pytest.mark.asyncio
+    async def test_reads_the_listed_tool_with_the_timeout(self):
+        async with _running(_prefixed()) as rig:
+            read = live_context_reader(rig.connection, call_timeout_s=2.5)
+
+            text = await read()
+
+            assert text == LIVE_CONTEXT_TEXT
+            assert rig.server.calls[-1].name == "homeassistant__GetLiveContext"
+            assert rig.server.calls[-1].timeout_s == 2.5
+
+    @pytest.mark.asyncio
+    async def test_an_unlisted_tool_raises_naming_it_and_calls_nothing(self):
+        async with _running(FakeHomeAssistant(omit=[LIVE_CONTEXT])) as rig:
+            read = live_context_reader(rig.connection, call_timeout_s=TIMEOUT_S)
+
+            with pytest.raises(CapabilityUnavailableError, match="lacks GetLiveContext"):
+                await read()
+
+            assert rig.server.calls == []
+
+    @pytest.mark.asyncio
+    async def test_a_down_connection_raises_its_reason(self):
+        rig = _build(FakeHomeAssistant(), FakeClock())
+        read = live_context_reader(rig.connection, call_timeout_s=TIMEOUT_S)
+
+        with pytest.raises(CapabilityUnavailableError, match="not started"):
+            await read()
+
+    @pytest.mark.asyncio
+    async def test_a_tool_error_raises_with_its_text(self):
+        async with _running() as rig:
+            read = live_context_reader(rig.connection, call_timeout_s=TIMEOUT_S)
+            rig.server.call_script.append(tool_error("context unavailable"))
+
+            with pytest.raises(CapabilityInvocationError, match="context unavailable"):
+                await read()
 
 
 def _prefixed(

@@ -4,10 +4,16 @@ The tool contract (`lights.power`, `lights.adjust`, `lights.status`), its argume
 fast path and the spoken summaries belong to MIST rather than to Home Assistant, so a provider
 only maps resolved calls onto its own API. The provider owns the target catalog, because only it
 can read one.
+
+A target is always a free string. The known targets go into the target's description rather
+than an enum, so a light added in Home Assistant reaches the model at the next registry read
+without a schema change the decode grammar would see.
 """
 
 from __future__ import annotations
 
+import json
+import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, TypeVar
@@ -29,10 +35,10 @@ from ..contracts import (
     ToolOutcome,
     ToolSpec,
 )
+from ..home_registry import HomeEntity
 from ..replies import ok_summary, render_read
-from ..router import count_catalog_tokens
-from ..schema import to_args_schema, to_catalog_line
-from .catalog import LightCatalog, LightEntity, LightTarget
+from ..schema import to_args_schema
+from .catalog import LIGHT_LIST_NOT_LOADED, LightCatalog, LightTarget
 from .intents import match_lights_intent
 
 if TYPE_CHECKING:
@@ -43,12 +49,15 @@ ADJUST = "lights.adjust"
 STATUS = "lights.status"
 
 REFINE_ALLOWANCE_TOKENS = 200
-"""The most tokens the target enum may add to the lights catalog lines."""
+"""The most tokens the target description may add, over the three tools' arguments schemas."""
 
 KNOWN_TARGETS_NAMED = 10
 """How many known targets an unknown-target answer names; the rest are counted."""
 
-_ENUM_TOOLS = (POWER, ADJUST)
+TARGET_NAME_MAX_CHARS = 64
+"""The most of one target's name the target description quotes."""
+
+_TARGET_TOOLS = (POWER, ADJUST, STATUS)
 # The user's words for these name a light already ("the bedroom lamp"), so a summary does not
 # add "lights" after them.
 _LIGHT_WORDS = frozenset({"light", "lights", "lamp", "lamps", "bulb", "bulbs", "strip", "strips"})
@@ -126,6 +135,21 @@ class LightAdjustment:
 
 
 @dataclass(frozen=True, slots=True)
+class LightsChange:
+    """What a call on every light changed, light by light.
+
+    Attributes:
+        changed: The lights that took the change, by their first name.
+        unchanged: The lights that did not.
+        reason: Home Assistant's text for each light that did not, or None.
+    """
+
+    changed: tuple[str, ...]
+    unchanged: tuple[str, ...]
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class StatusReading:
     """What a provider read for `lights.status`.
 
@@ -137,7 +161,7 @@ class StatusReading:
     """
 
     text: str
-    lights: tuple[LightEntity, ...] | None
+    lights: tuple[HomeEntity, ...] | None
     truncated: bool
 
 
@@ -166,19 +190,37 @@ class LightsProvider(Protocol):
         ...
 
     def resolve(self, target: str) -> LightTarget | None:
-        """Match a free-string target to the catalog, ignoring case; None when unknown."""
+        """Match a free-string target to the catalog, ignoring case; None when unknown.
+
+        Raises:
+            CapabilityUnavailableError: With `LIGHT_LIST_NOT_LOADED`, while the target list
+                exists but has not loaded.
+        """
+        ...
+
+    def note_miss(self) -> None:
+        """Hear that a target matched nothing, so the target list may be out of date."""
         ...
 
     def provider_tools(self) -> tuple[str, ...]:
         """Return the backend's own tool names, sorted; empty while disconnected."""
         ...
 
-    async def power(self, target: LightTarget, on: bool) -> None:
-        """Switch the target's lights on or off."""
+    async def power(self, target: LightTarget, on: bool) -> LightsChange | None:
+        """Switch the target's lights on or off.
+
+        Returns:
+            For the all-lights target, which lights changed; None for a name or an area, which
+            Home Assistant answers as one.
+        """
         ...
 
-    async def adjust(self, target: LightTarget, adjustment: LightAdjustment) -> None:
-        """Change the target's brightness, color or color temperature."""
+    async def adjust(self, target: LightTarget, adjustment: LightAdjustment) -> LightsChange | None:
+        """Change the target's brightness, color or color temperature.
+
+        Returns:
+            As `power`.
+        """
         ...
 
     async def read_status(self, target: LightTarget | None) -> StatusReading:
@@ -212,8 +254,8 @@ class LightsCapability(Capability):
             default_target: `MIST_LIGHTS_DEFAULT_TARGET`, the light or area a power or adjust
                 call acts on when it names none and its endpoint has no area; None makes such
                 a call `invalid_args`.
-            counter: The router's token counter, so the enum check here measures as the host's
-                refinement check does.
+            counter: The router's token counter, which measures the target description against
+                `refine_allowance_tokens`.
             area_of: The area a room device was registered for, by device name, or None for
                 any other endpoint (`DeviceRegistry.area_of`), so an untargeted power or adjust
                 call from a device acts on that device's area. None leaves every such call on
@@ -223,8 +265,8 @@ class LightsCapability(Capability):
         self._default_target = _clean(default_target)
         self._counter = counter
         self._area_of = area_of
-        # The catalog targets last measured and whether their enum fitted the allowance.
-        self._enum_fit: tuple[tuple[str, ...], bool] = ((), False)
+        # The catalog targets last measured and the target description they gave.
+        self._described: tuple[tuple[str, ...], str | None] = ((), None)
         self._tools = (
             ToolSpec(
                 name=POWER,
@@ -291,18 +333,20 @@ class LightsCapability(Capability):
         return match_lights_intent(text, self._provider.catalog().targets())
 
     def refine_schema(self, tool: str, schema: dict[str, object]) -> dict[str, object]:
-        """Add the sorted target enum to `lights.power` and `lights.adjust` while it fits.
+        """Write the sorted known targets into each tool's target description.
 
-        The enum goes in only while both tools' lines with it stay within the static lines plus
-        `refine_allowance_tokens`; past that `target` stays a free string, which the provider
-        resolves. `lights.status` always keeps a free string.
+        `target` stays a free string, which the provider resolves. The names are quoted as
+        JSON strings, without control characters and capped at `TARGET_NAME_MAX_CHARS`, so a
+        name reads as data. When the whole list would add more than `refine_allowance_tokens`
+        over the three tools' arguments schemas, the description names as many as fit and
+        counts the rest ("and N more; lights.status lists them all").
         """
-        if tool not in _ENUM_TOOLS:
+        if tool not in _TARGET_TOOLS:
             return schema
-        targets = self._provider.catalog().targets()
-        if not targets or not self._enum_fits(targets):
+        description = self._target_description(self._provider.catalog().described_targets())
+        if description is None:
             return schema
-        return _with_target_enum(schema, targets)
+        return _with_target_description(schema, description)
 
     async def invoke(self, tool: str, args: BaseModel, ctx: InvocationContext) -> ToolOutcome:
         """Resolve the target, call the provider and render the outcome.
@@ -318,10 +362,15 @@ class LightsCapability(Capability):
             if isinstance(args, StatusArgs) and tool == STATUS:
                 return await self._status(args)
         except (CapabilityUnavailableError, McpTransportError) as exc:
+            reason = str(exc) or type(exc).__name__
             return ToolOutcome(
                 status="unavailable",
-                summary="The lights can't be reached right now.",
-                reason=str(exc) or type(exc).__name__,
+                summary=(
+                    "The light list has not loaded yet."
+                    if reason == LIGHT_LIST_NOT_LOADED
+                    else "The lights can't be reached right now."
+                ),
+                reason=reason,
             )
         except CapabilityInvocationError as exc:
             return ToolOutcome(
@@ -337,15 +386,19 @@ class LightsCapability(Capability):
         target = self._resolve(args.target or self._untargeted(ctx))
         if isinstance(target, ToolOutcome):
             return target
-        await self._provider.power(target, args.on)
+        change = await self._provider.power(target, args.on)
         state = "on" if args.on else "off"
+        data: dict[str, object] = {"target": target.value, "on": args.on}
+        if change is not None:
+            incomplete = _incomplete(change, f"turned {state}", data)
+            if incomplete is not None:
+                return incomplete
+            data["changed"] = list(change.changed)
         if _ends_in_light_word(target.value):
             summary = f"{_capitalised(target.value)} {state}."
         else:
             summary = ok_summary("lights.power", target=target.value, state=state)
-        return ToolOutcome(
-            status="ok", summary=summary, data={"target": target.value, "on": args.on}
-        )
+        return ToolOutcome(status="ok", summary=summary, data=data)
 
     async def _adjust(self, args: AdjustArgs, ctx: InvocationContext) -> ToolOutcome:
         target = self._resolve(args.target or self._untargeted(ctx))
@@ -354,11 +407,7 @@ class LightsCapability(Capability):
         adjustment = LightAdjustment(
             brightness_pct=args.brightness_pct, color=args.color, kelvin=args.kelvin
         )
-        await self._provider.adjust(target, adjustment)
-        if args.color is None and args.kelvin is None:
-            summary = ok_summary("lights.adjust", target=target.value, percent=args.brightness_pct)
-        else:
-            summary = f"{_capitalised(_lights_phrase(target.value))} set to {_settings(args)}."
+        change = await self._provider.adjust(target, adjustment)
         data: dict[str, object] = {"target": target.value}
         data.update(
             (key, value)
@@ -369,6 +418,16 @@ class LightsCapability(Capability):
             )
             if value is not None
         )
+        if change is not None:
+            incomplete = _incomplete(change, "changed", data)
+            if incomplete is not None:
+                return incomplete
+            data["changed"] = list(change.changed)
+        # The shared template adds "lights", which a target such as "Desk Lamp" already ends in.
+        if args.color is None and args.kelvin is None and not _ends_in_light_word(target.value):
+            summary = ok_summary("lights.adjust", target=target.value, percent=args.brightness_pct)
+        else:
+            summary = f"{_capitalised(_lights_phrase(target.value))} set to {_settings(args)}."
         return ToolOutcome(status="ok", summary=summary, data=data)
 
     async def _status(self, args: StatusArgs) -> ToolOutcome:
@@ -399,12 +458,20 @@ class LightsCapability(Capability):
         return self._default_target
 
     def _resolve(self, text: str | None) -> LightTarget | ToolOutcome:
-        """Resolve a target, or return the `invalid_args` outcome that answers instead."""
+        """Resolve a target, or return the `invalid_args` outcome that answers instead.
+
+        A target matching nothing tells the provider (`note_miss`), since the user may name a
+        light added since the last read.
+
+        Raises:
+            CapabilityUnavailableError: From the provider, while the target list has not loaded.
+        """
         if text is None:
             return ToolOutcome(status="invalid_args", summary=_NO_TARGET, reason="no target")
         target = self._provider.resolve(text)
         if target is not None:
             return target
+        self._provider.note_miss()
         known = self._provider.catalog().targets()
         named = ", ".join(known[:KNOWN_TARGETS_NAMED])
         if len(known) > KNOWN_TARGETS_NAMED:
@@ -437,24 +504,46 @@ class LightsCapability(Capability):
         target = _expect(args, StatusArgs).target
         return f"check the {_lights_phrase(target)}" if target else "check the lights"
 
-    # -- Enum allowance --------------------------------------------------------------------
+    # -- Target description ----------------------------------------------------------------
 
-    def _enum_fits(self, targets: tuple[str, ...]) -> bool:
-        cached_targets, fits = self._enum_fit
+    def _target_description(self, targets: tuple[str, ...]) -> str | None:
+        """Return the description naming as many of `targets` as the allowance holds.
+
+        None when there are no targets, or not even one fits.
+        """
+        cached_targets, cached = self._described
         if cached_targets == targets:
-            return fits
+            return cached
+        quoted = [_quoted(target) for target in targets]
+        description: str | None = None
+        if quoted and self._added_tokens(_described(quoted, len(quoted))) <= (
+            self.refine_allowance_tokens
+        ):
+            description = _described(quoted, len(quoted))
+        else:
+            # The cost grows with the names listed, so the most that fit is a binary search.
+            low, high = 0, len(quoted) - 1
+            while low < high:
+                middle = (low + high + 1) // 2
+                if self._added_tokens(_described(quoted, middle)) <= self.refine_allowance_tokens:
+                    low = middle
+                else:
+                    high = middle - 1
+            if low > 0:
+                description = _described(quoted, low)
+        self._described = (targets, description)
+        return description
 
-        def with_enum(tool: str, schema: dict[str, object]) -> dict[str, object]:
-            return _with_target_enum(schema, targets) if tool in _ENUM_TOOLS else schema
-
-        static = [to_catalog_line(spec, to_args_schema(spec)) for spec in self._tools]
-        refined = [to_catalog_line(spec, to_args_schema(spec, with_enum)) for spec in self._tools]
-        added = count_catalog_tokens(refined, self._counter) - count_catalog_tokens(
-            static, self._counter
-        )
-        fits = added <= self.refine_allowance_tokens
-        self._enum_fit = (targets, fits)
-        return fits
+    def _added_tokens(self, description: str) -> int:
+        """The tokens `description` adds over the three tools' arguments schemas."""
+        added = 0
+        for spec in self._tools:
+            static = to_args_schema(spec)
+            refined = _with_target_description(static, description)
+            added += self._counter.count(json.dumps(refined)) - self._counter.count(
+                json.dumps(static)
+            )
+        return added
 
 
 def _expect(args: BaseModel, model: type[_Args]) -> _Args:
@@ -464,11 +553,64 @@ def _expect(args: BaseModel, model: type[_Args]) -> _Args:
     return args
 
 
-def _with_target_enum(schema: dict[str, object], targets: tuple[str, ...]) -> dict[str, object]:
+def _incomplete(change: LightsChange, done: str, data: dict[str, object]) -> ToolOutcome | None:
+    """Return the outcome of an all-lights call some light did not take; None when all did.
+
+    A partial result is an `error` that names both sides, never an `ok` for every light nor a
+    failure that hides the lights that did change.
+    """
+    if not change.unchanged:
+        return None
+    total = len(change.changed) + len(change.unchanged)
+    detail: dict[str, object] = {
+        **data,
+        "changed": list(change.changed),
+        "unchanged": list(change.unchanged),
+    }
+    if change.reason is not None:
+        detail["errors"] = change.reason
+    if not change.changed:
+        return ToolOutcome(
+            status="error",
+            summary=f"None of the {total} lights changed.",
+            reason=change.reason or "no light changed",
+            data=detail,
+        )
+    sentence = f"{len(change.changed)} of {total} lights {done}; {_named(change.unchanged)} did not"
+    return ToolOutcome(status="error", summary=f"{sentence}.", reason=sentence, data=detail)
+
+
+def _named(names: Sequence[str], most: int = 3) -> str:
+    shown = list(names[:most])
+    if len(names) > most:
+        shown.append(f"{len(names) - most} more")
+    if len(shown) == 1:
+        return shown[0]
+    return f"{', '.join(shown[:-1])} and {shown[-1]}"
+
+
+def _quoted(name: str) -> str:
+    """Quote a target name as a JSON string, its control characters spaced and its length capped.
+
+    A name comes from Home Assistant, so it is data in the description, never an instruction
+    on a line of its own.
+    """
+    spaced = "".join(" " if unicodedata.category(char)[0] == "C" else char for char in name)
+    return json.dumps(" ".join(spaced.split())[:TARGET_NAME_MAX_CHARS], ensure_ascii=False)
+
+
+def _described(quoted: Sequence[str], listed: int) -> str:
+    names = ", ".join(quoted[:listed])
+    if listed >= len(quoted):
+        return f"Known targets: {names}."
+    return f"Known targets: {names}, and {len(quoted) - listed} more; lights.status lists them all."
+
+
+def _with_target_description(schema: dict[str, object], description: str) -> dict[str, object]:
     properties = schema.get("properties")
     if not isinstance(properties, dict) or not isinstance(properties.get("target"), dict):
         return schema
-    target = {**properties["target"], "enum": sorted(targets)}
+    target = {**properties["target"], "description": description}
     return {**schema, "properties": {**properties, "target": target}}
 
 
