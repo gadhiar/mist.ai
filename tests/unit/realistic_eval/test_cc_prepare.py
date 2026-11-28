@@ -71,6 +71,14 @@ def capture_all(tmp_root: Path) -> dict[str, dict]:
         loop.close()
 
 
+def without_bypass(capture: dict) -> dict:
+    """A routed capture rendered before `bypass_pass1` existed, under its own case id."""
+    stale = copy.deepcopy(capture)
+    stale.pop("bypass_pass1", None)
+    stale["case_id"] = f"{capture['case_id']}_stale"
+    return seal(stale)
+
+
 def write_captures(directory: Path, captures: dict[str, dict]) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     for case_id, capture in captures.items():
@@ -239,10 +247,23 @@ def test_no_pass1_entry_is_skipped_by_reason_and_oracle_errors_are_refused(captu
     assert len(records) == 1
     assert dict(counts.skipped) == {"fast_path": 1, "decoder_only": 1}
     assert not counts.refused
-    # C2 bypasses the decoder, and a decoder-only capture has no main pass to carry the tools.
-    records, counts = prepare.prepare_all(everything, _plan(home, "C2"))
+    # C2 sends a routed capture's `bypass_pass1`; one rendered without it is refused.
+    records, counts = prepare.prepare_all(
+        [*everything, without_bypass(captures[DECODER_ONLY])], _plan(home, "C2")
+    )
     assert dict(counts.refused) == {"oracle": 1}
     assert dict(counts.skipped) == {"fast_path": 1}
+    assert sorted(r["case_id"] for r in records) == sorted([TYPED, DECODER_ONLY])
+
+
+def test_a_decoder_only_routed_capture_is_prepared_under_c2_from_its_bypass_request(captures, home):
+    (record,), counts = prepare.prepare_all([captures[DECODER_ONLY]], _plan(home, "C2"))
+    assert not counts.refused and not counts.skipped
+    assert captures[DECODER_ONLY]["bypass_pass1"] is not None
+    assert record["request_sha256"] == sha256_hex(_pass1(captures[DECODER_ONLY], "C2"))
+    capabilities = {r["name"] for r in captures[DECODER_ONLY]["tool_surface"]["capabilities"]}
+    assert capabilities and capabilities <= set(record["name_table"].values())
+    assert record["departures"]["d8_row_10"] == 0, "C2 drops the decoder"
 
 
 def test_a_run_key_repeated_within_a_plan_is_refused(captures, home):
@@ -308,7 +329,8 @@ def test_cli_refuses_native_history_naming_h7(captures, home, tmp_path, capsys):
 
 
 def test_cli_exits_partial_when_some_are_refused(captures, home, tmp_path):
-    directory = write_captures(tmp_path / "captures", captures)
+    stale = without_bypass(captures[DECODER_ONLY])
+    directory = write_captures(tmp_path / "captures", {**captures, stale["case_id"]: stale})
     code = prepare.main(
         [
             "--captures",
