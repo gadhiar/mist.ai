@@ -45,6 +45,7 @@ from backend.capabilities.contracts import Capability, CapabilityStatus
 from backend.capabilities.db import CapabilitiesDb
 from backend.capabilities.decoder import DECODE_INSTRUCTIONS, ActionDecoder
 from backend.capabilities.events import EventSink
+from backend.capabilities.home_registry import HomeRegistry
 from backend.capabilities.host import CapabilityHost, HostSettings
 from backend.capabilities.lights.capability import (
     LightAdjustment,
@@ -52,7 +53,10 @@ from backend.capabilities.lights.capability import (
     StatusReading,
 )
 from backend.capabilities.lights.catalog import EMPTY_CATALOG, LightCatalog, LightTarget
-from backend.capabilities.lights.home_assistant import HomeAssistantLightsProvider
+from backend.capabilities.lights.home_assistant import (
+    HomeAssistantLightsProvider,
+    live_context_reader,
+)
 from backend.capabilities.mcp.connection import BackoffPolicy, McpConnection
 from backend.capabilities.mcp.transport import McpTransport
 from backend.capabilities.music.capability import MusicCapability
@@ -1509,6 +1513,9 @@ class _UnavailableLights:
         """Know no target."""
         return None
 
+    def note_miss(self) -> None:
+        """Ignore a miss; there is no target list to read again."""
+
     def provider_tools(self) -> tuple[str, ...]:
         """Report no provider tools."""
         return ()
@@ -1738,8 +1745,11 @@ def build_capability_host(
                     # Equal jitter, so several clients do not reconnect in step.
                     BackoffPolicy(jitter=lambda delay, rng=rng: rng.uniform(delay / 2, delay)),
                 )
+                registry = HomeRegistry(
+                    live_context_reader(connection, call_timeout_s=config.tool_timeout_s), clock
+                )
                 provider = HomeAssistantLightsProvider(
-                    connection, clock, call_timeout_s=config.tool_timeout_s
+                    connection, clock, registry=registry, call_timeout_s=config.tool_timeout_s
                 )
             capabilities.append(
                 LightsCapability(

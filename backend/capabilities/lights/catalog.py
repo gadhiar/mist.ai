@@ -1,31 +1,65 @@
-"""The catalog of light targets (light names and areas), parsed from `GetLiveContext` text.
+"""The catalog of light targets: the lights view of the home registry's snapshot.
 
-The catalog is what lets a short utterance name a light: the fast path matches "turn off the
-bedroom" only when "bedroom" is a known target, the router routes on target names, and the
-decode grammar can offer the targets as an enum.
+A target is a light's name or alias, or an area holding a light, as Home Assistant reported them
+(`HomeSnapshot.of_domain("light")`). The capability resolves a call's free-string target here
+and writes the targets into its tools' target description; the fast path and the router read
+them too until they are removed.
 
-The layout parsed here is the one Home Assistant 2026.11 returned on 26 Nov: a JSON object whose
-`result` string holds a header line, then a YAML list with one mapping per exposed entity,
-carrying `names` (aliases joined by commas), `domain`, `state`, `areas` when it has one, and
-`attributes` when it has any; plain text without the wrapper reads the same. Only that one
-server's output has been read, so the parser stays defensive: any text it cannot read gives an
-empty catalog rather than an exception, and an empty catalog only costs the enum, the dynamic
-keywords and the target-only fast path.
+Matching ignores case, apostrophes, punctuation and spacing, and reads number words as digits,
+so "Kid's Lamp" matches "kids lamp" and "Bedroom Two" matches "bedroom 2", the forms the fast
+path hands over. The key is this module's own: it does not strip courtesies or rewrite times as
+the utterance normaliser does, since a name is not an utterance.
 """
 
 from __future__ import annotations
 
-import json
-from collections.abc import Iterable, Mapping
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 
-import yaml
+from ..home_registry import HomeEntity, HomeSnapshot
 
-from ..intents import normalize_utterance
+LIGHT_DOMAIN = "light"
 
-_LIGHT_DOMAIN = "light"
-_LIST_ITEM = "- "
+LIGHT_LIST_NOT_LOADED = "the light list has not loaded yet"
+"""Why a call is `unavailable` while Home Assistant lists `GetLiveContext` and no read answered."""
+
+# The ASCII apostrophe, the left and right single quotation marks and the modifier apostrophe.
+_APOSTROPHES = re.compile("['‘’ʼ]")
+_PUNCTUATION = re.compile(r"[^\w\s]")
+_UNITS = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+}
+_TENS = {
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,29 +76,19 @@ class LightTarget:
 
 
 @dataclass(frozen=True, slots=True)
-class LightEntity:
-    """One exposed light.
-
-    Attributes:
-        names: Its name first, then any aliases.
-        areas: The areas it is in; empty when it has none.
-        state: Its state as Home Assistant reported it ("on", "off", "unavailable"), or None.
-    """
-
-    names: tuple[str, ...]
-    areas: tuple[str, ...]
-    state: str | None
-
-
-@dataclass(frozen=True, slots=True)
 class LightCatalog:
-    """The lights Home Assistant exposed at the last refresh."""
+    """The lights of one home registry snapshot."""
 
-    lights: tuple[LightEntity, ...] = ()
+    lights: tuple[HomeEntity, ...] = ()
+
+    @classmethod
+    def from_snapshot(cls, snapshot: HomeSnapshot) -> LightCatalog:
+        """Return the catalog of the snapshot's lights."""
+        return cls(lights=snapshot.of_domain(LIGHT_DOMAIN))
 
     @property
     def is_empty(self) -> bool:
-        """True when no light is known, as before the first refresh."""
+        """True when no light is known, as before the first read."""
         return not self.lights
 
     @property
@@ -82,7 +106,7 @@ class LightCatalog:
         return _unique((*self.names, *self.areas))
 
     def resolve(self, text: str) -> LightTarget | None:
-        """Match `text` to a light name, else an area, ignoring case, spacing and punctuation.
+        """Match `text` to a light name, else an area (module docstring for the matching).
 
         A name wins over an area spelled the same, because it is the narrower action.
         """
@@ -95,7 +119,7 @@ class LightCatalog:
                 return LightTarget(kind="area", value=area)
         return None
 
-    def lights_for(self, target: LightTarget | None) -> tuple[LightEntity, ...]:
+    def lights_for(self, target: LightTarget | None) -> tuple[HomeEntity, ...]:
         """Return the lights a target covers; every light for None."""
         if target is None:
             return self.lights
@@ -111,75 +135,26 @@ class LightCatalog:
 EMPTY_CATALOG = LightCatalog()
 
 
-def live_context_body(text: str) -> str:
-    """Return the context text itself, unwrapped from a JSON `result` when it has one."""
-    stripped = text.strip()
-    if stripped.startswith("{"):
-        try:
-            decoded = json.loads(stripped)
-        except ValueError:
-            return stripped
-        if isinstance(decoded, Mapping) and isinstance(decoded.get("result"), str):
-            return decoded["result"].strip()
-    return stripped
-
-
-def parse_live_context(text: str) -> LightCatalog:
-    """Parse the lights out of `GetLiveContext` text (module docstring for the layout).
-
-    Returns:
-        The lights found, in the text's order; `EMPTY_CATALOG` when the text cannot be read.
-        Entities of other domains are left out. Never raises on bad input.
-    """
-    body = live_context_body(text)
-    lines = body.splitlines()
-    start = next((i for i, line in enumerate(lines) if line.startswith(_LIST_ITEM)), None)
-    if start is None:
-        return EMPTY_CATALOG
-    try:
-        entries = yaml.safe_load("\n".join(lines[start:]))
-    except yaml.YAMLError:
-        return EMPTY_CATALOG
-    if not isinstance(entries, list):
-        return EMPTY_CATALOG
-    lights = tuple(light for light in (_entity(entry) for entry in entries) if light is not None)
-    return LightCatalog(lights=lights)
-
-
-def _entity(entry: object) -> LightEntity | None:
-    if not isinstance(entry, Mapping) or entry.get("domain") != _LIGHT_DOMAIN:
-        return None
-    names = _phrases(entry.get("names"))
-    if not names:
-        return None
-    return LightEntity(names=names, areas=_phrases(entry.get("areas")), state=_state(entry))
-
-
-def _phrases(value: object) -> tuple[str, ...]:
-    """Read a comma-joined string or a list of strings; anything else reads as none."""
-    if isinstance(value, str):
-        parts: Iterable[object] = value.split(",")
-    elif isinstance(value, list):
-        parts = value
-    else:
-        return ()
-    return tuple(" ".join(part.split()) for part in parts if isinstance(part, str) and part.strip())
-
-
-def _state(entry: Mapping[object, object]) -> str | None:
-    state = entry.get("state")
-    # YAML reads an unquoted `on` or `off` as a boolean.
-    if isinstance(state, bool):
-        return "on" if state else "off"
-    if isinstance(state, str) and state.strip():
-        return state.strip()
-    return None
-
-
 def _key(text: str) -> str:
-    # The fast path hands over targets in `normalize_utterance` form ("kids lamp" for "Kid's
-    # Lamp"), so the catalog compares in that form too.
-    return normalize_utterance(text, ())
+    words = _PUNCTUATION.sub(" ", _APOSTROPHES.sub("", text.casefold())).split()
+    return " ".join(_digits(words))
+
+
+def _digits(words: list[str]) -> list[str]:
+    """Turn number words from zero to ninety-nine into digits ("twenty one" gives "21")."""
+    out: list[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        following = words[index + 1] if index + 1 < len(words) else ""
+        if word in _TENS and 0 < _UNITS.get(following, 0) < 10:
+            out.append(str(_TENS[word] + _UNITS[following]))
+            index += 2
+            continue
+        number = _TENS.get(word, _UNITS.get(word))
+        out.append(word if number is None else str(number))
+        index += 1
+    return out
 
 
 def _unique(values: Iterable[str]) -> tuple[str, ...]:

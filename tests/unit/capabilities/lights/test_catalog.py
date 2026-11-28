@@ -1,170 +1,106 @@
-"""Tests for the light target catalog parsed from Home Assistant's `GetLiveContext` text."""
+"""Tests for the light target catalog, the lights view of the home registry's snapshot."""
 
 from __future__ import annotations
 
-import json
-
 import pytest
 
-from backend.capabilities.lights.catalog import (
-    EMPTY_CATALOG,
-    LightCatalog,
-    LightEntity,
-    LightTarget,
-    live_context_body,
-    parse_live_context,
+from backend.capabilities.home_registry import HomeEntity, HomeSnapshot
+from backend.capabilities.lights.catalog import EMPTY_CATALOG, LightCatalog, LightTarget
+from tests.unit.capabilities.fakes import DEFAULT_START
+
+
+def _light(*names: str, areas: tuple[str, ...] = (), state: str | None = "off") -> HomeEntity:
+    return HomeEntity(names=names, domain="light", areas=areas, state=state)
+
+
+# Synthetic names only: three domains, and a fan alone in the Hall.
+SNAPSHOT = HomeSnapshot(
+    entities=(
+        _light("Bedroom Lamp", areas=("Bedroom",)),
+        _light("Ceiling Light", "Big Light", areas=("Kitchen",), state="on"),
+        _light("Desk Strip", state="unavailable"),
+        HomeEntity(names=("Kettle",), domain="switch", areas=("Kitchen",), state="off"),
+        HomeEntity(names=("Hall Fan",), domain="fan", areas=("Hall",), state="on"),
+        _light("Sofa Lamp", areas=("Living Room",), state="on"),
+    ),
+    refreshed_at=DEFAULT_START,
 )
-
-# Written to the layout the fake Home Assistant models (`DEFAULT_LIVE_CONTEXT`): a header line,
-# then a YAML list with one mapping per exposed entity, aliases joined by commas. Synthetic
-# names only.
-LIVE_CONTEXT = (
-    "Live Context: An overview of the areas and the devices in this smart home:\n"
-    "- names: Bedroom Lamp\n"
-    "  domain: light\n"
-    "  state: 'off'\n"
-    "  areas: Bedroom\n"
-    "- names: Ceiling Light, Big Light\n"
-    "  domain: light\n"
-    "  state: 'on'\n"
-    "  areas: Kitchen\n"
-    "  attributes:\n"
-    "    brightness: 128\n"
-    "- names: Desk Strip\n"
-    "  domain: light\n"
-    "  state: unavailable\n"
-    "- names: Kettle\n"
-    "  domain: switch\n"
-    "  state: 'off'\n"
-    "  areas: Kitchen\n"
-    "- names: Sofa Lamp\n"
-    "  domain: light\n"
-    "  state: on\n"
-    "  areas: Living Room\n"
-)
+CATALOG = LightCatalog.from_snapshot(SNAPSHOT)
 
 
-# The shape Home Assistant 2026.11 returned on 26 Nov: quoted states, `attributes` holding quoted
-# brightness values, a scene with no area, a scene whose state is a timestamp, the whole text
-# inside a JSON object's `result`. Invented names.
-LIVE_CONTEXT_2026_11 = (
-    "Live Context: An overview of the areas and the devices in this smart home:\n"
-    "- names: Reading Lamp\n"
-    "  domain: light\n"
-    "  state: 'on'\n"
-    "  areas: Study\n"
-    "  attributes:\n"
-    "    brightness: '178'\n"
-    "    brightness_pct: '70'\n"
-    "- names: Porch Light\n"
-    "  domain: light\n"
-    "  state: 'off'\n"
-    "  areas: Front Porch\n"
-    "- names: Evening Glow\n"
-    "  domain: scene\n"
-    "  state: unknown\n"
-    "- names: Movie Night\n"
-    "  domain: scene\n"
-    "  state: '2026-11-20T18:04:11.123456+00:00'\n"
-    "  areas: Study\n"
-)
+class TestFromSnapshot:
+    def test_keeps_the_lights_of_the_snapshot_only(self):
+        assert CATALOG.lights == SNAPSHOT.of_domain("light")
+        assert [light.names[0] for light in CATALOG.lights] == [
+            "Bedroom Lamp",
+            "Ceiling Light",
+            "Desk Strip",
+            "Sofa Lamp",
+        ]
 
-
-class TestParseTheNovember2026Shape:
-    def test_json_wrapped_text_parses_as_the_same_text_unwrapped(self):
-        wrapped = json.dumps({"result": LIVE_CONTEXT_2026_11})
-
-        assert parse_live_context(wrapped) == parse_live_context(LIVE_CONTEXT_2026_11)
-
-    def test_keeps_the_lights_and_leaves_out_the_scenes(self):
-        catalog = parse_live_context(json.dumps({"result": LIVE_CONTEXT_2026_11}))
-
-        assert catalog.lights == (
-            LightEntity(names=("Reading Lamp",), areas=("Study",), state="on"),
-            LightEntity(names=("Porch Light",), areas=("Front Porch",), state="off"),
-        )
-        assert catalog.targets() == ("Front Porch", "Porch Light", "Reading Lamp", "Study")
-
-
-class TestParse:
-    def test_extracts_light_names_and_areas_from_the_documented_shape(self):
-        catalog = parse_live_context(LIVE_CONTEXT)
-        assert catalog.names == (
+    def test_names_include_aliases_and_areas_are_those_holding_a_light(self):
+        assert CATALOG.names == (
             "Bedroom Lamp",
             "Big Light",
             "Ceiling Light",
             "Desk Strip",
             "Sofa Lamp",
         )
-        assert catalog.areas == ("Bedroom", "Kitchen", "Living Room")
+        assert CATALOG.areas == ("Bedroom", "Kitchen", "Living Room")
 
-    def test_keeps_lights_only_with_their_states(self):
-        catalog = parse_live_context(LIVE_CONTEXT)
-        assert catalog.lights == (
-            LightEntity(names=("Bedroom Lamp",), areas=("Bedroom",), state="off"),
-            LightEntity(names=("Ceiling Light", "Big Light"), areas=("Kitchen",), state="on"),
-            LightEntity(names=("Desk Strip",), areas=(), state="unavailable"),
-            # An unquoted `on` is a YAML boolean; it still reads as the state "on".
-            LightEntity(names=("Sofa Lamp",), areas=("Living Room",), state="on"),
-        )
+    def test_an_empty_snapshot_gives_the_empty_catalog(self):
+        empty = HomeSnapshot(entities=(), refreshed_at=None)
 
-    def test_reads_the_text_inside_a_json_result_wrapper(self):
-        wrapped = json.dumps({"success": True, "result": LIVE_CONTEXT})
-        assert parse_live_context(wrapped) == parse_live_context(LIVE_CONTEXT)
-        assert live_context_body(wrapped) == LIVE_CONTEXT.strip()
-
-    def test_accepts_list_valued_names_and_areas(self):
-        text = "- names: [Hall Light]\n  domain: light\n  state: 'off'\n  areas: [Hall, Stairs]\n"
-        catalog = parse_live_context(text)
-        assert catalog.names == ("Hall Light",)
-        assert catalog.areas == ("Hall", "Stairs")
-
-    @pytest.mark.parametrize(
-        "text",
-        [
-            "",
-            "Live Context: nothing exposed",
-            "- names: [unclosed\n  domain: light",
-            "{not json",
-            json.dumps({"success": False}),
-            json.dumps([1, 2]),
-            "- just a string\n- 42\n",
-            "- names: 7\n  domain: light\n",
-            "key: value\n",
-            "\x00\x01 binary",
-        ],
-    )
-    def test_unparseable_text_gives_an_empty_catalog_without_raising(self, text):
-        assert parse_live_context(text) == EMPTY_CATALOG
-        assert parse_live_context(text).targets() == ()
+        assert LightCatalog.from_snapshot(empty) == EMPTY_CATALOG
 
 
 class TestCatalog:
     def test_targets_are_names_and_areas_sorted_without_case_duplicates(self):
         catalog = LightCatalog(
             lights=(
-                LightEntity(names=("kitchen",), areas=("Kitchen",), state="on"),
-                LightEntity(names=("Bedroom Lamp",), areas=("Bedroom",), state="off"),
+                _light("kitchen", areas=("Kitchen",), state="on"),
+                _light("Bedroom Lamp", areas=("Bedroom",)),
             )
         )
         assert catalog.targets() == ("Bedroom", "Bedroom Lamp", "kitchen")
 
     def test_resolve_ignores_case_and_prefers_a_light_name(self):
-        catalog = parse_live_context(LIVE_CONTEXT)
-        assert catalog.resolve("bedroom lamp") == LightTarget(kind="name", value="Bedroom Lamp")
-        assert catalog.resolve("  LIVING   room ") == LightTarget(kind="area", value="Living Room")
-        assert catalog.resolve("big light") == LightTarget(kind="name", value="Big Light")
-        assert catalog.resolve("garage") is None
+        assert CATALOG.resolve("bedroom lamp") == LightTarget(kind="name", value="Bedroom Lamp")
+        assert CATALOG.resolve("  LIVING   room ") == LightTarget(kind="area", value="Living Room")
+        assert CATALOG.resolve("big light") == LightTarget(kind="name", value="Big Light")
+        assert CATALOG.resolve("garage") is None
+
+    def test_an_area_without_a_light_does_not_resolve(self):
+        assert CATALOG.resolve("hall") is None
 
     def test_lights_for_a_target(self):
-        catalog = parse_live_context(LIVE_CONTEXT)
-        kitchen = catalog.lights_for(LightTarget(kind="area", value="Kitchen"))
+        kitchen = CATALOG.lights_for(LightTarget(kind="area", value="Kitchen"))
         assert [light.names[0] for light in kitchen] == ["Ceiling Light"]
-        lamp = catalog.lights_for(LightTarget(kind="name", value="Sofa Lamp"))
+        lamp = CATALOG.lights_for(LightTarget(kind="name", value="Sofa Lamp"))
         assert [light.names[0] for light in lamp] == ["Sofa Lamp"]
-        assert len(catalog.lights_for(None)) == 4
+        assert len(CATALOG.lights_for(None)) == 4
 
     def test_empty_catalog(self):
         assert EMPTY_CATALOG.is_empty
-        assert not parse_live_context(LIVE_CONTEXT).is_empty
+        assert not CATALOG.is_empty
         assert EMPTY_CATALOG.resolve("bedroom") is None
+
+
+class TestMatchingKey:
+    """The catalog's own key keeps the matching the fast path relied on."""
+
+    @pytest.mark.parametrize(
+        ("name", "said"),
+        [
+            pytest.param("Kid's Lamp", "kids lamp", id="ascii-apostrophe"),
+            pytest.param("Kid’s Lamp", "KIDS LAMP", id="curly-apostrophe"),
+            pytest.param("Bedroom Two", "bedroom 2", id="number-word"),
+            pytest.param("Lamp 21", "lamp twenty one", id="compound-number-word"),
+            pytest.param("Hall-Light (Upstairs)", "hall light upstairs", id="punctuation"),
+            pytest.param("Reading   Lamp", " reading lamp ", id="spacing"),
+        ],
+    )
+    def test_resolves_the_same_light_however_it_is_written(self, name, said):
+        catalog = LightCatalog(lights=(_light(name),))
+
+        assert catalog.resolve(said) == LightTarget(kind="name", value=name)
