@@ -476,3 +476,13 @@ class TestVoiceContract:
         )
 
         assert (record.ack, record.view, record.source) == ("Starting it.", "timers", "fastpath")
+
+
+class TestToolSpecPinned:
+    """A pinned tool stays on the tool surface whatever the budget (the capability catalog)."""
+
+    def test_pinned_defaults_to_false(self):
+        assert make_tool_spec("x.do").pinned is False
+
+    def test_pinned_can_be_set(self):
+        assert dataclasses.replace(make_tool_spec("x.do"), pinned=True).pinned is True
