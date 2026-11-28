@@ -11,8 +11,14 @@ directory of its own and written as canonical JSON to `<out>/<case_id>.json`.
 all-MiniLM-L6-v2 from the backend image's `/opt/models`; `fake` is `ConceptEmbedder`, for
 tests and machines without the model.
 
-The config is `KnowledgeConfig.from_env()` and the capability environment is the process's
-own, so run it inside the backend container to render under production's settings.
+The knowledge config is `KnowledgeConfig.from_env()`, so run it inside the backend container
+to render under production's knowledge settings. No capability environment is passed: the
+fixture world parses only the variables `fixture_world.capability_config` sets, so the
+capabilities run on the code's default settings over the case's `state.capabilities.enabled`.
+Production's daily instance, as of 2026-11-27, sets no `MIST_CAPABILITY_POLICY_FILE`, no
+`MIST_CAPABILITIES`, no lights default target and no alarm or ring overrides, so it runs on
+the same defaults, and a lights act the policy holds for confirmation is held as production
+holds it.
 
 Output is counts only: no case text, no prompt text. Exit 0 when every case is captured, 2
 on a bad argument or a case file that does not read or validate (nothing is rendered), and
