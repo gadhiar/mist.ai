@@ -152,6 +152,89 @@ class TestTheServingIdentity:
         assert world.service.received == []
 
 
+_PRE_1_4_0_REASON = (
+    "service contract 1.3.0 predates 1.4.0, which carries a turn's actions; "
+    "upgrade the extraction service"
+)
+
+
+class TestTheTurnActionsFloor:
+    """A 1.3.0 service ignores `ExtractRequest.actions` (no field forbids extras), so the
+    dispatcher waits on it rather than send actions it would drop."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bound", [False, True], ids=["unbound", "bound"])
+    async def test_a_1_3_0_service_with_a_serving_identity_stalls_naming_its_contract(
+        self, backlog_world, ts, bound
+    ):
+        # Arrange
+        world = backlog_world
+        if bound:
+            world.bind_active_epoch()
+        _log(world, ts, 0)
+        world.service.contract_version = "1.3.0"
+        dispatcher = world.build_dispatcher()
+
+        # Act
+        await dispatcher.start()
+        await wait_until(lambda: dispatcher.state == "stalled")
+
+        # Assert
+        assert dispatcher.reason == _PRE_1_4_0_REASON
+        assert world.service.received == []
+        assert world.attempts() == []
+        assert world.curation.calls == []
+
+    @pytest.mark.asyncio
+    async def test_the_serving_identity_checks_come_first(self, backlog_world, ts):
+        world = backlog_world
+        world.bind_active_epoch()
+        _log(world, ts, 0)
+        world.service.contract_version = "1.3.0"
+        world.service.serving_components["n_ctx"] = 32768
+        dispatcher = world.build_dispatcher()
+
+        await dispatcher.start()
+        await wait_until(lambda: dispatcher.state == "epoch_mismatch")
+
+        assert dispatcher.reason.startswith("service serving identity ")
+        assert world.service.received == []
+
+    @pytest.mark.asyncio
+    async def test_the_wait_is_logged_once_however_often_the_service_is_checked(
+        self, backlog_world, ts, caplog
+    ):
+        world = backlog_world
+        world.bind_active_epoch()
+        _log(world, ts, 0)
+        world.service.contract_version = "1.3.0"
+        dispatcher = world.build_dispatcher()
+
+        with caplog.at_level(logging.INFO, logger=DISPATCHER_LOGGER):
+            await dispatcher.start()
+            await wait_until(lambda: dispatcher.state == "stalled")
+            calls = world.service.info_calls
+            await wait_until(lambda: world.service.info_calls >= calls + 3)
+
+        lines = [r for r in caplog.records if "predates 1.4.0" in r.getMessage()]
+        assert len(lines) == 1
+
+    @pytest.mark.asyncio
+    async def test_upgrading_the_service_resumes(self, backlog_world, ts):
+        world = backlog_world
+        world.bind_active_epoch()
+        event_id = _log(world, ts, 0)
+        world.service.contract_version = "1.3.0"
+        dispatcher = world.build_dispatcher()
+        await dispatcher.start()
+        await wait_until(lambda: dispatcher.state == "stalled")
+
+        world.service.contract_version = "1.4.0"
+        await wait_until(lambda: world.curation.event_ids == [event_id])
+
+        assert [r.event_id for r in world.service.received] == [event_id]
+
+
 class TestTheJob:
     @pytest.mark.asyncio
     async def test_the_expect_carries_the_epochs_serving_identity(self, backlog_world, ts):

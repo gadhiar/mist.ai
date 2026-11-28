@@ -184,6 +184,7 @@ from .store import (
     age_ms,
     compose_epoch_model_hash,
 )
+from .turn_actions import turn_actions
 
 logger = logging.getLogger(__name__)
 
@@ -226,6 +227,19 @@ def _predates_serving_identity(contract_version: str) -> bool:
     except ValueError:
         return False
     return major_minor < (1, 3)
+
+
+def _predates_turn_actions(contract_version: str) -> bool:
+    """True for a contract older than 1.4.0, the first to carry `ExtractRequest.actions`.
+
+    A 1.3.0 service ignores the field (no model forbids extras), so a turn's
+    actions sent to it would be dropped without a word.
+    """
+    try:
+        major_minor = tuple(int(part) for part in contract_version.split(".")[:2])
+    except ValueError:
+        return False
+    return major_minor < (1, 4)
 
 
 class ExtractionDispatcher:
@@ -811,6 +825,18 @@ class ExtractionDispatcher:
                 ),
             )
             return _Wait(self._settings.stall_recheck_s, True)
+        if _predates_turn_actions(info.contract_version):
+            # After the identity checks, so a service that is also on another
+            # identity is reported as that first. `_set_state` logs the stall
+            # once, not at every recheck.
+            self._set_state(
+                STATE_STALLED,
+                reason=(
+                    f"service contract {info.contract_version} predates 1.4.0, which carries "
+                    "a turn's actions; upgrade the extraction service"
+                ),
+            )
+            return _Wait(self._settings.stall_recheck_s, True)
         return info
 
     @staticmethod
@@ -1057,6 +1083,9 @@ class ExtractionDispatcher:
                 serving_identity=epoch.serving_identity,
             ),
             derivation=derivation,
+            # Rebuilt from the stored row on every dispatch, so each epoch
+            # sends the turn the same actions.
+            actions=turn_actions(turn["tool_calls"]),
         )
 
         attempt = self._store.next_attempt_number(head.event_id, epoch)

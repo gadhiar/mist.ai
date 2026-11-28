@@ -36,6 +36,7 @@ from backend.extraction_contract import (
     error_envelope,
     is_compatible,
 )
+from backend.extraction_contract.models import TurnAction
 
 # ---------------------------------------------------------------------------
 # Round-trip fixtures -- one minimal-but-valid instance per model
@@ -450,14 +451,14 @@ class TestInfoResponseServingConfig:
 
 
 class TestContractVersion:
-    def test_the_contract_is_1_3_0(self):
-        assert CONTRACT_VERSION == "1.3.0"
+    def test_the_contract_is_1_4_0(self):
+        assert CONTRACT_VERSION == "1.4.0"
 
     def test_this_contract_accepts_its_own_version(self):
         assert is_compatible(CONTRACT_VERSION) is True
 
-    @pytest.mark.parametrize("version", ["1.2.0", "1.3.0"])
-    def test_a_1_2_0_and_a_1_3_0_peer_are_compatible(self, version):
+    @pytest.mark.parametrize("version", ["1.2.0", "1.3.0", "1.4.0"])
+    def test_a_1_2_0_1_3_0_and_1_4_0_peer_are_compatible(self, version):
         assert is_compatible(version) is True
 
 
@@ -620,6 +621,54 @@ class TestStage2Calls:
 
         with pytest.raises(ValidationError):
             ExtractResponse.model_validate(payload)
+
+
+class TestTurnActions:
+    """Contract 1.4.0 adds a turn's capability actions to the request, empty by default."""
+
+    def test_a_1_3_0_request_validates_with_no_actions(self):
+        payload = _extract_request().model_dump(mode="json")
+        payload["contract_version"] = "1.3.0"
+        del payload["actions"]
+
+        request = ExtractRequest.model_validate(payload)
+
+        assert request.actions == []
+
+    def test_a_request_carries_its_actions_in_order(self):
+        actions = [
+            TurnAction(
+                tool="alarms.set", arguments="set an alarm for 6:15 am on weekdays", status="ok"
+            ),
+            TurnAction(tool="timers.start", arguments="", status="invalid_args"),
+        ]
+        request = _extract_request().model_copy(update={"actions": actions})
+
+        restored = ExtractRequest.model_validate(request.model_dump(mode="json"))
+
+        assert restored.actions == actions
+        assert request.model_dump(mode="json")["actions"] == [
+            {
+                "tool": "alarms.set",
+                "arguments": "set an alarm for 6:15 am on weekdays",
+                "status": "ok",
+            },
+            {"tool": "timers.start", "arguments": "", "status": "invalid_args"},
+        ]
+
+    def test_the_default_is_not_shared_between_requests(self):
+        first = _extract_request()
+        first.actions.append(TurnAction(tool="t.x", arguments="", status="ok"))
+
+        assert _extract_request().actions == []
+
+    @pytest.mark.parametrize("missing", ["tool", "arguments", "status"])
+    def test_an_action_needs_each_field(self, missing):
+        fields = {"tool": "alarms.set", "arguments": "", "status": "ok"}
+        del fields[missing]
+
+        with pytest.raises(ValidationError):
+            TurnAction.model_validate(fields)
 
 
 class TestCutoverStatusChecked:
