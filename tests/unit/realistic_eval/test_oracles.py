@@ -115,6 +115,11 @@ def _req(capture: dict, site: str) -> dict:
     return found["llm_request"]
 
 
+def _routed(capture: dict) -> bool:
+    routed = capture["stages"]["routed"]
+    return bool(routed and routed["capabilities"])
+
+
 def _main_pass_keys(captures: dict) -> list[str]:
     return sorted(
         key
@@ -153,7 +158,7 @@ def _turn(messages: list[dict]) -> tuple[int, str, dict[str, str]]:
 def _strip(messages: list[dict], *slots: str) -> list[dict]:
     """`messages` without the named slots' messages.
 
-    Slots: turn, actions, conventions, profile and template.
+    Slots: turn, conventions, profile and template.
     """
     drop: set[int] = set()
     if "turn" in slots:
@@ -161,8 +166,6 @@ def _strip(messages: list[dict], *slots: str) -> list[dict]:
         drop |= set(range(start, _turn_index(messages) + 1))
     for i, m in enumerate(messages):
         text = m["content"] if isinstance(m["content"], str) else ""
-        if "actions" in slots and m["role"] == "system" and text.startswith(ACTIONS):
-            drop.add(i)
         if "conventions" in slots and m["role"] == "user" and text.startswith(CONVENTIONS):
             drop.add(i)
         if "profile" in slots and m["role"] == "user" and text.startswith(PROFILE):
@@ -288,13 +291,15 @@ def test_c0_is_the_identity_and_records_the_condition(captures):
 
 
 def test_every_condition_returns_a_valid_record_and_never_touches_kwargs(captures):
-    for key in _main_pass_keys(captures):
+    for key in sorted(captures):
         capture = _cap(captures, key)
         for condition in TRANSFORMS:
             out = oracles.apply_condition(capture, condition, life_facts=LIFE_FACTS)
             assert out["condition"] == condition
             assert validate(REC_CAPTURE, out) == [], (key, condition)
             kept = {r["site"]: r["kwargs"] for r in capture["requests"]}
+            if condition in ("C2", "C5") and _routed(capture):
+                kept = {"pass1": capture["bypass_pass1"]["kwargs"]}
             for entry in out["requests"]:
                 assert entry["kwargs"] == kept[entry["site"]], (key, condition, entry["site"])
             assert capture == captures[key]
@@ -410,7 +415,7 @@ async def test_c2_renders_capability_tools_from_to_args_schema(captures, tmp_pat
     capture = _cap(captures, "F3-g01.r2")
     out = oracles.apply_condition(capture, "C2")
     tools = _req(out, "pass1")["tools"]
-    base = _req(capture, "pass1")["tools"]
+    base = capture["bypass_pass1"]["llm_request"]["tools"]
     assert tools[: len(base)] == base
     added = tools[len(base) :]
     assert added == _function_tools(capture)
@@ -423,23 +428,86 @@ async def test_c2_renders_capability_tools_from_to_args_schema(captures, tmp_pat
     assert {t["function"]["name"]: t["function"]["parameters"] for t in added} == expected
 
 
-def test_c2_drops_the_decoder_and_the_actions_block_it_decided(captures):
+def _assert_replays_the_bypass(capture: dict) -> None:
+    """C2 and C5 return the bypass request, conditioned, as the one `pass1` entry."""
+    bypass = capture["bypass_pass1"]
+    assert _find(bypass["llm_request"]["messages"], ACTIONS) is None, "no route, no actions"
+    for condition in ("C2", "C5"):
+        out = oracles.apply_condition(capture, condition, life_facts=LIFE_FACTS)
+        assert [r["site"] for r in out["requests"]] == ["pass1"], condition
+        (entry,) = out["requests"]
+        assert entry["kwargs"] == bypass["kwargs"], condition
+        assert entry["llm_request"] == _t(bypass["llm_request"], condition, capture, LIFE_FACTS)
+        assert out["bypass_pass1"] == bypass, "the bypass request is kept as rendered"
+        assert validate(REC_CAPTURE, out) == []
+    request = _req(oracles.apply_condition(capture, "C2"), "pass1")
+    assert request["messages"] == bypass["llm_request"]["messages"]
+    assert request["tools"] == [*bypass["llm_request"]["tools"], *_function_tools(capture)]
+
+
+def test_c2_on_a_decoder_only_capture_replays_the_bypass_request(captures):
+    capture = _cap(captures, LIGHTS_DECODER)
+    assert [r["site"] for r in capture["requests"]] == ["decoder"]
+    _assert_replays_the_bypass(capture)
+
+
+def test_c2_on_a_routed_also_reply_capture_replays_the_bypass_request(captures):
     capture = _cap(captures, "F3-g01.r2")
     assert [r["site"] for r in capture["requests"]] == ["decoder", "pass1"]
     assert _find(_req(capture, "pass1")["messages"], ACTIONS) is not None
+    _assert_replays_the_bypass(capture)
+
+
+def test_c2_on_a_routed_capture_without_the_bypass_request_is_refused(captures):
+    for key in (LIGHTS_DECODER, "F3-g01.r2"):
+        capture = _cap(captures, key)
+        del capture["bypass_pass1"]
+        for condition in ("C2", "C5"):
+            with pytest.raises(oracles.OracleError, match=r"bypass_pass1.*re-render"):
+                oracles.apply_condition(capture, condition, life_facts=LIFE_FACTS)
+        null = oracles.apply_condition(capture, "C2-null")
+        assert [r["site"] for r in null["requests"]] == [r["site"] for r in capture["requests"]]
+
+
+def test_c2_on_an_unrouted_capture_uses_its_own_pass_one(captures):
+    capture = _cap(captures, "F10-g01.r2")
+    assert not _routed(capture) and "bypass_pass1" not in capture
+    assert [r["site"] for r in capture["requests"]] == ["pass1", "pass2_gold"]
+    (pass1,) = (r for r in capture["requests"] if r["site"] == "pass1")
     for condition in ("C2", "C5"):
         out = oracles.apply_condition(capture, condition, life_facts=LIFE_FACTS)
-        assert [r["site"] for r in out["requests"]] == ["pass1"]
-        assert _find(_req(out, "pass1")["messages"], ACTIONS) is None
+        assert out["requests"] == [
+            {
+                "site": "pass1",
+                "llm_request": _t(pass1["llm_request"], condition, capture, LIFE_FACTS),
+                "kwargs": pass1["kwargs"],
+            }
+        ]
 
 
-def test_c2_on_a_decoder_only_capture_is_refused_with_the_reason(captures):
+def test_c2_and_c5_records_are_idempotent(captures):
+    for key in (LIGHTS_DECODER, "F3-g01.r2", "F10-g01.r2", "F1-g01.r1"):
+        capture = _cap(captures, key)
+        for condition in ("C2", "C5"):
+            once = oracles.apply_condition(capture, condition, life_facts=LIFE_FACTS)
+            twice = oracles.apply_condition(once, condition, life_facts=LIFE_FACTS)
+            assert canonical_json(twice) == canonical_json(once), (key, condition)
+
+
+def test_transform_request_refuses_a_decoder_request_under_c2_and_c5(captures):
     capture = _cap(captures, LIGHTS_DECODER)
-    assert [r["site"] for r in capture["requests"]] == ["decoder"]
-    with pytest.raises(oracles.OracleError, match="no main-pass request"):
-        oracles.apply_condition(capture, "C2")
-    out = oracles.apply_condition(capture, "C2-null")
-    assert out["requests"] == capture["requests"], "C2-null keeps the router and decoder"
+    decoder = _req(capture, "decoder")
+    for condition in ("C2", "C5"):
+        with pytest.raises(oracles.OracleError, match="bypasses the decoder"):
+            _t(decoder, condition, capture, LIFE_FACTS)
+    assert _t(decoder, "C2-null", capture, LIFE_FACTS) == _t(decoder, "C0", capture)
+
+
+def test_c2_null_on_a_decoder_only_capture_keeps_the_router_and_decoder(captures):
+    capture = _cap(captures, LIGHTS_DECODER)
+    for condition in ("C2-null", "C5-null"):
+        out = oracles.apply_condition(capture, condition, life_facts=LIFE_FACTS)
+        assert out["requests"] == capture["requests"], condition
 
 
 def test_c2_null_keeps_the_decoder_and_the_actions_block(captures):
@@ -553,11 +621,11 @@ _TOUCHES = {
     "C1-null": ("turn",),
     "C4": ("turn",),
     "C4-null": ("turn",),
-    "C2": ("actions",),
+    "C2": (),
     "C2-null": (),
     "C3": ("conventions", "profile", "template"),
     "C3-null": ("conventions",),
-    "C5": ("turn", "actions", "conventions", "profile", "template"),
+    "C5": ("turn", "conventions", "profile", "template"),
     "C5-null": ("turn", "conventions"),
 }
 _TURN_LABEL = {"C1": RETRIEVAL, "C1-null": RETRIEVAL, "C4": CLOCK, "C4-null": CLOCK}

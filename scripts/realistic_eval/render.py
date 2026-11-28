@@ -37,7 +37,12 @@ the driver need nothing but the capture: `case` (the full `rec-case/1` record),
 read, which `dispatch.py` rebuilds a world from) and `tool_surface` as
 {`main_pass`: the function tools pass 1 sent, `capabilities`: every capability tool's spec,
 from `fixture_world.tool_surface_of`}. `stages.fast_path` is the fast-path tool name when the
-fast path answered, else null.
+fast path answered, else null. A capture whose router routed a capability also carries
+`bypass_pass1` {`llm_request`, `kwargs`}: the pass-1 request of the same turn rendered with
+the router bypassed (`RouterBypassHost`), recorded as `requests` entries are. C2 and C5 put
+the capability tools in the main pass with the router and decoder bypassed, and a turn the
+decoder answers alone has no pass 1 of its own to carry them. Unrouted and fast-path
+captures carry no such key.
 
 Public API:
     `PRODUCTION_CONTEXT_WINDOW`, `SESSION_ID`, `USER_ID`, `GOLD_REPLY`: render constants.
@@ -50,6 +55,7 @@ Public API:
     `GoldResponder(case)`: answers each site with the case's gold.
     `RecordingProvider(wire, budget_tokens, answer)`: the tap, wrapper and recorder chain.
     `StageRecordingHost`: a `CapabilityHost` that keeps its turn's stages.
+    `RouterBypassHost`: a `StageRecordingHost` whose router routes nothing.
     `pinned(now, seed)`: the clock, stamp and id pins, as a context manager.
     `open_session(case, memory, *, embedder, workdir, ...)`: the wired handler and world.
     `capture_case(case, memory, *, embedder, render_commit, workdir, ...)`: one capture.
@@ -73,6 +79,7 @@ from types import ModuleType
 from backend.capabilities.contracts import ActionResult, PreTurnResolution, TurnPlan
 from backend.capabilities.host import CapabilityHost
 from backend.capabilities.power import FixedPower, SingleModelTiers
+from backend.capabilities.router import RouteDecision
 from backend.chat import context_budget as _context_budget_module
 from backend.chat.conversation_handler import ConversationHandler
 from backend.chat.persona_register import PersonaRegister
@@ -473,6 +480,25 @@ class StageRecordingHost(CapabilityHost):
         return {"fast_path": fast[0] if fast else None, "routed": routed, "policy": policy}
 
 
+class RouterBypassHost(StageRecordingHost):
+    """A stage host whose router routes nothing, so no decode runs and pass 1 sees no block.
+
+    `plan_turn` returns the plan production makes when no capability matches: an empty
+    route, nothing offered and no decode. C2 and C5 carry the capability tools in the main
+    pass with the router and decoder bypassed, and this is the pass-1 request they start from.
+    """
+
+    def plan_turn(self, *args, **kwargs) -> TurnPlan:
+        """The empty plan, whatever the utterance."""
+        plan = TurnPlan(
+            route=RouteDecision(capabilities=(), reasons={}, dropped={}),
+            offered=frozenset(),
+            decode=None,
+        )
+        self.plans.append(plan)
+        return plan
+
+
 # --------------------------------------------------------------------------- pins
 
 
@@ -590,6 +616,7 @@ async def open_session(
     answer: Answer | None = None,
     session_id: str = SESSION_ID,
     pin: bool = True,
+    bypass_router: bool = False,
 ) -> AsyncIterator[RenderSession]:
     """Build the handler and fixture world for `case`, pinned, and tear both down after.
 
@@ -601,6 +628,7 @@ async def open_session(
         provider: Replaces the recording chain (a test's fake provider); `recorder` is then None.
         answer: The recorder's responder; None answers with `GoldResponder(case)`.
         pin: Pin clocks and ids (`pinned`) while the session is open; a capture needs it.
+        bypass_router: Attach `RouterBypassHost`, so the turn is never routed.
     """
     work = Path(workdir)
     work.mkdir(parents=True, exist_ok=True)
@@ -651,7 +679,7 @@ async def open_session(
                 tiers=tiers,
                 session_id=session_id,
                 register=register,
-                host_class=StageRecordingHost,
+                host_class=RouterBypassHost if bypass_router else StageRecordingHost,
             )
             handler.attach_capability_host(world.host, tiers=tiers)
             session = handler.get_or_create_session(session_id, USER_ID)
@@ -672,6 +700,23 @@ async def open_session(
             sidecar.close()
 
 
+async def _bypass_pass1(
+    case: Mapping, memory: Memory, workdir: Path, session_args: Mapping[str, object]
+) -> dict:
+    """The first pass-1 request of the turn rendered with the router bypassed."""
+    async with open_session(
+        case, memory, workdir=workdir, bypass_router=True, **session_args
+    ) as session:
+        await session.run_turn()
+        if session.recorder is None:
+            raise RenderError(f"{case['case_id']}: the bypass session has no recorder")
+        pass1 = [entry for entry in session.recorder.requests if entry.site == SITE_PASS1]
+    if not pass1:
+        raise RenderError(f"{case['case_id']}: the bypass render reached no pass 1")
+    entry = pass1[0].to_json()
+    return {"llm_request": entry["llm_request"], "kwargs": entry["kwargs"]}
+
+
 async def capture_case(
     case: Mapping,
     memory: Memory,
@@ -682,20 +727,24 @@ async def capture_case(
     base_config: KnowledgeConfig | None = None,
     capability_env: Mapping[str, str] | None = None,
 ) -> dict:
-    """Run the case's turn once, gold upstream, and return its sealed `rec-capture/1` record.
+    """Run the case's turn, gold upstream, and return its sealed `rec-capture/1` record.
+
+    When the router routed a capability, the turn is rendered a second time in a fresh
+    session, under the same pins and seed, with `RouterBypassHost`; that render's first
+    pass-1 request becomes `bypass_pass1` and its other requests are dropped. Unrouted and
+    fast-path captures carry no `bypass_pass1` key.
 
     Raises:
         RenderError: The turn failed, or the record does not validate (the message names the
             fields, never their values).
     """
-    async with open_session(
-        case,
-        memory,
-        embedder=embedder,
-        workdir=workdir,
-        base_config=base_config,
-        capability_env=capability_env,
-    ) as session:
+    session_args = {
+        "embedder": embedder,
+        "base_config": base_config,
+        "capability_env": capability_env,
+    }
+    work = Path(workdir)
+    async with open_session(case, memory, workdir=work / "turn", **session_args) as session:
         await session.run_turn()
         host = session.world.host
         if session.recorder is None or not isinstance(host, StageRecordingHost):
@@ -715,6 +764,9 @@ async def capture_case(
             },
             "fixtures": _plain(memory.to_json()),
         }
+    routed = record["stages"]["routed"]
+    if routed is not None and routed["capabilities"]:
+        record["bypass_pass1"] = await _bypass_pass1(case, memory, work / "bypass", session_args)
     sealed = seal(_plain(record))
     errors = validate(REC_CAPTURE, sealed)
     if errors:
