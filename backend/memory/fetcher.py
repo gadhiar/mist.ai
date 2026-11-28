@@ -98,6 +98,7 @@ from .models import (
     PrefetchReuse,
     ServingProfile,
     StageSkipReason,
+    TimeWindow,
 )
 from .need_gate import NeedDecision, NeedGate, context_text
 from .ranking import (
@@ -115,7 +116,9 @@ from .sources import (
     ENTITY_POOL,
     FILE_HEADING,
     FTS_POOL,
+    NOTE_WINDOW_POOL,
     VECTOR_POOL,
+    SessionWindow,
 )
 from .temporal import parse_window
 
@@ -630,6 +633,10 @@ class MemoryFetcher:
         index_state: Returns the index's degraded reason, `index_db.degraded_reason` on a
             connection of its own (`runtime.IndexStateProbe`); checked on every fetch.
         notes: The vault note pool, or None when no sidecar is configured.
+        session_window: The session notes of the conversations a dated phrase names, or None
+            when there is no event store or sidecar to read them from. Its candidates are kept
+            ahead of the `rerank_top_n` cut, and a note path both it and `notes` return is one
+            candidate, the window's.
         suppression: The corrections' suppression set (Phase C), or None for none. Read only
             when `config.corrections_enabled`.
         profile_path: The always-injected user profile note, kept out of the note pool.
@@ -660,6 +667,7 @@ class MemoryFetcher:
         profile_path: str | None = None,
         pool_size: int = DEFAULT_FACT_POOL_SIZE,
         prefetch_deadline_ms: float = DEFAULT_PREFETCH_DEADLINE_MS,
+        session_window: SessionWindow | None = None,
     ) -> None:
         if pool_size <= 0:
             raise ValueError(f"pool_size must be positive, got {pool_size}")
@@ -685,6 +693,7 @@ class MemoryFetcher:
         self._clock = clock
         self._index_state = index_state
         self._notes = notes
+        self._session_window = session_window
         self._suppression = suppression
         self._profile_path = profile_path
         self._pool_size = pool_size
@@ -892,6 +901,30 @@ class MemoryFetcher:
         query = request.query_text
         embed_task: asyncio.Task[list[float]] | None = None
         need_task: asyncio.Task[NeedTrace] | None = None
+        window_task: asyncio.Task[tuple[TimeWindow | None, list[Candidate]]] | None = None
+        session_window = self._session_window
+        if window is not None and session_window is not None and query.strip():
+            parsed = window
+
+            async def gather_window() -> tuple[TimeWindow | None, list[Candidate]]:
+                # As the note pool: late marks `deadline` and a MistError skips the window. Any
+                # other error leaves `_pools` as a fact pool's does, and `fetch_outcome`
+                # contains it as `error`.
+                try:
+                    async with asyncio.timeout(self._remaining(deadline)):
+                        return await session_window.gather(
+                            parsed, now=now, session_id=request.session_id, deadline=deadline
+                        )
+                except TimeoutError as exc:
+                    raise _LateError from exc
+                except MistError as exc:
+                    logger.warning("memory session window skipped: %s: %s", type(exc).__name__, exc)
+                    return parsed, []
+
+            # First in the stage, so the event-store read queues first on the index executor
+            # and the sidecar read first on the sidecar's single read worker; the note pool's
+            # read waits for the query embedding.
+            window_task = asyncio.ensure_future(gather_window())
         if query.strip():
             # The fetch's own query embedding first, then the gate's work, so the gate's
             # vectors are submitted beside it at the start of the stage.
@@ -909,7 +942,7 @@ class MemoryFetcher:
                     self._decide_need(request, embed_task, deadline, ledger, served=served)
                 )
         pools_task = asyncio.ensure_future(
-            self._pools(request, stage1, deadline, ledger, embed_task)
+            self._pools(request, stage1, deadline, ledger, embed_task, window_task)
         )
         need: NeedTrace | None = None
         try:
@@ -924,16 +957,32 @@ class MemoryFetcher:
                     return self._closed(request, started, ledger, reuse, need)
             candidates, versions = await pools_task
         finally:
-            for task in (need_task, pools_task, embed_task):
+            for task in (need_task, pools_task, embed_task, window_task):
                 if task is not None and not task.done():
                     task.cancel()
-            if embed_task is not None and embed_task.done() and not embed_task.cancelled():
-                embed_task.exception()  # retrieved, so asyncio does not report it as never read
+            for task in (embed_task, window_task):
+                if task is not None and task.done() and not task.cancelled():
+                    task.exception()  # retrieved, so asyncio does not report it as never read
         ledger.stage2_s = self._clock.monotonic() - stage2_started
+        if (
+            window_task is not None
+            and window_task.done()
+            and not window_task.cancelled()
+            and window_task.exception() is None
+        ):
+            # "last time" comes back bounded by the previous session when it has a note.
+            window = window_task.result()[0]
 
         fused = fuse(candidates)
+        # The window's session notes are kept ahead of the cut, so a note found by one pool
+        # does not lose its place to facts several pools found; the rest fill what is left.
+        reserved = {_key(f.candidate) for f in fused if NOTE_WINDOW_POOL in f.candidate.ranks}
+        room = max(0, self._config.rerank_top_n - len(reserved))
+        head = [f for f in fused if _key(f.candidate) in reserved]
+        head.extend([f for f in fused if _key(f.candidate) not in reserved][:room])
+        head.sort(key=lambda f: f.pool_rank)
         shortlisted, dropped, members = await self._drop_before_rerank(
-            fused[: self._config.rerank_top_n], stage1.suppression, versions, now, deadline, ledger
+            head, stage1.suppression, versions, now, deadline, ledger
         )
         scores = await self._rerank(request.query_text, shortlisted, deadline, ledger)
         ranked = order_candidates(shortlisted, scores, now=now, window=window)
@@ -1115,8 +1164,14 @@ class MemoryFetcher:
         deadline: float,
         ledger: _Ledger,
         embed_task: asyncio.Task[list[float]] | None,
+        window_task: asyncio.Future[tuple[TimeWindow | None, list[Candidate]]] | None = None,
     ) -> tuple[list[Candidate], dict[str, IndexedFact]]:
         """Run the fact, facet and note pools concurrently and turn their hits into candidates.
+
+        `window_task` is the session window, which stage 2 starts before this and owns; its
+        candidates come first, and a note path both it and the note pool return is one
+        candidate, the window's, carrying the note pool's ranks as well. A window that misses
+        the deadline is left out and marks the fetch `deadline`.
 
         The facet FTS, vector and entity pools run only when `facets` is on; the facet entity
         pool is topped up with stage 1's facet anchors as the fact entity pool is with its
@@ -1235,7 +1290,7 @@ class MemoryFetcher:
             tasks[_FACET_ENTITY] = asyncio.ensure_future(facet_names())
             tasks[_FACET_VECTOR] = asyncio.ensure_future(facet_vector())
         try:
-            await asyncio.wait(tasks.values())
+            await asyncio.wait([*tasks.values(), *([window_task] if window_task else [])])
         finally:
             # A closed gate cancels the pools; those already finished are read here so asyncio
             # does not report their exceptions as never retrieved.
@@ -1255,6 +1310,15 @@ class MemoryFetcher:
             elif isinstance(exc, MemoryIndexError):
                 logger.warning("memory %s pool failed: %s", name, exc)
                 raise _IndexFailedError from exc
+            else:
+                raise exc
+        in_window: list[Candidate] = []
+        if window_task is not None:
+            exc = window_task.exception()
+            if exc is None:
+                in_window = window_task.result()[1]
+            elif isinstance(exc, _LateError):
+                ledger.reasons.add("deadline")
             else:
                 raise exc
 
@@ -1303,7 +1367,29 @@ class MemoryFetcher:
             candidates.extend(
                 _facet_candidate(facet, facet_ranks[key]) for key, facet in facets.items()
             )
-        candidates.extend(found.get("notes", []))
+        notes: list[Candidate] = list(found.get("notes", []))
+        if in_window:
+            window_ranks = {
+                c.source.path: dict(c.ranks) for c in in_window if isinstance(c.source, NoteSource)
+            }
+            kept: list[Candidate] = []
+            for note in notes:
+                path = note.source.path if isinstance(note.source, NoteSource) else None
+                ranks = window_ranks.get(path) if path is not None else None
+                if ranks is None:
+                    kept.append(note)
+                    continue
+                for pool, rank in note.ranks.items():
+                    ranks[pool] = min(rank, ranks.get(pool, rank))
+            notes = [
+                (
+                    replace(c, ranks=window_ranks[c.source.path])
+                    if isinstance(c.source, NoteSource)
+                    else c
+                )
+                for c in in_window
+            ] + kept
+        candidates.extend(notes)
         return candidates, versions
 
     async def _rerank(

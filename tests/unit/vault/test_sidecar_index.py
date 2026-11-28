@@ -17,13 +17,17 @@ Test classes:
     TestHealthCheck       -- state assertions
 """
 
+import inspect
+import threading
 from pathlib import Path
 
 import pytest
 
 from backend.errors import SidecarIndexError
+from backend.interfaces import SidecarIndexProtocol
 from backend.knowledge.config import SidecarIndexConfig
 from backend.vault.sidecar_index import (
+    SessionNoteRow,
     VaultSidecarIndex,
     _extract_heading_blocks,
     _is_excluded_from_indexing,
@@ -1267,3 +1271,149 @@ class TestExclusion:
             sidecar_index._conn.execute("SELECT * FROM vault_chunks WHERE path = ?", (str(note),))
         )
         assert len(rows) >= 1
+
+
+# ---------------------------------------------------------------------------
+# TestSessionNotesReadonly -- the memory read path's session window reads
+# completed session notes by file name (mist-natural-replies T16)
+# ---------------------------------------------------------------------------
+
+_STEM = "2026-11-26-garden-beds-ab12"
+
+
+def _index_session_note(
+    index: VaultSidecarIndex,
+    path: str,
+    *,
+    status: str = "completed",
+    note_type: str = "mist-session",
+    title: str = "Garden planning",
+    context: str | None = "Order soil before the weekend.",
+    authored_by: str = "mist",
+) -> None:
+    body = f"# Session: {title}\n\n**Date:** 2026-11-26\n\n### What Was Accomplished\n- Beds\n"
+    if context is not None:
+        body += f"\n### Context for Next Session\n{context}\n"
+    frontmatter = {
+        "type": note_type,
+        "session_id": "garden-beds",
+        "title": title,
+        "date": "2026-11-26",
+        "status": status,
+        "authored_by": authored_by,
+    }
+    index.upsert_file(path, body, 1_764_000_000, frontmatter)
+
+
+class TestSessionNotesReadonly:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "path",
+        [
+            pytest.param(f"/srv/vault/sessions/{_STEM}.md", id="absolute-posix"),
+            pytest.param(f"C:\\vault\\sessions\\{_STEM}.md", id="absolute-windows"),
+            pytest.param(f"sessions/{_STEM}.md", id="vault-relative"),
+        ],
+    )
+    async def test_matches_the_stored_file_name_however_the_path_is_stored(
+        self, sidecar_index, path
+    ):
+        _index_session_note(sidecar_index, path)
+
+        rows = await sidecar_index.session_notes_readonly([_STEM])
+
+        assert rows == [
+            SessionNoteRow(
+                path=path,
+                stem=_STEM,
+                title="Garden planning",
+                context_text="Order soil before the weekend.",
+                authored_by="mist",
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_returns_only_completed_session_notes(self, sidecar_index):
+        _index_session_note(sidecar_index, "sessions/2026-11-26-done-0001.md")
+        _index_session_note(sidecar_index, "sessions/2026-11-26-open-0002.md", status="in-progress")
+        _index_session_note(sidecar_index, "sessions/2026-11-26-gave-up-0003.md", status="skipped")
+        _index_session_note(
+            sidecar_index, "decisions/2026-11-26-other-0004.md", note_type="mist-decision"
+        )
+
+        rows = await sidecar_index.session_notes_readonly(
+            [
+                "2026-11-26-done-0001",
+                "2026-11-26-open-0002",
+                "2026-11-26-gave-up-0003",
+                "2026-11-26-other-0004",
+                "2026-11-26-unknown-0005",
+            ]
+        )
+
+        assert [row.stem for row in rows] == ["2026-11-26-done-0001"]
+
+    @pytest.mark.asyncio
+    async def test_a_name_that_only_ends_with_the_stem_does_not_match(self, sidecar_index):
+        _index_session_note(sidecar_index, f"sessions/x{_STEM}.md")
+
+        assert await sidecar_index.session_notes_readonly([_STEM]) == []
+
+    @pytest.mark.asyncio
+    async def test_a_note_without_the_context_section_has_empty_context(self, sidecar_index):
+        _index_session_note(sidecar_index, f"sessions/{_STEM}.md", context=None)
+
+        (row,) = await sidecar_index.session_notes_readonly([_STEM])
+
+        assert row.title == "Garden planning" and row.context_text == ""
+
+    @pytest.mark.asyncio
+    async def test_the_context_chunk_is_found_when_the_body_opens_with_it(self, sidecar_index):
+        # The chunker stores a heading's text without its `#` marks, and every note also gets
+        # a file-level chunk (heading NULL), so the first heading is matched like any other.
+        frontmatter = {"type": "mist-session", "title": "Garden planning", "status": "completed"}
+        sidecar_index.upsert_file(
+            f"sessions/{_STEM}.md",
+            "### Context for Next Session\nOrder soil before the weekend.\n",
+            1_764_000_000,
+            frontmatter,
+        )
+
+        (row,) = await sidecar_index.session_notes_readonly([_STEM])
+
+        assert row.context_text == "Order soil before the weekend."
+
+    @pytest.mark.asyncio
+    async def test_no_stems_read_nothing(self, sidecar_index):
+        assert await sidecar_index.session_notes_readonly([]) == []
+
+    @pytest.mark.asyncio
+    async def test_runs_on_the_read_only_connection_and_its_read_thread(self, sidecar_index):
+        _index_session_note(sidecar_index, f"sessions/{_STEM}.md")
+        reader = sidecar_index._reader
+        assert reader is not None
+        seen: list[str] = []
+
+        class RecordingReader:
+            def execute(self, *args):
+                seen.append(threading.current_thread().name)
+                return reader.execute(*args)
+
+        sidecar_index._reader = RecordingReader()
+        try:
+            rows = await sidecar_index.session_notes_readonly([_STEM])
+        finally:
+            sidecar_index._reader = reader
+
+        assert [row.stem for row in rows] == [_STEM]
+        assert seen and all(name.startswith("vault-sidecar-read") for name in seen)
+
+    @pytest.mark.asyncio
+    async def test_before_initialize_raises(self, tmp_path):
+        idx = VaultSidecarIndex(_make_config(tmp_path), FakeEmbeddingGenerator(dimension=384))
+
+        with pytest.raises(SidecarIndexError):
+            await idx.session_notes_readonly([_STEM])
+
+    def test_the_protocol_declares_it(self):
+        assert inspect.iscoroutinefunction(SidecarIndexProtocol.session_notes_readonly)
