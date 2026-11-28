@@ -74,3 +74,20 @@ batch where some records failed, used by later tasks).
   scalars replaced (`merge_state`).
 - Spoken text is written as STT writes it: lower case, no punctuation but apostrophes and
   hyphens.
+
+## `rec-capture/1`
+
+A capture holds a case's rendered turn: `stages` (`fast_path`, `routed`, `policy`), the
+`requests` at each site (`decoder`, `pass1`, `pass2_gold`, each with its pre-wrapper
+`llm_request` and the wire `kwargs`), the `tool_surface`, and a `sha256` seal over the rest.
+
+- `requests` may be empty only when `stages.fast_path` is non-null: a turn the fast path
+  answers never reaches a model. A turn the fast path did not take records `fast_path: null`
+  and at least one request.
+- `bypass_pass1` (optional): `{llm_request, kwargs}`, both required and nothing else. It holds
+  the pass-1 request production builds when the router routes nothing, rendered a second
+  time with an empty route. Only C2 and C5 read it: they bypass the router and decoder, and a
+  turn the decoder resolves alone never reaches pass 1, so its capture has no main-pass
+  request of its own. It is allowed only when `stages.routed` is non-null and
+  `stages.routed.capabilities` is non-empty. The schema does not require it on a routed
+  capture; the oracles refuse C2 and C5 on a routed capture that lacks it.
