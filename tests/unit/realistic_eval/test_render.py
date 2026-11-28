@@ -14,7 +14,7 @@ import pytest
 from backend.chat import context_budget
 from backend.chat.conversation_handler import SPOKEN_REGISTER_TEXT
 from backend.llm.llama_server_provider import LlamaServerProvider
-from backend.llm.models import LLMRequest
+from backend.llm.models import LLMRequest, ThinkingConfig
 from scripts.realistic_eval import render
 from scripts.realistic_eval.fixture_graph import ConceptEmbedder
 from scripts.realistic_eval.schema import REC_CAPTURE, canonical_json, sha256_hex, validate
@@ -243,6 +243,101 @@ async def test_fast_path_case_records_the_intent_and_no_request(
         ("lights.power", "fastpath")
     ]
     assert validate(REC_CAPTURE, capture) == []
+    assert "bypass_pass1" not in capture
+
+
+def _dimmer_case(synthetic_cases: list[dict], kind: str = "act") -> dict:
+    """A typed lights turn the keyword router routes; `act` is answered by the decoder alone."""
+    case = case_by_id(synthetic_cases, "F1-g01.r2")
+    case["turn"] = "Could you make the kitchen lights dimmer?"
+    case["gold"]["kind"] = kind
+    case["gold"]["calls"] = [
+        {"name": "lights.adjust", "arguments": {"target": "kitchen", "brightness_pct": 40}}
+    ]
+    return case
+
+
+def _tool_names(llm_request: dict) -> list[str]:
+    return [tool["function"]["name"] for tool in llm_request["tools"] or []]
+
+
+@pytest.mark.asyncio
+async def test_decoder_only_act_turn_carries_a_router_bypass_pass1(
+    synthetic_cases, inputs_dir, tmp_path
+):
+    case = _dimmer_case(synthetic_cases)
+    capture = await _capture(case, inputs_dir, tmp_path)
+
+    assert _sites(capture) == ["decoder"]
+    bypass = capture["bypass_pass1"]
+    assert set(bypass) == {"llm_request", "kwargs"}
+    request = bypass["llm_request"]
+    assert request["response_schema"] is None
+    assert _tool_names(request) == _tool_names({"tools": capture["tool_surface"]["main_pass"]})
+    contents = [str(message["content"]) for message in request["messages"]]
+    # Retrieved context is prepended to the user message; the turn closes it.
+    assert request["messages"][-1]["role"] == "user"
+    assert contents[-1].endswith(case["turn"])
+    # No decode ran in the bypass render, so no actions block names the routed tool.
+    assert not any("lights.adjust" in content for content in contents)
+    assert validate(REC_CAPTURE, capture) == []
+
+
+@pytest.mark.asyncio
+async def test_routed_turn_that_reaches_pass1_also_carries_the_bypass(
+    synthetic_cases, inputs_dir, tmp_path
+):
+    capture = await _capture(_dimmer_case(synthetic_cases, kind="answer"), inputs_dir, tmp_path)
+
+    assert _sites(capture) == ["decoder", "pass1"]
+    pass1 = _request(capture, "pass1")["llm_request"]
+    bypass = capture["bypass_pass1"]["llm_request"]
+    assert any("lights.adjust" in str(m["content"]) for m in pass1["messages"])
+    assert not any("lights.adjust" in str(m["content"]) for m in bypass["messages"])
+    assert bypass["tools"] == pass1["tools"]
+
+
+@pytest.mark.asyncio
+async def test_unrouted_turn_has_no_bypass_and_shares_its_tools(
+    synthetic_cases, inputs_dir, tmp_path
+):
+    unrouted = await _capture(case_by_id(synthetic_cases, "F10-g01.r2"), inputs_dir, tmp_path, "u")
+    routed = await _capture(_dimmer_case(synthetic_cases), inputs_dir, tmp_path, "r")
+
+    assert not (unrouted["stages"]["routed"] or {}).get("capabilities")
+    assert "bypass_pass1" not in unrouted
+    ordinary = _request(unrouted, "pass1")["llm_request"]
+    assert routed["bypass_pass1"]["llm_request"]["tools"] == ordinary["tools"]
+
+
+@pytest.mark.asyncio
+async def test_bypass_kwargs_are_its_request_through_the_wrapper(
+    synthetic_cases, inputs_dir, tmp_path
+):
+    capture = await _capture(_dimmer_case(synthetic_cases), inputs_dir, tmp_path)
+    bypass = capture["bypass_pass1"]
+    request = LLMRequest.model_validate(bypass["llm_request"])
+    assert request.thinking is None
+    llm = build_test_config().llm
+    budgeted = request.model_copy(
+        update={"thinking": ThinkingConfig(budget_tokens=llm.tool_thinking_budget_tokens)}
+    )
+    endpoint = llm.endpoint("conversation")
+    wire = LlamaServerProvider(endpoint.base_url, endpoint.model)._build_kwargs(budgeted, True)
+    assert bypass["kwargs"] == json.loads(json.dumps(wire))
+
+
+@pytest.mark.asyncio
+async def test_captures_with_a_bypass_stay_byte_identical(
+    synthetic_cases, inputs_dir, tmp_path, monkeypatch
+):
+    case = _dimmer_case(synthetic_cases, kind="answer")
+    first = await _capture(case, inputs_dir, tmp_path, "a")
+    monkeypatch.setattr(context_budget, "datetime", _LaterDatetime)
+    monkeypatch.setattr("time.time", lambda: 1_900_000_000.0)
+    second = await _capture(case, inputs_dir, tmp_path, "b")
+    assert "bypass_pass1" in first
+    assert canonical_json(first) == canonical_json(second)
 
 
 class _LaterDatetime(datetime):
