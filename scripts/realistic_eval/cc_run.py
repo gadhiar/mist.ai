@@ -26,8 +26,10 @@ Raj launches each phase once; the script paces itself:
 
 Standard library only (plus `schema`, itself standard library only), so host Python runs it.
 It prints counts and wait times only, never prompt, output or key text. Exit 0 when every key
-is complete, 2 on a bad argument or input, 3 when refused by the version guard or stopped at
-`--stop-usd`, 5 when some runs ended with no result.
+is complete, 2 on a bad argument or input, 3 when refused by the API-key guard or the version
+guard or stopped at `--stop-usd`, 5 when some runs ended with no result. The API-key guard
+refuses while `ANTHROPIC_API_KEY` is set and non-empty, before any subprocess starts or any
+file is written: Claude Code would bill that key instead of the subscription.
 """
 
 from __future__ import annotations
@@ -80,6 +82,9 @@ USAGE_LIMIT = re.compile(
 
 PROBE_PARTS = ("arm_flags", "judge_flags", "output_flags", "run_options")
 
+API_KEY_ENV = "ANTHROPIC_API_KEY"
+"""Set and non-empty, Claude Code bills this key instead of the subscription (R13, Decision 3)."""
+
 
 class ProbeError(ValueError):
     """A `cc-probe/1` record that cannot build commands."""
@@ -90,6 +95,22 @@ class RunRecordError(ValueError):
 
 
 # --------------------------------------------------------------------------- inputs
+
+
+def refuse_api_key(prog: str) -> bool:
+    """Whether `API_KEY_ENV` is set; if so, print one line that names it and never its value.
+
+    Both host scripts call this first, before any subprocess starts or any file is written,
+    because a run under the key would be billed to the API rather than the subscription.
+    """
+    if not os.environ.get(API_KEY_ENV):
+        return False
+    print(
+        f"{prog}: {API_KEY_ENV} is set, so Claude Code would bill the API key instead of the "
+        f"subscription; unset {API_KEY_ENV} for this run and launch again",
+        file=sys.stderr,
+    )
+    return True
 
 
 def split_claude(value: str, *, windows: bool | None = None) -> list[str]:
@@ -676,6 +697,8 @@ def main(
     clock: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:
+    if refuse_api_key("cc_run"):
+        return EXIT_REFUSED
     try:
         args = _parser().parse_args(argv)
     except SystemExit as exc:

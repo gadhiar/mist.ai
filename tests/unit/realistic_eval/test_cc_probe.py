@@ -16,14 +16,25 @@ import pytest
 
 from scripts.realistic_eval import cc_probe, cc_run, schema
 from tests.unit.realistic_eval.test_cc_run import (
+    API_KEY_ENV,
+    API_KEY_VALUE,
     PROMPT_TEXT,
     SYSTEM_TEXT,
     fake_command,
+    forbid_subprocesses,
     invocations,
     make_plan,
+    snapshot,
+    tripwire,
 )
 
 TOOLS = ("query_vault", "frontend.switch_form")
+
+
+@pytest.fixture(autouse=True)
+def _no_api_key(monkeypatch):
+    """Run every test without `ANTHROPIC_API_KEY`, whatever the shell sets; a test sets its own."""
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
 
 
 class _StubHandler(BaseHTTPRequestHandler):
@@ -239,3 +250,39 @@ def test_no_isolation_set_accepted_fails_the_probe(tmp_path, stub, probe_env, mo
     assert _probe(root, out) == cc_probe.EXIT_PARTIAL
     record = json.loads(out.read_text(encoding="utf-8"))
     assert record["probes"]["flags"]["verdict"] == "fail"
+
+
+def test_api_key_set_refuses_before_the_stub_check_or_any_subprocess(
+    tmp_path, stub, probe_env, monkeypatch, capsys
+):
+    """R13: the probe refuses as `cc_run` does, before the stub, `--version` or any file."""
+    root = _home(tmp_path, stub)
+    out = tmp_path / "probe.json"
+    claude, marker = tripwire(tmp_path)
+    before = snapshot(tmp_path)
+    monkeypatch.setenv(API_KEY_ENV, API_KEY_VALUE)
+    forbid_subprocesses(monkeypatch)
+    argv = ["--root", str(root), "--out", str(out), "--claude", claude]
+    assert cc_probe.main(argv) == cc_probe.EXIT_REFUSED
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert len(captured.err.splitlines()) == 1
+    assert API_KEY_ENV in captured.err and "unset" in captured.err
+    assert API_KEY_VALUE not in captured.out + captured.err
+    assert _StubHandler.seen == []
+    assert not marker.exists() and not out.exists()
+    assert invocations(probe_env) == []
+    after = snapshot(tmp_path)
+    assert after == before
+    assert not any(API_KEY_VALUE.encode() in data for data in after.values())
+
+
+def test_an_empty_api_key_does_not_refuse_and_the_login_probe_reads_false(
+    tmp_path, stub, probe_env, monkeypatch
+):
+    monkeypatch.setenv(API_KEY_ENV, "")
+    root = _home(tmp_path, stub)
+    out = tmp_path / "probe.json"
+    assert _probe(root, out) == cc_probe.EXIT_OK
+    record = json.loads(out.read_text(encoding="utf-8"))
+    assert record["probes"]["login"]["booleans"]["api_key_env"] is False
