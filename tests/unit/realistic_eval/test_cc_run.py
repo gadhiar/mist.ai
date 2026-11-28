@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -25,8 +26,44 @@ PROMPT_TEXT = "Invented prompt text for the runner test."
 SYSTEM_TEXT = "Invented system text for the runner test."
 NOW = 1_000_000.0
 RESETS_AT = 1_003_600
+API_KEY_ENV = "ANTHROPIC_API_KEY"
+API_KEY_VALUE = "sk-ant-synthetic-7f3c9e1d-must-never-appear"
+"""An invented key, distinctive enough that finding it anywhere means it leaked."""
 
 # --------------------------------------------------------------------------- helpers
+
+
+@pytest.fixture(autouse=True)
+def _no_api_key(monkeypatch):
+    """Run every test without `ANTHROPIC_API_KEY`, whatever the shell sets; a test sets its own."""
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+
+
+def tripwire(tmp_path: Path) -> tuple[str, Path]:
+    """A `--claude` value that leaves a marker and fails loudly if anything starts it."""
+    marker = tmp_path / "tripwire-ran"
+    script = tmp_path / "tripwire.py"
+    script.write_text(
+        f"import pathlib, sys\npathlib.Path({str(marker)!r}).write_text('ran')\n"
+        "sys.exit('the API-key guard let claude start')\n",
+        encoding="utf-8",
+    )
+    return f"{sys.executable} {script}", marker
+
+
+def forbid_subprocesses(monkeypatch) -> None:
+    """Make any subprocess start raise, so a guard that runs too late fails the test."""
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a subprocess started while ANTHROPIC_API_KEY was set")
+
+    monkeypatch.setattr(subprocess, "run", refuse)
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+
+
+def snapshot(root: Path) -> dict[str, bytes]:
+    """Every file under `root` with its bytes, to show a refused run wrote nothing."""
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
 def fake_command() -> str:
@@ -504,3 +541,39 @@ def test_a_probe_record_missing_the_command_parts_is_refused(tmp_path, fake_env)
     argv = ["--root", str(tmp_path), "--plan", str(plan), "--probe", str(bad)]
     argv += ["--claude", fake_command(), "--stop-usd", "1"]
     assert cc_run.main(argv) == cc_run.EXIT_BAD_INPUT
+
+
+# --------------------------------------------------------------------------- API key guard
+
+
+def test_api_key_set_refuses_before_any_subprocess_or_file(tmp_path, fake_env, monkeypatch, capsys):
+    """R13: with the key set, Claude Code bills it instead of the subscription, so nothing runs.
+
+    The refusal names the variable, never its value, and comes before `claude --version`.
+    """
+    plan = make_plan(tmp_path, 2)
+    claude, marker = tripwire(tmp_path)
+    before = snapshot(tmp_path)
+    monkeypatch.setenv(API_KEY_ENV, API_KEY_VALUE)
+    forbid_subprocesses(monkeypatch)
+    argv = ["--root", str(tmp_path), "--plan", str(plan), "--probe", str(PROBE)]
+    argv += ["--claude", claude, "--stop-usd", "1"]
+    clock = FakeClock()
+    assert cc_run.main(argv, clock=clock.time, sleep=clock.sleep) == cc_run.EXIT_REFUSED
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert len(err.splitlines()) == 1
+    assert API_KEY_ENV in err and "unset" in err
+    assert API_KEY_VALUE not in out + err
+    assert not marker.exists()
+    assert invocations(fake_env) == []
+    after = snapshot(tmp_path)
+    assert after == before
+    assert not any(API_KEY_VALUE.encode() in data for data in after.values())
+
+
+def test_an_empty_api_key_does_not_refuse(tmp_path, fake_env, monkeypatch):
+    monkeypatch.setenv(API_KEY_ENV, "")
+    plan = make_plan(tmp_path, 1)
+    assert run_main(tmp_path, plan, FakeClock()) == cc_run.EXIT_OK
+    assert len(invocations(fake_env)) == 1

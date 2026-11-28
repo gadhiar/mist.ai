@@ -17,7 +17,8 @@ else runs and no record is written. Then, by probe id (`PROBE_IDS`):
 
 - `scratch`: no CLAUDE.md in the run cwd `<root>/cc/scratch/` or any parent.
 - `flags`: each isolation candidate on the first probe run; the first accepted is chosen.
-- `login`: the chosen run succeeds under the isolation set; whether `ANTHROPIC_API_KEY` is set.
+- `login`: the chosen run succeeds under the isolation set; whether `ANTHROPIC_API_KEY` is set
+  (always false now, since the script refuses to start while it is).
 - `isolation_on`, `isolation_off`: the raw request body (`OTEL_LOG_RAW_API_BODIES=file:<dir>`)
   with the isolation set on and off, and what it holds beyond MIST's request: tools beyond the
   run's own, reminders and their estimated tokens, a date or an environment block, residual
@@ -38,7 +39,9 @@ else runs and no record is written. Then, by probe id (`PROBE_IDS`):
 Request bodies go to `<root>/cc/requests/<probe id>/<key>.<n>/` and raw streams to
 `<root>/cc/probe/raw/<probe id>/`; neither is printed. The record and the output hold counts,
 booleans and short verdict words only. A usage limit mid-probe stops the probe (exit 3, no
-record). Exit 0 when every probe ran, 2 on a bad argument or input or an unreachable stub,
+record). `ANTHROPIC_API_KEY` set and non-empty refuses the probe at start (exit 3), before the
+stub check, any subprocess or any file: Claude Code would bill that key instead of the
+subscription. Exit 0 when every probe ran, 2 on a bad argument or input or an unreachable stub,
 5 when no isolation set was accepted (the record is written with the failure).
 """
 
@@ -635,7 +638,7 @@ def run_probes(
     probes["login"] = _probe(
         "pass",
         {},
-        {"login_ok": _ok(events), "api_key_env": bool(os.environ.get("ANTHROPIC_API_KEY"))},
+        {"login_ok": _ok(events), "api_key_env": bool(os.environ.get(cc_run.API_KEY_ENV))},
     )
     on_counts, on_booleans = analyze_body(read_bodies(requests), system_text, prompt_text, table)
     probes["isolation_on"] = _probe("measured", on_counts, on_booleans)
@@ -793,6 +796,8 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    if cc_run.refuse_api_key("cc_probe"):
+        return EXIT_REFUSED
     try:
         args = _parser().parse_args(argv)
     except SystemExit as exc:
