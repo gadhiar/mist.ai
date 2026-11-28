@@ -792,6 +792,113 @@ def test_capture_tool_surface_limits_what_pass1_is_expected_to_call(cases, tmp_p
     assert _row(report, "F1-g01.r1", "pass1")["call_correct"] is False
 
 
+def _tools(*names):
+    return [{"type": "function", "function": {"name": name}} for name in names]
+
+
+def _routed_capture(case_id, *, pass1=True, bypass_max_tokens=40):
+    """A routed capture: decoder, pass 1 behind the actions block, and the bypass request."""
+    decoder_schema = {
+        "properties": {
+            "calls": {"items": {"anyOf": [{"properties": {"tool": {"const": "lights.power"}}}]}}
+        }
+    }
+    requests = [
+        {
+            "site": "decoder",
+            "kwargs": {},
+            "llm_request": {"messages": [], "max_tokens": 200, "response_schema": decoder_schema},
+        }
+    ]
+    if pass1:
+        requests.append(
+            {
+                "site": "pass1",
+                "kwargs": {},
+                "llm_request": {
+                    "messages": [],
+                    "max_tokens": 400,
+                    "tools": _tools(*grade.KNOWLEDGE_TOOLS),
+                },
+            }
+        )
+    return {
+        "case_id": case_id,
+        "stages": {"routed": {"capabilities": ["lights"]}},
+        "requests": requests,
+        "bypass_pass1": {
+            "kwargs": {},
+            "llm_request": {
+                "messages": [],
+                "max_tokens": bypass_max_tokens,
+                "tools": _tools(*grade.KNOWLEDGE_TOOLS),
+            },
+        },
+        "tool_surface": {
+            "capabilities": [
+                {"name": "lights.power", "description": "", "args_schema": {}},
+                {"name": "timers.start", "description": "", "args_schema": {}},
+            ]
+        },
+    }
+
+
+def _captures(tmp_path, capture):
+    (tmp_path / f"{capture['case_id']}.json").write_text(json.dumps(capture), encoding="utf-8")
+    return grade.load_captures(tmp_path)
+
+
+TIMER = _call("timers.start", minutes=5, label="tea")
+
+
+def test_c2_call_to_an_offered_non_gold_capability_tool_is_not_malformed(cases, tmp_path):
+    captures = _captures(tmp_path, _routed_capture("F1-g01.r1"))
+    runs = [_run("F1-g01.r1", "pass1", "", [TIMER], condition="C2", finish="tool_calls")]
+
+    row = _row(_grade(cases, runs, captures=captures), "F1-g01.r1", "pass1", "C2")
+
+    assert contract.CALL_MALFORMED not in row["contract"]
+    assert row["call_correct"] is False, "a wrong offered tool is a selection miss"
+    assert "call_selection" in row["misses"]
+
+
+def test_c2_call_to_a_tool_outside_the_conditioned_surface_is_malformed(cases, tmp_path):
+    captures = _captures(tmp_path, _routed_capture("F1-g01.r1"))
+    garage = _call("garage.open", door="main")
+    runs = [_run("F1-g01.r1", "pass1", "", [garage], condition="C2", finish="tool_calls")]
+
+    row = _row(_grade(cases, runs, captures=captures), "F1-g01.r1", "pass1", "C2")
+
+    assert contract.CALL_MALFORMED in row["contract"]
+
+
+def test_c0_pass1_surface_still_comes_from_the_captured_pass1(cases, tmp_path):
+    captures = _captures(tmp_path, _routed_capture("F1-g01.r1"))
+    runs = [_run("F1-g01.r1", "pass1", "", [TIMER], finish="tool_calls")]
+
+    row = _row(_grade(cases, runs, captures=captures), "F1-g01.r1", "pass1")
+
+    assert contract.CALL_MALFORMED in row["contract"]
+
+
+@pytest.mark.parametrize(
+    ("condition", "flag"),
+    [
+        pytest.param("C5", True, id="c5-reads-the-bypass-cap"),
+        pytest.param("C0", None, id="c0-decoder-only-has-no-cap"),
+    ],
+)
+def test_output_cap_under_c5_reads_the_bypass_request(cases, tmp_path, condition, flag):
+    capture = _routed_capture("F8-g01.r2", pass1=False, bypass_max_tokens=40)
+    captures = _captures(tmp_path, capture)
+    reply = " ".join(["fine"] * 31) + "."
+    runs = [_run("F8-g01.r2", "pass1", reply, arm="A-Sonnet", condition=condition)]
+
+    row = _row(_grade(cases, runs, captures=captures), "F8-g01.r2", "pass1", condition)
+
+    assert row["output_cap_flag"] is flag
+
+
 # --------------------------------------------------------------------------- combination
 
 

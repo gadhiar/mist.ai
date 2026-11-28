@@ -50,7 +50,11 @@ def _capture() -> dict:
         "case_id": "F1-g01.r1",
         "case_sha256": "a" * 64,
         "render": {"commit": "263da4fb", "config_sha256": "b" * 64},
-        "stages": {"fast_path": None, "routed": ["lights"], "policy": "execute"},
+        "stages": {
+            "fast_path": None,
+            "routed": {"capabilities": ["lights"], "decode": True},
+            "policy": "execute",
+        },
         "requests": [
             {
                 "site": "decoder",
@@ -695,6 +699,63 @@ def test_capture_without_a_fast_path_needs_an_llm_request():
     errors = schema.validate(schema.REC_CAPTURE, schema.seal(capture))
 
     assert [e for e in errors if e.startswith("requests:")], errors
+
+
+_BYPASS = {
+    "llm_request": {"messages": [{"role": "user", "content": "x"}]},
+    "kwargs": {"stream": True},
+}
+
+
+def test_routed_capture_may_carry_a_router_bypass_pass1_request():
+    capture = _capture()
+    capture["bypass_pass1"] = _BYPASS
+
+    assert schema.validate(schema.REC_CAPTURE, schema.seal(capture)) == []
+
+
+def test_routed_capture_without_a_router_bypass_request_still_validates():
+    assert schema.validate(schema.REC_CAPTURE, _capture()) == []
+
+
+@pytest.mark.parametrize(
+    "stages",
+    [
+        pytest.param({"fast_path": None, "routed": None, "policy": []}, id="unrouted"),
+        pytest.param(
+            {"fast_path": None, "routed": {"capabilities": []}, "policy": []}, id="routed-nothing"
+        ),
+        pytest.param({"fast_path": "clock.now", "routed": None, "policy": []}, id="fast-path"),
+    ],
+)
+def test_router_bypass_request_needs_a_routed_capture(stages):
+    capture = _capture()
+    capture["stages"] = stages
+    capture["bypass_pass1"] = _BYPASS
+
+    errors = schema.validate(schema.REC_CAPTURE, schema.seal(capture))
+
+    assert [e for e in errors if e.startswith("bypass_pass1:")], errors
+
+
+@pytest.mark.parametrize(
+    ("bypass", "path"),
+    [
+        pytest.param({"llm_request": {}}, "bypass_pass1.kwargs:", id="missing-kwargs"),
+        pytest.param(
+            {"llm_request": [], "kwargs": {}}, "bypass_pass1.llm_request:", id="not-an-object"
+        ),
+        pytest.param({**_BYPASS, "site": "pass1"}, "bypass_pass1.site:", id="unknown-field"),
+        pytest.param([], "bypass_pass1:", id="not-a-dict"),
+    ],
+)
+def test_malformed_router_bypass_request_is_refused(bypass, path):
+    capture = _capture()
+    capture["bypass_pass1"] = bypass
+
+    errors = schema.validate(schema.REC_CAPTURE, schema.seal(capture))
+
+    assert any(e.startswith(path) for e in errors), errors
 
 
 def test_seal_ignores_the_previous_seal():
