@@ -195,6 +195,15 @@ CODE_REVISIONS: tuple[CodeRevision, ...] = (
             "so every request is sent exactly as before. New turns only."
         ),
     ),
+    CodeRevision(
+        extraction_version="2026-11-06-r6",
+        code_identity="ci1-b0ee3e35296a7d3cf41106d1524b7430de3e8c4be6b24a53a9c5501663becfd8",
+        date="2026-11-28",
+        reason=(
+            "Turn actions on the Stage 2 context (mist-model-driven-capabilities T13); a "
+            "turn with no actions renders as before. New turns only."
+        ),
+    ),
 )
 
 
