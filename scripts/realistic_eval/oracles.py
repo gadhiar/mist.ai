@@ -20,7 +20,6 @@ Slots are found in the request itself, where `ConversationHandler._build_message
 - the stable prefix: the leading run of `system` messages and labelled `user` messages holds
   the static template (`=== MEMORY ARCHITECTURE ===`), MIST.md (`=== VAULT CONVENTIONS (`) and
   the user profile (`_format_user_profile_block`'s header).
-- the capability actions block: a `system` message opening with `replies._BLOCK_HEADER`.
 - the main-pass tool array: `tools` (None on pass 2, which production sends without tools).
 
 The conditions:
@@ -34,12 +33,14 @@ The conditions:
   part: a perfect retriever returns nothing for it.
 - C2 appends one function tool per capability tool in `tool_surface.capabilities`, its
   parameters the `to_args_schema` output refined for the case's world (`refined_schema`), and
-  bypasses the router and decoder: `apply_condition` drops the decoder request, and the actions
-  block the decoder's calls produced is removed when the capture holds a decoder request (an
-  actions block of a fast-path call stays, as the fast path is not bypassed). This is the
-  eval's rendering of capabilities v4's shape; no backend code turns a `ToolSpec` into a
-  function tool today. A capture whose only request is the decoder has no main-pass request to
-  carry the tools, and C2 refuses it.
+  bypasses the router and decoder. `apply_condition` replays one request, the main pass: a
+  routed capture's `bypass_pass1` (the same turn rendered with an empty route, so with no
+  actions block, carried with its own `kwargs`), or an unrouted capture's own pass 1; the
+  decoder, a routed capture's captured pass 1 and `pass2_gold` are dropped. A routed capture
+  without `bypass_pass1` is refused, never replayed from its routed pass 1. An unrouted pass 1
+  keeps any actions block a fast-path call wrote, as the fast path is not bypassed. This is
+  the eval's rendering of capabilities v4's shape; no backend code turns a `ToolSpec` into a
+  function tool today. `transform_request` refuses a decoder request under C2 and C5.
 - C3 removes the MIST.md message, replaces the profile with the life-only profile rendered
   exactly as a `clean` capture renders it (`render.clean_profile` over the approved life-facts
   sheet, its frontmatter stripped and wrapped by `_format_user_profile_block`), and rewrites the
@@ -54,7 +55,8 @@ The conditions:
 The nulls replace content, never length. C1-null puts invented facts about invented people in
 the retrieval part, as many as the gold facts, padded or trimmed to C1's exact length; C2-null
 appends invented tool schemas no capability or gold uses, fitted to C2's tool-array length,
-and keeps the router, decoder and actions block; C3-null replaces one paragraph of MIST.md with
+and keeps the router, decoder and actions block (on a decoder-only capture its tool edit has
+no main pass to land on, so its replay, like C5-null's, equals C0's); C3-null replaces one paragraph of MIST.md with
 neutral text of the same length; C4-null adds a `clock` part whose text is neutral prose of
 C4's length with no date or time in it (the "empty-content delta part" of D6, length-matched
 as every null is). C5-null applies all four. No null's added text names a gold call, a gold
@@ -90,7 +92,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from backend.capabilities.replies import _BLOCK_HEADER
 from backend.chat.context_budget import ApproximateTokenCounter, TurnDeltaPart
 from backend.chat.conversation_handler import (
     _DELTA_LABELS,
@@ -105,7 +106,7 @@ from backend.llm.models import LLMRequest
 from backend.vault.models import parse_frontmatter
 
 from .fixture_graph import VALUE_ENTITY_TYPE, relationship_type
-from .render import SITE_DECODER, clean_profile
+from .render import SITE_PASS1, clean_profile
 from .schema import CONDITIONS, seal
 
 TRANSFORMS = tuple(condition for condition in CONDITIONS if condition != "E2E")
@@ -229,8 +230,11 @@ def apply_condition(
 
     The record keeps every field of the capture, `kwargs` included unchanged as the C0 wire
     reference, and adds `condition` and `source_sha256` (the raw capture's sha256). C2 and C5
-    drop the decoder request. A record that already carries a condition takes only that
-    condition again, which changes nothing.
+    bypass the router and decoder, so their record holds one request, the conditioned main
+    pass under site `pass1`: a routed capture's `bypass_pass1` with its own `kwargs`, or an
+    unrouted capture's own pass 1. The decoder, a routed capture's captured pass 1 and
+    `pass2_gold` are dropped; a fast-path capture with no request keeps none. A record that
+    already carries a condition takes only that condition again, which changes nothing.
 
     Args:
         capture: A `rec-capture/1` record with the renderer's `case`, `fixtures` and
@@ -239,31 +243,51 @@ def apply_condition(
         life_facts: The approved `rec-life/1` sheet; C3 and C5 need it on a live capture.
 
     Raises:
-        OracleError: The condition is unknown or E2E, the record carries another condition, or
-            a slot the condition needs is missing.
+        OracleError: The condition is unknown or E2E, the record carries another condition, a
+            slot the condition needs is missing, or C2 or C5 meets a routed capture without
+            `bypass_pass1`, which must then be re-rendered.
     """
     _check_condition(condition)
     previous = capture.get("condition")
     if previous is not None and previous != condition:
         raise OracleError(f"{capture['case_id']}: already under {previous}, not {condition}")
     context = _context(capture, life_facts)
+    if condition in _DROPS_DECODER and capture["requests"]:
+        entries: Sequence[Mapping] = (_main_pass(capture),)
+    else:
+        entries = capture["requests"]
     requests = []
-    for entry in capture["requests"]:
-        if entry["site"] == SITE_DECODER and condition in _DROPS_DECODER:
-            continue
+    for entry in entries:
         new = copy.deepcopy(dict(entry))
         new["llm_request"] = _transform(entry["llm_request"], condition, context)
         requests.append(new)
-    if capture["requests"] and not requests:
-        raise OracleError(
-            f"{context.case_id}: {condition} bypasses the decoder, and the capture holds no "
-            "main-pass request to carry the capability tools"
-        )
     record = {key: copy.deepcopy(value) for key, value in capture.items() if key != "sha256"}
     record["requests"] = requests
     record["condition"] = condition
     record["source_sha256"] = capture.get("source_sha256", capture["sha256"])
     return seal(record)
+
+
+def _main_pass(capture: Mapping) -> Mapping:
+    """The unconditioned main-pass entry C2 and C5 replay, router and decoder bypassed.
+
+    A routed capture's own pass 1 was built behind the router's actions block, or never
+    built when the decoder answered alone, so the bypass render stands in for it. An unrouted
+    capture's pass 1 already is that request.
+    """
+    routed = capture["stages"].get("routed")
+    if isinstance(routed, Mapping) and routed.get("capabilities"):
+        bypass = capture.get("bypass_pass1")
+        if bypass is None:
+            raise OracleError(
+                f"{capture['case_id']}: the router routed this turn and the capture holds no "
+                "`bypass_pass1` request for C2 and C5; re-render the capture"
+            )
+        return {"site": SITE_PASS1, **bypass}
+    for entry in capture["requests"]:
+        if entry["site"] == SITE_PASS1:
+            return entry
+    raise OracleError(f"{capture['case_id']}: an unrouted capture with no pass-1 request")
 
 
 def transform_request(
@@ -329,7 +353,6 @@ class _Context:
     case: Mapping
     facts: Mapping[str, Mapping]
     capabilities: tuple[Mapping, ...]
-    decoded: bool
     profile_text: str | None
     """The life-only `users/user.md` text C3 injects, or None when the capture cannot give it."""
     terms: tuple[re.Pattern[str], ...]
@@ -359,7 +382,6 @@ def _context(capture: Mapping, life_facts: Sequence[Mapping] | None) -> _Context
         case=case,
         facts=facts,
         capabilities=tuple((capture.get("tool_surface") or {}).get("capabilities") or ()),
-        decoded=any(entry["site"] == SITE_DECODER for entry in capture["requests"]),
         profile_text=profile_text,
         terms=_gold_terms(case, facts.values()),
     )
@@ -497,10 +519,6 @@ def _is_profile(message: Mapping) -> bool:
 
 def _is_template(message: Mapping) -> bool:
     return message["role"] == "system" and _TEMPLATE_MARKER in str(message["content"])
-
-
-def _is_actions(message: Mapping) -> bool:
-    return message["role"] == "system" and str(message["content"]).startswith(_BLOCK_HEADER)
 
 
 def _prefix_index(messages: Sequence[Mapping], match: Callable[[Mapping], bool]) -> int | None:
@@ -667,8 +685,6 @@ def _base_tools(tools: Sequence[Mapping], context: _Context) -> list[dict]:
 def _tools(data: dict, context: _Context) -> dict:
     if data.get("tools") is not None:
         data["tools"] = [*_base_tools(data["tools"], context), *_capability_tools(context)]
-    if context.decoded:
-        data["messages"] = [m for m in data["messages"] if not _is_actions(m)]
     return data
 
 
