@@ -19,6 +19,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
@@ -43,6 +45,14 @@ DISCOVERY_HEADER = (
     "name; find_tools returns a tool's parameters."
 )
 """The first lines of the discovery index; the tool or capability lines follow it."""
+
+# Above any cosine plus word share (each at most 1), so an exact name stays first.
+_EXACT_SCORE = 3.0
+# Words too common to tell tools apart, as the H1 probe's lexical search dropped them.
+_SEARCH_STOP = frozenset(
+    "a an and are be can could do does for from i in is it me my of off on or please some that"
+    " the this to up what whats will with would you".split()
+)
 
 
 class Embedder(Protocol):
@@ -71,6 +81,23 @@ class ToolSurface:
     schemas: tuple[dict[str, object], ...]
     index: str | None
     fingerprint: str
+
+
+@dataclass(frozen=True, slots=True)
+class ToolMatch:
+    """One `find` result.
+
+    Attributes:
+        name: The tool's name, as `use_tool` takes it.
+        score: Cosine similarity, when there is an embedder, plus the share of the query's
+            words the tool's text holds; higher ranks first.
+        schema: The tool's function schema as the surface would serve it, refined when its
+            refinement fits; shared with the catalog's cache, so callers must not mutate it.
+    """
+
+    name: str
+    score: float
+    schema: dict[str, object]
 
 
 def meta_tool_schemas() -> tuple[dict[str, object], dict[str, object]]:
@@ -195,6 +222,8 @@ class CapabilityCatalog:
         self._oversized: dict[str, object] = {}
         self._key: str | None = None
         self._built: _Built | None = None
+        # Tool-text embeddings by text: a refined description is a new text, embedded once.
+        self._vectors: dict[str, Sequence[float]] = {}
         for capability in capabilities:
             self._register(capability)
 
@@ -206,12 +235,56 @@ class CapabilityCatalog:
         same object; otherwise it reads `usage` and rebuilds residency, the index and the
         fingerprint.
         """
-        served = self._served_schemas()
-        key = _digest(list(served.values()))
-        if self._built is None or key != self._key:
-            self._built = self._build(served)
-            self._key = key
-        return self._built.surface
+        return self._current().surface
+
+    def find(self, query: str, limit: int = 5) -> tuple[ToolMatch, ...]:
+        """Rank the tools off the surface for `find_tools`.
+
+        A query that is exactly a registered tool's name returns that tool first, resident or
+        not, as the discovery index invites the model to search by name. The other tools off
+        the surface are scored by cosine similarity between the query and the tool's text
+        (name, description and parameter descriptions) when there is an embedder, plus the
+        share of the query's words that text holds; a tool scoring 0 or less is left out.
+
+        Args:
+            query: What the user wants done, or a tool name.
+            limit: The most matches returned.
+
+        Returns:
+            Up to `limit` matches, best first; ties keep registration order. Empty for a blank
+            query or while every tool is resident and the query names none.
+        """
+        if not query.strip() or limit <= 0:
+            return ()
+        built = self._current()
+        wanted = query.strip().casefold()
+        exact = next((e for e in self._entries if e.spec.name.casefold() == wanted), None)
+        candidates = [
+            entry
+            for entry in self._entries
+            if entry.spec.name not in built.resident and entry is not exact
+        ]
+        texts = [_tool_text(built.served[entry.spec.name]) for entry in candidates]
+        scores = self._lexical_scores(query, texts)
+        if self._embedder is not None and candidates:
+            for position, similarity in enumerate(self._similarities(query, texts)):
+                scores[position] += similarity
+        ranked = sorted(
+            ((score, entry) for score, entry in zip(scores, candidates, strict=True) if score > 0),
+            key=lambda pair: (-pair[0], pair[1].order),
+        )
+        matches = [
+            ToolMatch(name=entry.spec.name, score=score, schema=built.served[entry.spec.name])
+            for score, entry in ranked
+        ]
+        if exact is not None:
+            matches.insert(
+                0,
+                ToolMatch(
+                    name=exact.spec.name, score=_EXACT_SCORE, schema=built.served[exact.spec.name]
+                ),
+            )
+        return tuple(matches[:limit])
 
     def lookup(self, name: str) -> tuple[Capability, ToolSpec] | None:
         """Return the capability that owns tool `name` and its spec, resident or not.
@@ -222,6 +295,37 @@ class CapabilityCatalog:
         if entry is None:
             return None
         return entry.capability, entry.spec
+
+    def _current(self) -> _Built:
+        served = self._served_schemas()
+        key = _digest(list(served.values()))
+        if self._built is None or key != self._key:
+            self._built = self._build(served)
+            self._key = key
+        return self._built
+
+    # -- Discovery ------------------------------------------------------------------------
+
+    def _lexical_scores(self, query: str, texts: Sequence[str]) -> list[float]:
+        """Return, for each text, the share of the query's words it holds."""
+        wanted = _search_words(query)
+        if not wanted:
+            return [0.0] * len(texts)
+        return [len(wanted & _search_words(text)) / len(wanted) for text in texts]
+
+    def _similarities(self, query: str, texts: Sequence[str]) -> list[float]:
+        """Return the cosine between the query and each text, embedding each text once."""
+        embedder = self._embedder
+        if embedder is None:
+            return [0.0] * len(texts)
+        missing = list(dict.fromkeys(text for text in texts if text not in self._vectors))
+        if missing:
+            self._vectors.update(zip(missing, embedder.embed(missing), strict=True))
+        # Keep only the current texts, so a description that keeps changing cannot grow the
+        # cache without bound.
+        self._vectors = {text: self._vectors[text] for text in texts}
+        (query_vector,) = embedder.embed([query])
+        return [_cosine(query_vector, self._vectors[text]) for text in texts]
 
     # -- Registration ---------------------------------------------------------------------
 
@@ -412,6 +516,42 @@ def _first_sentence(spec: ToolSpec) -> str:
     text = _one_line(spec.description)
     head, dot, _ = text.partition(". ")
     return head + "." if dot else text
+
+
+def _tool_text(schema: Mapping[str, object]) -> str:
+    """Return what `find` matches a tool on: its name, description and parameter descriptions."""
+    function = schema.get("function")
+    if not isinstance(function, Mapping):
+        return ""
+    parts = [str(function.get("name", "")), str(function.get("description", ""))]
+    parameters = function.get("parameters")
+    properties = parameters.get("properties") if isinstance(parameters, Mapping) else None
+    if isinstance(properties, Mapping):
+        parts.extend(
+            str(prop["description"])
+            for prop in properties.values()
+            if isinstance(prop, Mapping) and "description" in prop
+        )
+    return " ".join(parts)
+
+
+def _search_words(text: str) -> set[str]:
+    """Return the casefolded words `find` compares, without stop words or a plural `s`.
+
+    A tool name splits at its dots and underscores, and "plants" meets "plant".
+    """
+    words = re.findall(r"[^\W_]+", text.casefold())
+    return {
+        word[:-1] if len(word) > 3 and word.endswith("s") else word
+        for word in words
+        if word not in _SEARCH_STOP
+    }
+
+
+def _cosine(left: Sequence[float], right: Sequence[float]) -> float:
+    dot = sum(a * b for a, b in zip(left, right, strict=True))
+    norm = math.sqrt(sum(a * a for a in left)) * math.sqrt(sum(b * b for b in right))
+    return dot / norm if norm else 0.0
 
 
 def _digest(value: object) -> str:

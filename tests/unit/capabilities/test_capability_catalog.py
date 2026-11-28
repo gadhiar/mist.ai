@@ -493,3 +493,144 @@ class TestRegistration:
         source = Path(__file__).resolve().parents[3] / "backend" / "capabilities" / "catalog.py"
 
         assert re.findall(r"alarms\.|timers\.|lights\.", source.read_text(encoding="utf-8")) == []
+
+
+class FakeEmbedder:
+    """Maps each text onto three axes by the words it holds, so cosine is predictable."""
+
+    AXES = (("cold", "chilly", "heating", "warm"), ("gate", "door"), ("plants", "garden"))
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, ...]] = []
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        self.calls.append(tuple(texts))
+        return [self._vector(text.lower()) for text in texts]
+
+    def _vector(self, text: str) -> list[float]:
+        return [float(sum(word in text for word in axis)) for axis in self.AXES] + [0.01]
+
+
+WATER = _spec("home.water", "Water the plants in the garden.")
+
+
+def _discovery_catalog(embedder=None) -> CapabilityCatalog:
+    capabilities = [
+        _cap("alpha", "Bells that ring at set times.", RING),
+        _cap(
+            "home",
+            "The home.",
+            _spec("home.heat", "Set the heating. Takes a room."),
+            _spec("home.gate", "Open the gate. Closes after a minute."),
+            WATER,
+            _spec("home.gate_log", "List who opened the gate today."),
+        ),
+    ]
+    return _catalog(capabilities, 0, embedder=embedder)
+
+
+def _found(matches) -> list[str]:
+    return [match.name for match in matches]
+
+
+class TestFind:
+    def test_an_exact_tool_name_ranks_first(self):
+        catalog = _discovery_catalog()
+
+        matches = catalog.find("home.gate_log")
+
+        assert _found(matches)[0] == "home.gate_log"
+
+    def test_an_exact_name_ranks_first_over_a_tool_sharing_its_words(self):
+        catalog = _discovery_catalog()
+
+        matches = catalog.find("home.gate")
+
+        assert _found(matches)[0] == "home.gate"
+        assert "home.gate_log" in _found(matches)
+
+    def test_an_exact_name_of_a_resident_tool_is_found(self):
+        catalog = _discovery_catalog()
+
+        assert _found(catalog.find("alpha.ring")) == ["alpha.ring"]
+
+    def test_lexical_overlap_alone_ranks_with_no_embedder(self):
+        catalog = _discovery_catalog()
+
+        matches = catalog.find("water my garden plants")
+
+        assert _found(matches)[0] == "home.water"
+
+    def test_with_no_embedder_a_query_sharing_no_word_finds_nothing(self):
+        catalog = _discovery_catalog()
+
+        assert catalog.find("it is chilly in here") == ()
+
+    def test_cosine_from_the_embedder_finds_a_tool_sharing_no_word(self):
+        catalog = _discovery_catalog(FakeEmbedder())
+
+        matches = catalog.find("it is chilly in here")
+
+        assert _found(matches)[0] == "home.heat"
+
+    def test_cosine_and_lexical_overlap_add(self):
+        # "gate" gives both gate tools the same cosine; "who", "opened" and "today" add
+        # word overlap for one of them.
+        catalog = _discovery_catalog(FakeEmbedder())
+
+        matches = catalog.find("who opened the gate today")
+
+        assert _found(matches)[:2] == ["home.gate_log", "home.gate"]
+        assert matches[0].score > matches[1].score
+
+    def test_tool_texts_are_embedded_once_across_calls(self):
+        embedder = FakeEmbedder()
+        catalog = _discovery_catalog(embedder)
+
+        catalog.find("chilly")
+        catalog.find("the gate")
+
+        assert [len(call) for call in embedder.calls] == [4, 1, 1]
+
+    def test_returns_full_function_schemas(self):
+        catalog = _discovery_catalog()
+
+        (match, *_) = catalog.find("home.water")
+
+        assert match.schema == to_function_schema(WATER)
+
+    def test_returns_the_refined_schema_the_surface_would_serve(self):
+        def refine(tool: str, schema: dict[str, object]) -> dict[str, object]:
+            schema["properties"]["target"]["description"] = "Beds: " + quote_names(["roses"])  # type: ignore[index]
+            return schema
+
+        capabilities = _three()
+        capabilities[1].refine_fn = refine
+        capabilities[1].refine_allowance_tokens = 100
+        catalog = _catalog(capabilities, SMALL_BUDGET, usage=USAGE)
+
+        (match,) = catalog.find("water the garden plants from the rain tank")[:1]
+
+        assert match.name == "beta.one"
+        target = match.schema["function"]["parameters"]["properties"]["target"]  # type: ignore[index]
+        assert target["description"] == 'Beds: "roses"'
+
+    def test_returns_only_tools_off_the_surface(self):
+        catalog = _catalog(_three(), SMALL_BUDGET, usage=USAGE)
+
+        found = _found(catalog.find("the gate, the soil moisture and an alpha bell"))
+
+        assert found == ["alpha.set"]
+
+    def test_respects_the_limit(self):
+        catalog = _discovery_catalog()
+
+        assert len(catalog.find("home gate water heat", limit=2)) == 2
+
+    def test_finds_nothing_while_every_tool_is_resident(self):
+        catalog = _catalog(_three())
+
+        assert catalog.find("water the garden plants") == ()
+
+    def test_a_blank_query_finds_nothing(self):
+        assert _discovery_catalog(FakeEmbedder()).find("   ") == ()
