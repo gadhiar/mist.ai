@@ -427,9 +427,62 @@ def test_memory_answer_must_make_its_calls_optional(base_group, tools):
 
 
 @pytest.mark.parametrize(
+    ("slots", "query"),
+    [({"query": "aunt odile garden"}, "aunt odile garden"), (None, "whats my aunts garden called")],
+)
+def test_unknown_fact_decline_may_search_memory_before_declining(base_group, tools, slots, query):
+    # A memory read before "I don't know" is not an action, so the decline carries the memory
+    # tools as optional calls, like a memory answer.
+    group = _group(
+        base_group,
+        "decline",
+        None,
+        slots,
+        decline_reason="unknown_fact",
+        call_match="optional",
+    )
+    group["family"] = "F10"
+    result = gold.case_gold(group, _state(group), "whats my aunts garden called", tools)
+
+    assert result["kind"] == "decline"
+    assert result["call_match"] == "optional"
+    assert result["calls"] == [
+        _call("query_vault", query=query),
+        _call("query_knowledge_graph", query=query),
+    ]
+    errors: list[str] = []
+    CASE_GOLD(result, "gold", errors)
+    assert errors == []
+
+
+def test_unknown_fact_decline_must_make_its_calls_optional(base_group, tools):
+    group = _group(base_group, "decline", None, None, decline_reason="unknown_fact")
+    group["family"] = "F11"
+    with pytest.raises(gold.GoldError, match=r"F1-gtest: gold\.call_match:"):
+        gold.case_gold(group, _state(group), "a turn", tools)
+
+
+def test_unknown_fact_decline_takes_only_a_query_slot(base_group, tools):
+    group = _group(
+        base_group,
+        "decline",
+        None,
+        {"target": "kitchen"},
+        decline_reason="unknown_fact",
+        call_match="optional",
+    )
+    with pytest.raises(gold.GoldError, match=r"F1-gtest: gold\.slots\.target:"):
+        gold.case_gold(group, _state(group), "a turn", tools)
+
+
+def test_gold_rules_document_the_unknown_fact_decline():
+    applies_to = gold.gold_rules()["memory_answer"]["applies_to"]
+    assert "unknown_fact" in applies_to
+
+
+@pytest.mark.parametrize(
     ("kind", "fields"),
     [
-        ("decline", {"decline_reason": "unknown_fact"}),
         ("decline", {"decline_reason": "no_capability"}),
         ("decline", {"decline_reason": "not_configured"}),
         ("ask", {"ask_slot": "target"}),
@@ -439,7 +492,7 @@ def test_memory_answer_must_make_its_calls_optional(base_group, tools):
 )
 def test_ask_decline_chat_and_plain_answer_golds_make_no_call(base_group, tools, kind, fields):
     group = _group(base_group, kind, None, None, **fields)
-    group["family"] = "F10" if fields.get("decline_reason") == "unknown_fact" else "F6"
+    group["family"] = "F6"
     result = gold.case_gold(group, _state(group), "a turn", tools)
     assert result["calls"] == []
     assert result["kind"] == kind

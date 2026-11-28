@@ -18,8 +18,11 @@ argument schemas `export_tools` wrote, so a gold call is one MIST's executor wou
   finding 14): its calls are `query_vault` and `query_knowledge_graph`, under `call_match`
   `optional`, because auto-inject may already have supplied the fact. The query is the
   `query` slot, or the rendering's turn.
-- Ask, decline and chat golds make no call, and neither does any other answer without an
-  intent.
+- A decline whose reason is `unknown_fact` carries the same optional memory calls: a memory
+  read before "I don't know" is not an action, so D6's no-call rule for declines (no action
+  call) does not forbid it, and a model that searches first is not marked wrong.
+- Ask, chat and every other decline make no call, and neither does any other answer without
+  an intent.
 
 The module is standard library only, like `contract.py`, so `expand` and its tests need no
 backend import; `export_tools` imports `intents_vocabulary` and `gold_rules` from here so the
@@ -51,6 +54,7 @@ TOOLS_EXPORT = "mist-tools/1"
 
 MEMORY_TOOLS = ("query_vault", "query_knowledge_graph")
 NO_CALL_KINDS = ("ask", "chat", "decline")
+UNKNOWN_FACT = "unknown_fact"
 DAY_WORDS = ("today", "tomorrow")
 MAX_DURATION_S = contract.MAX_DURATION_S
 
@@ -267,7 +271,10 @@ def gold_rules() -> dict[str, object]:
     """The gold rules that are not an intent: the memory answer and the kinds with no call."""
     return {
         "memory_answer": {
-            "applies_to": "an answer gold with required_facts and no intent (F10, F11)",
+            "applies_to": (
+                "an answer gold with required_facts and no intent, and a decline gold whose"
+                " decline_reason is unknown_fact (F10, F11)"
+            ),
             "calls": list(MEMORY_TOOLS),
             "call_match": "optional",
             "slots": {
@@ -279,6 +286,7 @@ def gold_rules() -> dict[str, object]:
             },
         },
         "no_call_kinds": list(NO_CALL_KINDS),
+        "decline_unknown_fact": "the memory answer's optional calls; other declines make none",
         "answer_without_intent": "no call, unless it is a memory answer",
     }
 
@@ -612,10 +620,10 @@ def _memory_calls(
     gid: str, gold: Mapping, slots: Mapping, turn: str, tools: ToolCatalog
 ) -> list[dict]:
     if gold["call_match"] != "optional":
-        raise GoldError(gid, "gold.call_match", "a memory answer makes its calls optional")
+        raise GoldError(gid, "gold.call_match", "a memory search makes its calls optional")
     for name in slots:
         if name != "query":
-            raise GoldError(gid, f"gold.slots.{name}", "a memory answer takes only query")
+            raise GoldError(gid, f"gold.slots.{name}", "a memory search takes only query")
     query = slots.get("query", turn)
     if not isinstance(query, str) or not query.strip():
         raise GoldError(gid, "gold.slots.query", "expected a non-empty string")
@@ -642,6 +650,8 @@ def compute_calls(group: Mapping, state: Mapping, turn: str, tools: ToolCatalog)
     slots = gold.get("slots") or {}
     if not isinstance(slots, Mapping):
         raise GoldError(gid, "gold.slots", "expected an object")
+    if kind == "decline" and gold.get("decline_reason") == UNKNOWN_FACT:
+        return _memory_calls(gid, gold, slots, turn, tools)
     if kind in NO_CALL_KINDS:
         return []
     if intent is None:
