@@ -54,10 +54,12 @@ compared capture's, else null) and `e2e`:
 
 Resume: rows are keyed by (case, arm, condition, sample); a rerun skips every case already in
 `--out` and runs again a case whose row carries an error. An `--out` holding rows at the other
-sampling mode is refused. The config is `KnowledgeConfig.from_env()` and the capability
-environment empty, as `capture` renders, so run it inside the backend container. It prints
-counts only. Exit 0 when every case ran clean, 2 on a bad argument or input (nothing is
-sent), 5 when some cases failed, with counts per reason.
+sampling mode is refused. As in `capture`, the knowledge config is `KnowledgeConfig.from_env()`,
+so run it inside the backend container, and no capability environment is passed, so the
+capabilities run on the code's default settings over the case's `state.capabilities.enabled`,
+the defaults production's daily instance runs on as of 2026-11-27. It prints counts only.
+Exit 0 when every case ran clean, 2 on a bad argument or input (nothing is sent), 5 when
+some cases failed, with counts per reason.
 
 Public API:
     `FIDELITY_PARTS`, `STAGES`: the fidelity parts and the stages `departed_at` names.
