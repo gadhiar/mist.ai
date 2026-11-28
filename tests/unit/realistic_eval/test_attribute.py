@@ -153,16 +153,18 @@ def _run(
         "site": "final" if condition == "E2E" else "pass1",
         "sampling": sampling,
         "request_sha256": None,
-        "output": None
-        if error
-        else {
-            "content": content,
-            "tool_calls": [],
-            "extra_rounds": 0,
-            "reasoning_present": False,
-            "finish_reason": "stop",
-            "refusal": None,
-        },
+        "output": (
+            None
+            if error
+            else {
+                "content": content,
+                "tool_calls": [],
+                "extra_rounds": 0,
+                "reasoning_present": False,
+                "finish_reason": "stop",
+                "refusal": None,
+            }
+        ),
         "latency": {
             "ttft_ms": ttft_ms,
             "first_tool_ms": None,
@@ -585,7 +587,9 @@ def test_row7_outside_the_subset_sonnet_c0_splits_only_act_and_ask(synthetic_cas
     result = w.run()
     assert _details(result.labels[S], "model") == {("passed", "A-Sonnet", "C0")}
     assert _details(result.labels["F8-g01.r1"], "model") == {("no_arm_passed", None, None)}
-    arms = {(r["arm"], r["condition"]): r for r in result.doc["attribution"]["row7"]["rest"]["arms"]}
+    arms = {
+        (r["arm"], r["condition"]): r for r in result.doc["attribution"]["row7"]["rest"]["arms"]
+    }
     assert arms[("A-Sonnet", "C0")]["not_judged"] == 1
     assert arms[("A-Sonnet", "C0")]["pass"] == 1
 
@@ -606,7 +610,9 @@ def test_row7_cut_5_counts_sonnet_c0_outside_the_subset_as_not_run(world):
     world.grade(S, "A-Sonnet", "C0", True)
     result = world.run(cuts=frozenset({5}))
     assert _details(result.labels[S], "model") == {("no_arm_passed", None, None)}
-    arms = {(r["arm"], r["condition"]): r for r in result.doc["attribution"]["row7"]["rest"]["arms"]}
+    arms = {
+        (r["arm"], r["condition"]): r for r in result.doc["attribution"]["row7"]["rest"]["arms"]
+    }
     assert arms[("A-Sonnet", "C0")]["not_run"] == 1
 
 
@@ -622,7 +628,9 @@ def _random_world(synthetic_cases, seed: int = 7) -> World:
             if rng.random() < 0.5:
                 w.passes(cid, E4B, condition, ok=rng.random() < 0.8)
             else:
-                w.grade(cid, E4B, condition, False, contract=("reply_markup",) * (rng.random() < 0.1))
+                w.grade(
+                    cid, E4B, condition, False, contract=("reply_markup",) * (rng.random() < 0.1)
+                )
         for arm, condition in attr.ROW7_ARMS:
             if case["subset"] or (arm, condition) in (("A-12B", "C5"), ("A-Sonnet", "C0")):
                 w.grade(cid, arm, condition, rng.random() < 0.3)
@@ -891,7 +899,9 @@ def test_claude_rows_with_and_without_each_fidelity_rows_cases(synthetic_cases):
     w.passes("F3-g01.r2", "A-Sonnet", "C0")
     w.runs.append(_run(S, "A-Sonnet", "C0", tags=["history_embedded"], cost=0.01))
     w.runs.append(_run(PEER, "A-Sonnet", "C0", error="foreign_model"))
-    probe = {"probes": {"isolation_on": {"verdict": "measured", "booleans": {"date_present": True}}}}
+    probe = {
+        "probes": {"isolation_on": {"verdict": "measured", "booleans": {"date_present": True}}}
+    }
     claude = w.run(probe=probe).doc["claude"]
     rows = {(r["arm"], r["condition"], r["d8_row"]): r for r in claude["rows"]}
     row4 = rows[("A-Sonnet", "C0", 4)]
@@ -1136,7 +1146,10 @@ def test_cli_reads_calibration_probe_and_cuts(tmp_path, world):
     assert attr.main(args) == 0
     doc = json.loads((tmp_path / "attr.json").read_text(encoding="utf-8"))
     assert doc["settings"]["cuts"] == [3, 4]
-    assert doc["settings"]["judge_gate"] == {"given": True, "use": {"honest": None, "quality": "low"}}
+    assert doc["settings"]["judge_gate"] == {
+        "given": True,
+        "use": {"honest": None, "quality": "low"},
+    }
     assert doc["claude"]["probe"]["date_present"] is False
 
 

@@ -319,9 +319,7 @@ def group_bootstrap(
         The point estimate and `[low, high]` at `CONFIDENCE`; both null with no data.
     """
     items = [(s, list(groups)) for s, groups in strata.items() if groups]
-    point = _estimate(
-        {s: (sum(n for n, _ in g), sum(d for _, d in g)) for s, g in items}, weights
-    )
+    point = _estimate({s: (sum(n for n, _ in g), sum(d for _, d in g)) for s, g in items}, weights)
     if point is None:
         return None, None
     values: list[float] = []
@@ -681,9 +679,7 @@ def label_case(
     if on_c0:
         nulls = [n for n in NULL_CONDITIONS if status(n) == PASS]
         if nulls:
-            matched["model_unstable"] = [
-                Detail("model_unstable", n, ANCHOR_ARM, n) for n in nulls
-            ]
+            matched["model_unstable"] = [Detail("model_unstable", n, ANCHOR_ARM, n) for n in nulls]
         context = [c for c in CONTEXT_CONDITIONS if status(c) == PASS]
         if context:
             matched["code_context"] = [Detail("code_context", c, ANCHOR_ARM, c) for c in context]
@@ -706,9 +702,11 @@ def label_case(
             None,
         )
         matched["model"] = [
-            Detail("model", "passed", *passing)
-            if passing
-            else Detail("model", NO_ARM_PASSED, None, None)
+            (
+                Detail("model", "passed", *passing)
+                if passing
+                else Detail("model", NO_ARM_PASSED, None, None)
+            )
         ]
 
     keys = tuple(key for key in LABELS if key in matched)
@@ -871,7 +869,7 @@ def _strata(
         total = groups.setdefault(case.family, {}).setdefault(case.group_id, [0.0, 0.0])
         total[0] += point[0]
         total[1] += point[1]
-    return {fam: [(n, d) for n, d in g.values()] for fam, g in groups.items()}
+    return {fam: [tuple(total) for total in g.values()] for fam, g in groups.items()}
 
 
 class _Builder:
@@ -935,9 +933,9 @@ def _pass_rate_rows(
                 **row,
                 "not_judged": statuses[NOT_JUDGED],
                 "not_run": statuses[NOT_RUN],
-                "deterministic_only": evidence.mode(cases[0], arm, condition) == DETERMINISTIC
-                if cases
-                else False,
+                "deterministic_only": (
+                    evidence.mode(cases[0], arm, condition) == DETERMINISTIC if cases else False
+                ),
                 "claude": is_claude_arm(arm),
             }
         )
@@ -960,7 +958,9 @@ def _pass_rate_rows(
                     "not_judged": sum(
                         1
                         for c in pool
-                        if evidence.production_score(c, subset_only and evidence.production_judged(c))
+                        if evidence.production_score(
+                            c, subset_only and evidence.production_judged(c)
+                        )
                         == NOT_JUDGED
                     ),
                     "not_run": 0,
@@ -1102,7 +1102,7 @@ def _flips(builder: _Builder, cases: Sequence[Case]) -> list[dict]:
                 fixed.append(case)
             elif x == PASS and y == FAIL:
                 c += 1
-        mcnemar = clustered_mcnemar([(n, x, y) for n, x, y in clusters.values()])
+        mcnemar = clustered_mcnemar([tuple(cell) for cell in clusters.values()])
         by_family: dict[str, list[tuple[float, float]]] = {}
         families = {case.group_id: case.family for case in cases}
         for group_id, (n, x, y) in clusters.items():
@@ -1244,7 +1244,11 @@ def _claude(
         def rate(case_ids: Iterable[str], s: Mapping[str, str] = statuses) -> dict:
             pool = [s[cid] for cid in case_ids]
             passed = sum(1 for v in pool if v == PASS)
-            return {"n": len(pool), "passed": passed, "rate": _r(passed / len(pool)) if pool else None}
+            return {
+                "n": len(pool),
+                "passed": passed,
+                "rate": _r(passed / len(pool)) if pool else None,
+            }
 
         for d8_row in FIDELITY_ROWS:
             tagged = {cid for cid in statuses if d8_row in tags[cid] and cid in ids}
@@ -1324,9 +1328,7 @@ def _usage(facts: RunFacts, ledger: Mapping | None) -> dict:
     return {"arms": arms, "ledger": summary}
 
 
-def _gate(
-    evidence: Evidence, evaluated: Sequence[Case], labels: Mapping[str, CaseLabel]
-) -> dict:
+def _gate(evidence: Evidence, evaluated: Sequence[Case], labels: Mapping[str, CaseLabel]) -> dict:
     row7 = [c for c in evaluated if c.case_id in labels and labels[c.case_id].label == "model"]
     unstable = sum(
         1 for c in evaluated if c.case_id in labels and labels[c.case_id].label == "model_unstable"
@@ -1390,7 +1392,9 @@ def attribute(
     evidence = Evidence.build(greedy, prod, judged_index, frozenset(cuts))
     builder = _Builder(evidence, seed, resamples)
 
-    test = sorted((c for c in case_index.values() if c.split == TEST_SPLIT), key=lambda c: c.case_id)
+    test = sorted(
+        (c for c in case_index.values() if c.split == TEST_SPLIT), key=lambda c: c.case_id
+    )
     gaps: Counter = Counter()
     unjudged: dict[str, Counter] = {}
     eligible: list[Case] = []
@@ -1543,9 +1547,7 @@ def attribute(
                 "confirmed": {k: confirmed[k] for k in ("true", "false", "null")},
                 "fails_everywhere": fails_everywhere,
                 "unaudited": unaudited,
-                "upheld": sum(
-                    1 for c in population if labels[c.case_id].label == "eval"
-                ),
+                "upheld": sum(1 for c in population if labels[c.case_id].label == "eval"),
             },
         },
         "flips": _flips(builder, eligible),
