@@ -305,7 +305,8 @@ def _fake_home_assistant() -> jinja2.Environment:
                 "friendly_name": "Orchid strip",
                 "brightness": 255,
                 "color_temp_kelvin": 2700,
-                "supported_color_modes": ["color_temp", "hs"],
+                # Home Assistant holds this attribute as a set, which its to_json rejects.
+                "supported_color_modes": {"hs", "color_temp"},
                 "icon": "mdi:led-strip",
             },
         ),
@@ -352,6 +353,7 @@ def _fake_home_assistant() -> jinja2.Environment:
         state_attr=state_attr,
         now=lambda: datetime(2026, 4, 2, 19, 30),
     )
+    # No `default`: like Home Assistant's to_json, a set raises TypeError.
     env.filters["to_json"] = lambda value: json.dumps(value)
     env.filters["from_json"] = json.loads
     env.tests["match"] = lambda value, pattern: re.match(pattern, str(value)) is not None
@@ -392,6 +394,8 @@ def test_template_renders_one_json_document_home_import_accepts():
     converted = home.convert_export(export)
     assert converted["areas"] == ["sun_room", "pantry_nook", "attic"]
     assert len(converted["entities"]) == 5
+    orchid = next(e for e in converted["entities"] if e["entity_id"] == "light.orchid_strip")
+    assert orchid["attributes"]["supported_color_modes"] == ["color_temp", "hs"]
 
 
 def test_template_calls_only_documented_home_assistant_functions():
@@ -402,4 +406,4 @@ def test_template_calls_only_documented_home_assistant_functions():
     parsed = env.parse(source)
     assert meta.find_undeclared_variables(parsed) <= HA_GLOBALS | JINJA_GLOBALS
     filters = set(re.findall(r"\|\s*([a-z_]+)", source))
-    assert filters <= {"to_json", "from_json", "sort", "select", "first"}
+    assert filters <= {"to_json", "from_json", "sort", "select", "first", "list"}
