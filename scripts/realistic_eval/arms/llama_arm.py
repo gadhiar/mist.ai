@@ -152,7 +152,9 @@ def _arm_from(data: object, where: str) -> ArmConfig:
     if not isinstance(server_args, list) or not all(isinstance(a, str) for a in server_args):
         raise ArmConfigError(f"{where}: server_args must be a list of strings")
     budget = data.get("tool_thinking_budget_tokens", DEFAULT_TOOL_THINKING_BUDGET)
-    if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget < 1):
+    if budget is not None and (
+        isinstance(budget, bool) or not isinstance(budget, int) or budget < 1
+    ):
         raise ArmConfigError(f"{where}: tool_thinking_budget_tokens must be a positive int or null")
     representative = data.get("latency_representative", True)
     if not isinstance(representative, bool):

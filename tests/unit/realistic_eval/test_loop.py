@@ -19,22 +19,36 @@ from scripts.realistic_eval import dispatch, grade, loop, oracles
 from scripts.realistic_eval.arms import llama_arm
 from scripts.realistic_eval.schema import REC_RUN, validate
 from tests.mocks.config import build_test_config
-from tests.unit.realistic_eval.test_llama_arm import (  # noqa: F401 (fixtures)
+from tests.unit.realistic_eval.test_llama_arm import (
     LIGHTS_DECODER,
     TYPED,
     VOICE,
+    FakeLlamaServer,
     arm_config,
     calls_reply,
-    captures,
+    capture_all,
     continuation,
     gold_responder,
     replay,
-    server,
     text_reply,
 )
 from tests.unit.realistic_eval.test_render import LIFE_FACTS, embedder
 
 CLOCK = _DELTA_LABELS["clock"]
+
+
+@pytest.fixture(scope="module", name="captures")
+def captures_fixture(tmp_path_factory) -> dict[str, dict]:
+    return capture_all(tmp_path_factory.mktemp("loop-captures"))
+
+
+@pytest.fixture(name="server")
+def server_fixture():
+    fake = FakeLlamaServer().start()
+    try:
+        yield fake
+    finally:
+        fake.stop()
 
 
 def _pass1(record: dict) -> dict:
@@ -44,9 +58,7 @@ def _pass1(record: dict) -> dict:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("condition", ["C4", "C1", "C4-null"])
-async def test_pass2_carries_the_conditions_transform_and_no_tools(
-    captures, server, condition
-):
+async def test_pass2_carries_the_conditions_transform_and_no_tools(captures, server, condition):
     capture = captures[TYPED]
     server.responder = gold_responder(capture["case"])
     rows = await replay(capture, server.base_url, condition=condition)
@@ -152,12 +164,12 @@ async def test_a_dispatch_failure_is_a_pass2_error_row(captures, server):
     capture = captures[TYPED]
     server.responder = gold_responder(capture["case"])
 
-    class Broken(MistError):
+    class BrokenWorldError(MistError):
         pass
 
     @contextlib.asynccontextmanager
     async def broken(record, **kwargs):
-        raise Broken("no world")
+        raise BrokenWorldError("no world")
         yield  # pragma: no cover
 
     arm = llama_arm.build_arm(arm_config(server.base_url))
@@ -176,7 +188,7 @@ async def test_a_dispatch_failure_is_a_pass2_error_row(captures, server):
     pass1, pass2 = rows
     assert pass1["error"] is None
     assert pass2["site"] == "pass2" and pass2["output"] is None
-    assert pass2["error"] == "dispatch: Broken"
+    assert pass2["error"] == "dispatch: BrokenWorldError"
     assert len(server.requests) == 1
 
 
@@ -229,22 +241,13 @@ def test_rows_hold_no_wire_text(captures):
     assert validate(REC_RUN, row) == []
 
 
-@pytest.mark.asyncio
-async def test_the_bypass_pass1_is_replayed_when_the_conditioned_record_holds_it(
-    captures, server
-):
-    """Whatever sites the conditioned record holds are the sites replayed (C2's bypass)."""
-    capture = captures[TYPED]
-    conditioned = oracles.apply_condition(capture, "C2")
-    assert [r["site"] for r in conditioned["requests"]] == ["pass1", "pass2_gold"]
-    server.push(calls_reply([("c9", "query_vault", '{"query": "lake"}')]))
-    server.push(text_reply("Here."))
-    arm = llama_arm.build_arm(arm_config(server.base_url))
+async def _run_c2(capture: dict, base_url: str) -> list[dict]:
+    arm = llama_arm.build_arm(arm_config(base_url))
     try:
-        rows = await loop.run_key(
+        return await loop.run_key(
             arm,
             capture,
-            conditioned,
+            oracles.apply_condition(capture, "C2"),
             condition="C2",
             sample=0,
             sampling="greedy",
@@ -252,6 +255,55 @@ async def test_the_bypass_pass1_is_replayed_when_the_conditioned_record_holds_it
         )
     finally:
         await arm.aclose()
+
+
+@pytest.mark.asyncio
+async def test_c2_on_a_routed_capture_replays_the_bypass_pass1_then_the_continuation(
+    captures, server
+):
+    """The router and decoder are bypassed: one pass 1 with the capability tools, then pass 2."""
+    capture = captures[LIGHTS_DECODER]
+    assert capture["stages"]["routed"]["capabilities"] == ["lights"]
+    assert [r["site"] for r in capture["requests"]] == ["decoder"]
+    conditioned = oracles.apply_condition(capture, "C2")
+    assert [r["site"] for r in conditioned["requests"]] == ["pass1"]
+    arguments = json.dumps({"target": "kitchen", "brightness_pct": 40})
+    server.push(calls_reply([("c1", "lights.adjust", arguments)]))
+    server.push(text_reply("Dimming the kitchen lights."))
+
+    rows = await _run_c2(capture, server.base_url)
+
+    assert [row["site"] for row in rows] == ["pass1", "pass2"]
+    assert all(row["error"] is None and row["condition"] == "C2" for row in rows)
+    pass1_body, pass2_body = server.requests
+    assert "response_format" not in pass1_body
+    offered = {t["function"]["name"] for t in pass1_body["tools"]}
+    capability_names = {row["name"] for row in capture["tool_surface"]["capabilities"]}
+    assert "lights.adjust" in offered and capability_names <= offered
+    assert pass1_body["messages"] == conditioned["requests"][0]["llm_request"]["messages"]
+    assert "tools" not in pass2_body
+    prefix = len(pass1_body["messages"])
+    assert pass2_body["messages"][:prefix] == pass1_body["messages"]
+    assistant, tool = pass2_body["messages"][prefix:]
+    assert [c["function"]["name"] for c in assistant["tool_calls"]] == ["lights.adjust"]
+    assert tool["role"] == "tool" and tool["tool_call_id"] == "c1"
+    report = grade.grade_runs(
+        [capture["case"]], rows, life_facts=LIFE_FACTS, captures={capture["case_id"]: capture}
+    )
+    assert not report.failures, dict(report.failures)
+
+
+@pytest.mark.asyncio
+async def test_c2_on_an_unrouted_capture_replays_its_own_pass1_with_the_tools_added(
+    captures, server
+):
+    """Whatever sites the conditioned record holds are the sites replayed."""
+    capture = captures[TYPED]
+    conditioned = oracles.apply_condition(capture, "C2")
+    assert [r["site"] for r in conditioned["requests"]] == ["pass1"]
+    server.push(calls_reply([("c9", "query_vault", '{"query": "lake"}')]))
+    server.push(text_reply("Here."))
+    rows = await _run_c2(capture, server.base_url)
     assert [row["site"] for row in rows] == ["pass1", "pass2"]
     capability_names = {row["name"] for row in capture["tool_surface"]["capabilities"]}
     assert capability_names <= {t["function"]["name"] for t in server.requests[0]["tools"]}

@@ -176,6 +176,7 @@ class Tally:
         self.seconds = 0.0
 
     def add_rows(self, rows: Sequence[Mapping]) -> None:
+        """Count a key's requests (every attempt) and the seconds its clean sites took."""
         for row in rows:
             latency = row.get("latency") or {}
             attempts = latency.get("attempts")
@@ -185,6 +186,7 @@ class Tally:
                 self.seconds += float(latency["total_ms"]) / 1000
 
     def lines(self, wall: float) -> list[str]:
+        """The summary the run prints: counts and seconds only, never request text."""
         per = self.seconds / self.requests if self.requests else 0.0
         lines = [
             f"run: keys run {self.run}, skipped done {self.skipped}, fast path {self.fast_path},"

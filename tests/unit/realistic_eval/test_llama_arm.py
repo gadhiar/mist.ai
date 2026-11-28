@@ -110,7 +110,9 @@ def calls_reply(
     """Tool calls as llama-server streams them: id and name first, then arguments in pieces."""
     events: list[Event] = []
     if reasoning:
-        events.append((reasoning_delay, chunk({"role": "assistant", "reasoning_content": reasoning})))
+        events.append(
+            (reasoning_delay, chunk({"role": "assistant", "reasoning_content": reasoning}))
+        )
     first = True
     for index, (call_id, name, arguments) in enumerate(calls):
         head = {"index": index, "id": call_id, "type": "function", "function": {"name": name}}
@@ -481,9 +483,7 @@ def test_the_client_seam_the_timer_replaces_is_where_the_provider_calls():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("key", [TYPED, VOICE, LIGHTS_DECODER])
-async def test_c0_replay_puts_the_captured_kwargs_on_the_wire_at_every_site(
-    captures, server, key
-):
+async def test_c0_replay_puts_the_captured_kwargs_on_the_wire_at_every_site(captures, server, key):
     capture = captures[key]
     server.responder = gold_responder(capture["case"])
     rows = await replay(capture, server.base_url)
@@ -604,7 +604,9 @@ async def test_a_malformed_first_round_is_retried_unbudgeted_as_production_retri
     assert pass1["latency"]["completion_tokens"] == 20
     assert pass1["latency"]["cached_tokens"] == 90
     assert len(pass1["wire_sha256"]) == 2
-    assert [c["name"] for c in pass1["output"]["tool_calls"]] == [c[1] for c in _gold_calls(capture)]
+    assert [c["name"] for c in pass1["output"]["tool_calls"]] == [
+        c[1] for c in _gold_calls(capture)
+    ]
     assert pass2["site"] == "pass2" and pass2["error"] is None
     assert "tools" not in reply
 

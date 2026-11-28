@@ -9,19 +9,32 @@ import pytest
 
 from scripts.realistic_eval import run
 from scripts.realistic_eval.schema import REC_RUN, canonical_json, read_jsonl, validate
-from tests.unit.realistic_eval.test_llama_arm import (  # noqa: F401 (fixtures)
+from tests.unit.realistic_eval.test_llama_arm import (
     FAST_PATH,
     LIGHTS_DECODER,
     TYPED,
     VOICE,
     FakeLlamaServer,
-    captures,
+    capture_all,
     gold_responder,
-    server,
 )
 from tests.unit.realistic_eval.test_render import LIFE_FACTS
 
 CHOSEN = (TYPED, VOICE, LIGHTS_DECODER, FAST_PATH)
+
+
+@pytest.fixture(scope="module", name="captures")
+def captures_fixture(tmp_path_factory) -> dict[str, dict]:
+    return capture_all(tmp_path_factory.mktemp("cli-captures"))
+
+
+@pytest.fixture(name="server")
+def server_fixture():
+    fake = FakeLlamaServer().start()
+    try:
+        yield fake
+    finally:
+        fake.stop()
 
 
 def multi_gold(records: list[Mapping]):
@@ -195,7 +208,9 @@ def test_bad_input_exits_2(capture_dir, tmp_path, problem, capsys):
     elif problem == "bad_capture":
         (capture_dir / "broken.json").write_text("{", encoding="utf-8")
     before = out.read_bytes() if out.exists() else None
-    assert run.main(args(captures_path, arm, out, *extra, condition=condition, samples=samples)) == 2
+    assert (
+        run.main(args(captures_path, arm, out, *extra, condition=condition, samples=samples)) == 2
+    )
     assert (out.read_bytes() if out.exists() else None) == before
     capsys.readouterr()
 
