@@ -295,6 +295,7 @@ def _fake_home_assistant() -> jinja2.Environment:
         "switch.fern_mister": "sun_room",
         "sensor.fern_soil": "sun_room",
         "light.pantry_bulb": "x9",
+        "light.pantry_room": "x9",
         "light.ghost": "x9",  # registered but disabled: no state object
     }
     entities = {
@@ -317,6 +318,18 @@ def _fake_home_assistant() -> jinja2.Environment:
         "sensor.fern_soil": _State("sensor.fern_soil", "41", {"friendly_name": "Fern soil"}),
         "light.pantry_bulb": _State(
             "light.pantry_bulb", "on", {"friendly_name": "Pantry bulb", "brightness": 128}
+        ),
+        # A Hue room group: Home Assistant holds its members as a set; the colour tuples are
+        # ordered values that must not be sorted.
+        "light.pantry_room": _State(
+            "light.pantry_room",
+            "on",
+            {
+                "friendly_name": "Pantry room",
+                "entity_id": {"light.pantry_bulb", "light.orchid_strip"},
+                "hs_color": (240.0, 80.0),
+                "rgb_color": (255, 120, 0),
+            },
         ),
         "light.porch_globe": _State(
             "light.porch_globe", "unavailable", {"friendly_name": "Porch globe"}
@@ -382,7 +395,16 @@ def test_template_renders_one_json_document_home_import_accepts():
     assert sun["entities"]["light"][1]["attributes"] == {}
     assert "sensor" not in sun["entities"]  # not an exported domain
     pantry = export["areas"][1]
-    assert [e["entity_id"] for e in pantry["entities"]["light"]] == ["light.pantry_bulb"]
+    assert [e["entity_id"] for e in pantry["entities"]["light"]] == [
+        "light.pantry_bulb",
+        "light.pantry_room",
+    ]
+    # A set-valued group member list is sorted; ordered colour tuples keep their order.
+    assert pantry["entities"]["light"][1]["attributes"] == {
+        "entity_id": ["light.orchid_strip", "light.pantry_bulb"],
+        "hs_color": [240.0, 80.0],
+        "rgb_color": [255, 120, 0],
+    }
     assert export["areas"][2] == {
         "area_id": "attic",
         "name": "Attic",
@@ -393,9 +415,16 @@ def test_template_renders_one_json_document_home_import_accepts():
 
     converted = home.convert_export(export)
     assert converted["areas"] == ["sun_room", "pantry_nook", "attic"]
-    assert len(converted["entities"]) == 5
-    orchid = next(e for e in converted["entities"] if e["entity_id"] == "light.orchid_strip")
-    assert orchid["attributes"]["supported_color_modes"] == ["color_temp", "hs"]
+    assert len(converted["entities"]) == 6
+    by_id = {e["entity_id"]: e for e in converted["entities"]}
+    assert by_id["light.orchid_strip"]["attributes"]["supported_color_modes"] == [
+        "color_temp",
+        "hs",
+    ]
+    group = by_id["light.pantry_room"]["attributes"]
+    assert group["members"] == ["light.orchid_strip", "light.pantry_bulb"]
+    assert group["hs_color"] == [240.0, 80.0]
+    assert group["rgb_color"] == [255, 120, 0]
 
 
 def test_template_calls_only_documented_home_assistant_functions():
