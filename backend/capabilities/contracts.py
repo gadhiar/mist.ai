@@ -59,6 +59,8 @@ class ToolSpec:
             the tool has none.
         view: The screen view the outcome's `data` fills, so the screen can show the depth
             the spoken summary leaves out. None when the outcome fills no view.
+        pinned: Always on the tool surface, whatever the resident token budget: a tool the
+            capability's own turn context can point the model at must be callable directly.
 
     Raises:
         ValueError: `ack` is longer than `ACK_WORDS_MAX` words, or `view` is not one of
@@ -73,6 +75,7 @@ class ToolSpec:
     summarize: Callable[[BaseModel], str]
     ack: str | None = None
     view: ScreenView | None = None
+    pinned: bool = False
 
     def __post_init__(self) -> None:
         if self.ack is not None and len(self.ack.split()) > ACK_WORDS_MAX:
