@@ -33,7 +33,7 @@
   {%- set attrs = namespace(d={}) -%}
   {%- for name in wanted -%}
     {%- if state_attr(eid, name) is not none -%}
-      {%- set attrs.d = dict(attrs.d, **{name: state_attr(eid, name)}) -%}
+      {%- set attrs.d = dict(attrs.d, **{name: (state_attr(eid, name) | list | sort) if name == 'supported_color_modes' else state_attr(eid, name)}) -%}
     {%- endif -%}
   {%- endfor -%}
   {{- {
