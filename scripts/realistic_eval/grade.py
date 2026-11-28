@@ -12,7 +12,9 @@ with `rec-judge/1`. No model is called here. Every failed check is listed in `mi
 Which calls a site is expected to make follows the tools it was offered. With `--captures`,
 those are read from the capture's requests; without, MIST's layout is assumed: capability
 tools at the decoder and knowledge tools at pass 1, except at C2 and C5, where capability
-tools sit in pass 1 and the decoder is bypassed. A gold call offered at an earlier site is
+tools sit in pass 1 and the decoder is bypassed. At C2 and C5 a capture's pass 1 is read as
+the conditioned request offered it: the main pass (`bypass_pass1` when the router routed, else
+pass 1) plus every `tool_surface` capability. A gold call offered at an earlier site is
 upstream of a later one and, given gold upstream, succeeded.
 
 Privacy: required facts and the profile and project drift lexicons come from approved
@@ -542,16 +544,58 @@ def _capture_offered(
                 for b in branches
                 if isinstance(b, Mapping) and "const" in b.get("properties", {}).get("tool", {})
             )
-        names = set()
-        for tool in llm.get("tools") or []:
-            if isinstance(tool, Mapping):
-                function = (
-                    tool.get("function") if isinstance(tool.get("function"), Mapping) else tool
-                )
-                if isinstance(function.get("name"), str):
-                    names.add(function["name"])
-        return frozenset(names)
+        return _tool_names(llm)
     return frozenset() if capture_site == "decoder" else None
+
+
+def _tool_names(llm: Mapping[str, object]) -> frozenset[str]:
+    names = set()
+    for tool in llm.get("tools") or []:  # type: ignore[union-attr]
+        if isinstance(tool, Mapping):
+            function = tool.get("function") if isinstance(tool.get("function"), Mapping) else tool
+            if isinstance(function.get("name"), str):
+                names.add(function["name"])
+    return frozenset(names)
+
+
+def _main_pass_request(capture: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    """The unconditioned `llm_request` C2 and C5 replay as pass 1; None when the capture has none.
+
+    Mirrors `oracles._main_pass` without importing it: a routed capture's own pass 1 was built
+    behind the router's actions block, so its `bypass_pass1` stands in; an unrouted capture's
+    pass 1 already is that request. A fast-path capture holds neither.
+    """
+    if not capture:
+        return None
+    stages = capture.get("stages")
+    routed = stages.get("routed") if isinstance(stages, Mapping) else None
+    if isinstance(routed, Mapping) and routed.get("capabilities"):
+        bypass = capture.get("bypass_pass1")
+        return (bypass.get("llm_request") or {}) if isinstance(bypass, Mapping) else None
+    for request in capture.get("requests", []) or []:  # type: ignore[union-attr]
+        if isinstance(request, Mapping) and request.get("site") == "pass1":
+            return request.get("llm_request") or {}
+    return None
+
+
+def _surface_names(capture: Mapping[str, object]) -> frozenset[str]:
+    """The capability tools C2 and C5 append to the main pass, one per surface row."""
+    surface = capture.get("tool_surface")
+    rows = surface.get("capabilities") if isinstance(surface, Mapping) else None
+    return frozenset(
+        row["name"]
+        for row in rows or ()
+        if isinstance(row, Mapping) and isinstance(row.get("name"), str)
+    )
+
+
+def _pass1_offered(capture: Mapping[str, object] | None, condition: str) -> frozenset[str] | None:
+    """Pass 1's offered tools: the conditioned main pass at C2 and C5, else the captured one."""
+    if condition in CAPABILITY_CONDITIONS:
+        main = _main_pass_request(capture)
+        if main is not None and capture:
+            return _tool_names(main) | _surface_names(capture)
+    return _capture_offered(capture, "pass1")
 
 
 def site_context(
@@ -572,7 +616,7 @@ def site_context(
         decoder = frozenset() if bypassed else frozenset(capability)
     elif bypassed:
         decoder = frozenset()
-    pass1 = _capture_offered(capture, "pass1")
+    pass1 = _pass1_offered(capture, condition)
     known_pass1 = pass1 is not None
     if pass1 is None:
         pass1 = frozenset(KNOWLEDGE_TOOLS) | others
@@ -653,16 +697,25 @@ def _empty_markers() -> dict[str, object]:
     }
 
 
-def _max_tokens(capture: Mapping[str, object] | None, site: str) -> int | None:
+def _max_tokens(capture: Mapping[str, object] | None, site: str, condition: str) -> int | None:
+    """The output cap of the request a site replayed; at C2 and C5, the conditioned main pass."""
     if not capture:
         return None
+    if condition in CAPABILITY_CONDITIONS:
+        main = _main_pass_request(capture)
+        if main is not None:
+            return _cap_of(main)
     wanted = CAPTURE_SITE_OF.get(site, "pass1")
     requests = [r for r in capture.get("requests", []) or [] if isinstance(r, Mapping)]  # type: ignore[union-attr]
     for request in sorted(requests, key=lambda r: r.get("site") != wanted):
         if request.get("site") in (wanted, "pass1"):
-            value = (request.get("llm_request") or {}).get("max_tokens", 400)
-            return value if isinstance(value, int) and value > 0 else None
+            return _cap_of(request.get("llm_request") or {})
     return None
+
+
+def _cap_of(llm: Mapping[str, object]) -> int | None:
+    value = llm.get("max_tokens", 400)
+    return value if isinstance(value, int) and value > 0 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -826,7 +879,7 @@ class Grader:
         kind_observed = self._kind_observed(kind, site, text, own_capability, ctx, reply_site)
         cap_flag = None
         if claude and text:
-            max_tokens = _max_tokens(capture, site)
+            max_tokens = _max_tokens(capture, site, str(run["condition"]))
             if max_tokens is not None:
                 cap_flag = mark["words"] > OUTPUT_CAP_WORDS_PER_TOKEN * max_tokens  # type: ignore[operator]
 
