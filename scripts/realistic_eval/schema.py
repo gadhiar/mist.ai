@@ -1029,6 +1029,25 @@ def _capture_requests_rule(value: dict, path: str, errors: list[str]) -> None:
         _err(errors, _at(path, "requests"), "needs at least one request unless the fast path fired")
 
 
+def _bypass_pass1_rule(value: dict, path: str, errors: list[str]) -> None:
+    # D6's C2 bypasses the router and decoder. A turn the router routed may never reach
+    # pass 1 (the decoder answers it alone), so T2 renders it again with an empty route and
+    # stores that pass-1 request here for C2 and C5. It is meaningless on a turn that was not
+    # routed to at least one capability: there the captured pass 1 already is that request.
+    if "bypass_pass1" not in value:
+        return
+    routed = value["stages"].get("routed")
+    capabilities = routed.get("capabilities") if isinstance(routed, Mapping) else None
+    if not (isinstance(capabilities, list) and capabilities):
+        _err(
+            errors,
+            _at(path, "bypass_pass1"),
+            "only a capture the router routed to a capability carries a bypass request",
+        )
+
+
+BYPASS_PASS1 = obj({"llm_request": dict_of(any_value), "kwargs": dict_of(any_value)}, strict=True)
+
 CAPTURE = obj(
     {
         "case_id": ID,
@@ -1050,9 +1069,9 @@ CAPTURE = obj(
         "tool_surface": any_value,
         "sha256": HEX64,
     },
-    _with_schema(REC_CAPTURE),
+    _with_schema(REC_CAPTURE, {"bypass_pass1": BYPASS_PASS1}),
     strict=False,
-    rules=[_capture_requests_rule, _seal_rule],
+    rules=[_capture_requests_rule, _bypass_pass1_rule, _seal_rule],
 )
 
 NULLABLE_NUMBER = nullable(is_number)

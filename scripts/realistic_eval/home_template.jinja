@@ -1,0 +1,91 @@
+{#-
+  MIST realistic-eval home export, format mist-ha-export/1.
+
+  Paste this whole file into Home Assistant's Developer Tools, Template tab, replacing what
+  the template editor holds. The result pane renders one JSON document: every area with its
+  devices and its entities by domain, then the entities of those domains that have no area.
+  Copy the result into a UTF-8 file and convert it with
+  `python -m scripts.realistic_eval.home import <file> --out <home-state.json>`.
+
+  Only template functions Home Assistant documents are used (areas, area_name, area_id,
+  area_devices, area_entities, device_attr, device_id, states, state_attr, now, and the
+  to_json and from_json filters). The template reads state; it changes nothing.
+
+  `domains` is the list of entity domains exported; `keep` is, per domain, the attributes
+  exported (every other attribute is left out). Edit either if a diagnostic case needs more.
+-#}
+{%- set domains = [
+  'light', 'switch', 'fan', 'cover', 'climate', 'media_player', 'lock', 'vacuum', 'scene',
+  'script',
+] -%}
+{%- set keep = {
+  'light': [
+    'brightness', 'color_mode', 'supported_color_modes', 'color_temp_kelvin',
+    'min_color_temp_kelvin', 'max_color_temp_kelvin', 'hs_color', 'rgb_color', 'entity_id',
+  ],
+  'fan': ['percentage', 'preset_mode'],
+  'cover': ['current_position'],
+  'climate': ['hvac_modes', 'current_temperature', 'temperature'],
+  'media_player': ['source', 'volume_level', 'is_volume_muted'],
+} -%}
+{#- One entity as a JSON object; the caller parses it back with from_json. -#}
+{%- macro entity_json(eid, wanted) -%}
+  {%- set attrs = namespace(d={}) -%}
+  {%- for name in wanted -%}
+    {%- if state_attr(eid, name) is not none -%}
+      {%- set attrs.d = dict(attrs.d, **{name: state_attr(eid, name)}) -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {{- {
+    'entity_id': eid,
+    'name': state_attr(eid, 'friendly_name'),
+    'state': states(eid),
+    'device_id': device_id(eid),
+    'attributes': attrs.d,
+  } | to_json -}}
+{%- endmacro -%}
+{%- set out = namespace(areas=[], unassigned={}) -%}
+{%- for aid in areas() -%}
+  {%- set area = namespace(devices=[], entities={}) -%}
+  {%- for did in area_devices(aid) -%}
+    {%- set area.devices = area.devices + [{
+      'device_id': did,
+      'name': device_attr(did, 'name_by_user') or device_attr(did, 'name'),
+    }] -%}
+  {%- endfor -%}
+  {%- for domain in domains -%}
+    {%- set found = namespace(items=[]) -%}
+    {%- for eid in area_entities(aid) | select('match', domain ~ '[.]') | sort -%}
+      {#- A registered entity with no state object (disabled) has no friendly name. -#}
+      {%- if state_attr(eid, 'friendly_name') is not none -%}
+        {%- set found.items = found.items + [entity_json(eid, keep.get(domain, [])) | from_json] -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {%- if found.items -%}
+      {%- set area.entities = dict(area.entities, **{domain: found.items}) -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {%- set out.areas = out.areas + [{
+    'area_id': aid,
+    'name': area_name(aid),
+    'devices': area.devices,
+    'entities': area.entities,
+  }] -%}
+{%- endfor -%}
+{%- for domain in domains -%}
+  {%- set found = namespace(items=[]) -%}
+  {%- for entity in states[domain] | sort(attribute='entity_id') -%}
+    {%- if area_id(entity.entity_id) is none -%}
+      {%- set found.items = found.items + [entity_json(entity.entity_id, keep.get(domain, [])) | from_json] -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {%- if found.items -%}
+    {%- set out.unassigned = dict(out.unassigned, **{domain: found.items}) -%}
+  {%- endif -%}
+{%- endfor -%}
+{{ {
+  'schema': 'mist-ha-export/1',
+  'exported_at': now().isoformat(),
+  'areas': out.areas,
+  'unassigned': out.unassigned,
+} | to_json }}
