@@ -2,8 +2,9 @@
 
 A spoken reply cannot start until the model's first words reach TTS, so a voice turn asks
 for no reasoning at all and a `tts` turn releases its first clause before the sentence ends.
-Typed turns keep the base behaviour: the adaptive thinking budget applies and Tokens break
-at sentence boundaries.
+Typed turns keep the adaptive thinking budget; one without playback (protocol 2.1.0) is on
+`text`, where Tokens break at sentence boundaries, and one with playback is on `tts`, so it
+releases its first clause early too.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from backend.llm.adaptive_thinking import (
     get_adaptive_thinking_retry_count,
     reset_adaptive_thinking_retry_count,
 )
+from backend.llm.models import ThinkingConfig
 from backend.llm.models import ToolCall as LLMToolCall
 from backend.sentence_detector import find_clause_boundary
 from tests.mocks.config import build_test_config
@@ -152,8 +154,13 @@ class TestLLMConfigVoiceFields:
 
 
 class TestVoiceTurnThinking:
+    """No-thinking follows the origin: a voice turn; never a typed one, spoken or not (5 (b))."""
+
     @pytest.mark.asyncio
-    async def test_both_passes_reach_the_inner_provider_with_budget_zero(self):
+    async def test_both_passes_reach_the_inner_provider_with_thinking_off(self):
+        # The default budget is 0, which turns thinking off through the chat template rather
+        # than sending a zero reasoning budget: on Gemma 4 a zero budget force-closes the
+        # thinking channel and the model writes its plan into the spoken reply.
         inner = FakeStreamingLLMProvider(
             [
                 ScriptedPass(chunks=[], tool_calls=_tool_call()),
@@ -165,20 +172,23 @@ class TestVoiceTurnThinking:
         await _tokens(handler, origin="voice", channel="tts")
 
         assert len(inner.calls) == 2
-        assert [call.thinking.budget_tokens for call in inner.calls] == [0, 0]
+        assert [call.thinking for call in inner.calls] == [
+            ThinkingConfig(enabled=False),
+            ThinkingConfig(enabled=False),
+        ]
         assert get_adaptive_thinking_retry_count() == 0
 
     @pytest.mark.asyncio
     async def test_a_failing_first_attempt_is_not_retried_unbudgeted(self):
         # Length-exhausted with no output is the shape the adaptive wrapper retries on when
-        # it applied its own budget. A voice turn set the budget itself, so nothing retries.
+        # it applied its own budget. A voice turn set thinking itself, so nothing retries.
         inner = FakeStreamingLLMProvider([ScriptedPass(chunks=[], finish_reason="length")])
         handler = _handler(AdaptiveThinkingProvider(inner, budget_tokens=1024))
 
         await _tokens(handler, origin="voice", channel="tts")
 
         assert len(inner.calls) == 1
-        assert inner.calls[0].thinking.budget_tokens == 0
+        assert inner.calls[0].thinking == ThinkingConfig(enabled=False)
         assert get_adaptive_thinking_retry_count() == 0
 
     @pytest.mark.asyncio
@@ -197,6 +207,7 @@ class TestVoiceTurnThinking:
 
     @pytest.mark.asyncio
     async def test_text_turn_leaves_thinking_unset_so_the_adaptive_budget_applies(self):
+        """A typed turn without playback, on `text`; with playback, see the next test."""
         inner = FakeStreamingLLMProvider(
             [
                 ScriptedPass(chunks=[], tool_calls=_tool_call()),
@@ -220,6 +231,19 @@ class TestVoiceTurnThinking:
         # Pass 1 carries tools, so the wrapper budgets it; pass 2 has none and passes through.
         assert inner.calls[0].thinking.budget_tokens == 1024
         assert inner.calls[1].thinking is None
+
+    @pytest.mark.asyncio
+    async def test_a_typed_turn_with_playback_on_tts_leaves_thinking_unset(self):
+        """Protocol 2.1.0's spoken typed reply keeps a typed turn's reasoning."""
+        recorder = FakeStreamingLLMProvider(
+            [
+                ScriptedPass(chunks=[], tool_calls=_tool_call()),
+                ScriptedPass(chunks=["It is sunny today."]),
+            ]
+        )
+        await _tokens(_handler(recorder, voice_budget=64), origin="text", channel="tts")
+
+        assert [call.thinking for call in recorder.calls] == [None, None]
 
 
 class TestFirstClauseReleasedEarly:
@@ -316,8 +340,21 @@ class TestFirstClauseReleasedEarly:
         tokens = await _tokens(_handler(provider), origin="voice", channel="tts")
         assert [token.text for token in tokens] == ["Sunny today."]
 
+    @pytest.mark.asyncio
+    async def test_a_typed_turn_with_playback_releases_the_first_clause_early_too(self):
+        """The early clause follows the channel: a spoken typed reply starts its audio sooner."""
+        provider = FakeStreamingLLMProvider([ScriptedPass(chunks=[REPLY])])
+        tokens = await _tokens(_handler(provider), origin="text", channel="tts")
+        assert [token.text for token in tokens] == [
+            FIRST_CLAUSE,
+            " and then I will tell you more.",
+            " Second sentence here.",
+        ]
+
 
 class TestTextChannelUnchanged:
+    """The `text` channel: a typed turn without playback, or a voice turn nothing speaks."""
+
     @pytest.mark.asyncio
     async def test_text_channel_tokens_break_at_sentences(self):
         later = asyncio.Event()

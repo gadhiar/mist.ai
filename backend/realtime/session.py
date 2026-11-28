@@ -11,8 +11,10 @@ received, and drains three outbound lanes through one sender:
   full lane means the client stopped reading, so the session closes with 1013.
 - `bulk`: logs and broadcasts, bounded at 512 items, dropping the oldest and counting the drops.
 
-The sender takes one item at a time, so a purge between two takes removes everything the client
-has not been sent yet.
+The sender takes one item at a time, so a purge between two takes removes everything of the turn
+the client has not been sent yet. One cut purges only the turn's binary frames: the stop of a
+spoken typed turn whose reply has finished generating, whose tokens and `stream_complete` the
+client still needs.
 
 A session is bound to an endpoint of a kind: `desktop`, the loopback `/ws`, or `room`, a device
 the listener authenticated. A kind not given is `desktop` for the `desktop` endpoint and `room`
@@ -129,6 +131,7 @@ from .speech import (
     StreamingTranscriber,
     TurnEndDetector,
     VoiceActivityDetector,
+    WakeVerifier,
 )
 from .turn import (
     BargeInReport,
@@ -176,6 +179,10 @@ class SpeechEngines:
     `tts_slot` are the slots the runtime swaps; a session opens its streams and synthesizes on
     them when they are set, so work started before a swap keeps its engine, and `transcriber`
     and `synthesizer` name the engine loaded now.
+
+    `verifier` is the acoustic wake verifier. With none, no wake can be accepted, so the runtime
+    loads no `spotter` and an endpoint `voice_start` is refused; it has no status of its own in
+    `statuses`.
     """
 
     vad: VoiceActivityDetector | None = None
@@ -187,17 +194,23 @@ class SpeechEngines:
     vram_over_budget: bool = False
     stt_slot: TranscriberSlot | None = None
     tts_slot: SynthesizerSlot | None = None
+    verifier: WakeVerifier | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class InferenceLanes:
-    """The process-wide lanes each engine's calls run on, one per engine kind."""
+    """The process-wide lanes each engine's calls run on, one per engine kind.
+
+    `verify` is the wake verifier's own lane, so a verify job never queues behind the spotter's
+    hops or an end-of-turn check.
+    """
 
     vad: InferenceLane
     eot: InferenceLane
     stt: InferenceLane
     tts: InferenceLane
     kws: InferenceLane
+    verify: InferenceLane
 
 
 def _full() -> PowerLevel:
@@ -423,6 +436,10 @@ class RealtimeSession:
         responder = services.responder
         if services.power_gate is not None:
             responder = PowerGatedResponder(responder, services.power_gate)
+        # The verifier's thresholds decide every wake (T74); with no verifier there are none,
+        # and the controller rejects every wake before any duck.
+        verifier = engines.verifier
+        thresholds = verifier.threshold_at if verifier is not None else None
         return services.controller_factory(
             session_id=self.session_id,
             responder=responder,
@@ -430,7 +447,11 @@ class RealtimeSession:
             host=self,
             placement=services.placement,
             arbiter=self._host.arbiter,
-            gate=AddresseeGate(settings.wake, echo_guard_ms=settings.barge_in.echo_guard_ms),
+            gate=AddresseeGate(
+                settings.wake,
+                echo_guard_ms=settings.barge_in.echo_guard_ms,
+                thresholds=thresholds,
+            ),
             wake=settings.wake,
             calibration=None if spotter is None else spotter.calibration.get(own),
             hit_lag_ms=0 if spotter is None else spotter.hit_lag_ms,
@@ -446,6 +467,7 @@ class RealtimeSession:
             barge_in_config=settings.barge_in,
             alarm_ringing=services.alarm_ringing,
             power_level=self.power_level,
+            thresholds=thresholds,
         )
 
     def power_level(self) -> PowerLevel:
@@ -515,10 +537,14 @@ class RealtimeSession:
         self._closing.set()
 
     def _on_tts_release(self) -> None:
-        """A GPU release cancelled TTS: cut a spoken reply whole, as the UI's stop does.
+        """A GPU release cancelled TTS: stop a spoken reply, as the UI's stop does.
 
         The cancel already ended the synthesis; the interrupt makes the controller end the turn,
-        so it is recorded as interrupted. A typed turn streams no audio and goes on.
+        and the turn's origin decides the record (`TurnController._cut`). A voice turn is
+        recorded as interrupted with its spoken prefix. A typed turn spoken on request (protocol
+        2.1.0) is recorded with the text its client was sent, interrupted while it generates,
+        or completed with its full text once its reply has finished generating. A typed turn
+        without playback streams no audio and goes on.
         """
         if self._spoken_turn is not None and self._controller.phase in ("thinking", "speaking"):
             self._controller.post(Interrupt())
@@ -616,9 +642,12 @@ class RealtimeSession:
         self._schedule_activity_check()
         return True
 
-    def purge_turn(self, turn_id: str) -> LanePurge:
-        """Remove the turn's items the sender has not taken, and report what went."""
-        return self._turn.purge(turn_id)
+    def purge_turn(self, turn_id: str, *, audio_only: bool = False) -> LanePurge:
+        """Remove the turn's items the sender has not taken, and report what went.
+
+        With `audio_only`, only its binary frames go (`TurnLane.purge`).
+        """
+        return self._turn.purge(turn_id, audio_only=audio_only)
 
     def send_bulk(self, item: object) -> None:
         """Queue a log line or broadcast; past the bound the oldest is dropped and counted."""
@@ -634,6 +663,9 @@ class RealtimeSession:
         The controller picks the text channel without saying why; the session knows the slot
         is off, so it queues the decision right after the turn's `stream_start`. A `tts` turn
         is noted, so a GPU release knows a spoken reply is the one to cut.
+
+        A typed turn whose message asked for playback (protocol 2.1.0) gets its
+        `tts_unavailable` from the controller, which holds the message's `playback`.
         """
         self._spoken_turn = start.turn_id if start.channel == "tts" else None
         voice = self._voice
@@ -921,7 +953,7 @@ class RealtimeSession:
             case MuteMessage():
                 self._on_mute(message.active)
             case TextMessage():
-                post(Text(message.text))
+                post(Text(message.text, playback=message.playback))
             case InterruptMessage():
                 post(Interrupt())
             case WakeMessage():
@@ -969,6 +1001,9 @@ class RealtimeSession:
             return "vad unavailable"
         if settings.spotter == "server" and engines.spotter is None:
             return "kws unavailable"
+        # No verifier, no wake accepted: refused before the device opens its uplink for one.
+        if settings.spotter == "endpoint" and engines.verifier is None:
+            return "verify unavailable"
         return None
 
     def _on_voice_start(self, settings: VoiceStartMessage) -> None:
@@ -1020,8 +1055,11 @@ class RealtimeSession:
                 ),
                 turn_end=engines.turn_end,
                 spotter=engines.spotter,
+                verifier=engines.verifier,
             ),
-            lanes=IngressLanes(vad=lanes.vad, stt=lanes.stt, eot=lanes.eot, kws=lanes.kws),
+            lanes=IngressLanes(
+                vad=lanes.vad, stt=lanes.stt, eot=lanes.eot, kws=lanes.kws, verify=lanes.verify
+            ),
             endpointing=config.endpointing,
             wake=config.wake,
             emit=self._emit,
@@ -1036,6 +1074,7 @@ class RealtimeSession:
         policy = KeywordBargeIn(
             config.barge_in,
             aec=settings.aec,
+            names=config.wake.names,
             recent_tts_text=self.recent_tts_text,
             clock=self._clock.now_ms,
         )

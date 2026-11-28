@@ -2323,8 +2323,10 @@ class ConversationHandler:
 
         The tier's provider is read at call time, not at attach time, because the tier can
         go away between turns (a power level that forbids it, a model being reloaded). The
-        decode sends no tools and no thinking budget: the JSON-schema grammar is the whole
-        answer, and reasoning tokens would only delay it.
+        decode sends no tools and switches thinking off (`enabled=False`): the JSON-schema
+        grammar is the whole answer, and reasoning tokens would only delay it. It does not
+        send a zero budget, which on Gemma 4 force-closes the thinking channel rather than
+        turning thinking off.
 
         The stream is closed through `contextlib.aclosing` whichever way the loop ends, as
         `adaptive_thinking.py` closes its streams. When the host's decode timeout cancels this
@@ -2345,7 +2347,7 @@ class ConversationHandler:
             messages=[dict(message) for message in decode.messages],
             tools=None,
             response_schema=dict(decode.response_schema),
-            thinking=ThinkingConfig(budget_tokens=0),
+            thinking=ThinkingConfig(enabled=False),
             temperature=decode.temperature,
             max_tokens=decode.max_tokens,
         )
@@ -2621,15 +2623,21 @@ class ConversationHandler:
         actions = _ActionsOutcome()
         retrieval_result: RetrievalResult | None = None
         mist_context: MistContext | None = None
-        # A spoken turn waits on the model's first words, so it asks for the
-        # voice budget (0: no reasoning) on both passes. Being caller-set, it
-        # also stops `AdaptiveThinkingProvider` budgeting and retrying the
-        # pass. A typed turn leaves thinking unset, as before.
-        thinking = (
-            ThinkingConfig(budget_tokens=self.config.llm.voice_thinking_budget_tokens)
-            if scope.request.origin == "voice"
-            else None
-        )
+        # A spoken turn waits on the model's first words, so it sends its
+        # voice thinking setting on both passes. A budget of 0 switches thinking off
+        # (`enabled=False`) instead of sending a zero budget: on Gemma 4 a zero
+        # budget force-closes the thinking channel and the model writes its plan
+        # into the spoken reply. Either way thinking is caller-set, which stops
+        # `AdaptiveThinkingProvider` budgeting and retrying the pass. A typed
+        # turn leaves thinking unset, as before.
+        thinking: ThinkingConfig | None = None
+        if scope.request.origin == "voice":
+            voice_budget = self.config.llm.voice_thinking_budget_tokens
+            thinking = (
+                ThinkingConfig(budget_tokens=voice_budget)
+                if voice_budget > 0
+                else ThinkingConfig(enabled=False)
+            )
         first_clause_min_chars = (
             self.config.llm.voice_first_segment_min_chars
             if scope.request.channel == "tts"
@@ -2766,6 +2774,7 @@ class ConversationHandler:
                     pending_user_message=user_message,
                     interruption_note=scope.request.interruption_note,
                     scope=scope,
+                    origin=scope.request.origin,
                     channel=scope.request.channel,
                     capability_block=(
                         action_result.block
@@ -4333,6 +4342,7 @@ class ConversationHandler:
         pending_user_message: str,
         interruption_note: Literal["mid_reply", "before_reply"] | None = None,
         scope: TurnScope | None = None,
+        origin: Literal["voice", "text", "system"] = "text",
         channel: Literal["tts", "text"] = "text",
         capability_block: str | None = None,
     ) -> PromptLayout:
@@ -4353,8 +4363,8 @@ class ConversationHandler:
              answer), as one system message: it varies per turn, so it opens
              the tail, ahead of the delta.
           4. Delta and user text: the interruption note, retrieval context,
-             live-data advisory and, on a `tts` turn, the spoken-reply
-             register as labelled blocks in the final user
+             live-data advisory and, on a voice turn on `tts`, the
+             spoken-reply register as labelled blocks in the final user
              message ahead of the user's words (`delta_placement`
              `user_prefix`), or as one system message directly before it
              (`system_tail`). Nothing else follows the history.
@@ -4386,8 +4396,13 @@ class ConversationHandler:
             scope: The turn whose trace receives the profile-dedup and
                 budget feeds. None (a direct call outside a turn) feeds
                 nothing.
-            channel: Where the reply goes. A `tts` turn's delta carries the
-                `register` part asking for a short spoken reply.
+            origin: Who produced the input. With `channel` it decides the
+                `register` part: only a voice turn's delta asks for a short
+                spoken reply. A typed reply spoken on request (protocol
+                2.1.0) is shown as text too, so it keeps the written
+                register and is spoken in full.
+            channel: Where the reply goes. A voice turn on `tts` carries the
+                `register` part; on `text` it carries none.
             capability_block: The actions block of this turn's capability calls
                 (`ActionResult.block`). It is never pruned, so the planner
                 charges it as a fixed segment, and the layout counts it in
@@ -4460,7 +4475,7 @@ class ConversationHandler:
                     prunable=False,
                 )
             )
-        if channel == "tts":
+        if origin == "voice" and channel == "tts":
             whole_parts.append(
                 TurnDeltaPart(kind="register", text=SPOKEN_REGISTER_TEXT, prunable=False)
             )
