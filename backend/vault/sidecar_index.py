@@ -42,6 +42,7 @@ import struct
 import time
 from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -285,6 +286,28 @@ def _heading_context(
         if isinstance(tags, list):
             parts.extend(str(t) for t in tags[:3])
     return " ".join(parts)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionNoteRow:
+    """A completed session note, as the memory read path's session window serves it.
+
+    Attributes:
+        path: The path as the index stores it, absolute or vault-relative as the file
+            watcher or the rebuild joined it.
+        stem: The file name without `.md` (`<date>-<slug>`), which is what the window matches.
+        title: The frontmatter `title`, empty when it has none.
+        context_text: The "Context for Next Session" chunk's content, empty when the note has
+            no such section.
+        authored_by: The frontmatter `authored_by`, None when absent, so the window can leave
+            out a note the user rejected.
+    """
+
+    path: str
+    stem: str
+    title: str
+    context_text: str
+    authored_by: str | None
 
 
 class VaultSidecarIndex:
@@ -908,6 +931,91 @@ class VaultSidecarIndex:
         for row in rows:
             chunks.setdefault(row[0], []).append(row[1])
         return {path: "\n\n".join(parts) for path, parts in chunks.items()}
+
+    async def session_notes_readonly(self, stems: Collection[str]) -> list[SessionNoteRow]:
+        """The completed session notes whose file name is one of `stems`, in one read.
+
+        The memory read path's session window derives each session's note path from the event
+        store and asks for the notes here. It matches on the stored path's file name
+        (`<date>-<slug>.md`), not the whole path, because the stored path is absolute or
+        vault-relative as the file watcher or the rebuild joined it, and a caller deriving
+        paths over another vault root still gets the same name. Only `mist-session` notes
+        whose frontmatter `status` is `completed` are returned: an in-progress or skipped note
+        has no summary to serve. It runs where `path_texts_readonly` runs, on the read-only
+        connection and its read thread, or on the writer's worker for a `:memory:` index.
+
+        Args:
+            stems: File names without `.md`.
+
+        Returns:
+            One row per stored path that matches, in index order; the title and the "Context
+            for Next Session" chunk come from that path's chunks.
+
+        Raises:
+            SidecarIndexError: The index is not initialized or the database fails.
+        """
+        self._require_connection()
+        wanted = list(dict.fromkeys(stems))
+        if not wanted:
+            return []
+        # The section `SessionSynthesizer` writes for picking a conversation back up.
+        context_heading = "Context for Next Session"
+
+        def read(conn: sqlite3.Connection) -> list[SessionNoteRow]:
+            # LIKE narrows the rows by the name's tail; the exact name is compared below,
+            # since LIKE ignores ASCII case and cannot tell `/` from `\` before the name.
+            likes = " OR ".join(["path LIKE ? ESCAPE '\\'"] * len(wanted))
+            patterns = [
+                "%" + stem.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + ".md"
+                for stem in wanted
+            ]
+            try:
+                rows = conn.execute(
+                    "SELECT path, heading, content, frontmatter_json FROM vault_chunks "  # nosec B608
+                    "WHERE note_type = 'mist-session' AND (heading IS NULL OR heading = ?) "
+                    f"AND ({likes}) ORDER BY chunk_id",
+                    [context_heading, *patterns],
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise SidecarIndexError(f"session_notes_readonly failed: {exc}") from exc
+            names = set(wanted)
+            found: dict[str, tuple[str, str | None, str]] = {}
+            for path, heading, content, frontmatter_json in rows:
+                name = re.split(r"[\\/]", path)[-1]
+                if not name.endswith(".md") or name[: -len(".md")] not in names:
+                    continue
+                stem, stored_json, context = found.get(path, (name[: -len(".md")], None, ""))
+                found[path] = (
+                    stem,
+                    stored_json or frontmatter_json,
+                    content if heading is not None else context,
+                )
+            notes: list[SessionNoteRow] = []
+            for path, (stem, frontmatter_json, context) in found.items():
+                try:
+                    frontmatter = json.loads(frontmatter_json) if frontmatter_json else {}
+                except json.JSONDecodeError:
+                    frontmatter = {}
+                if not isinstance(frontmatter, dict) or frontmatter.get("status") != "completed":
+                    continue
+                title = frontmatter.get("title")
+                authored_by = frontmatter.get("authored_by")
+                notes.append(
+                    SessionNoteRow(
+                        path=path,
+                        stem=stem,
+                        title=title if isinstance(title, str) else "",
+                        context_text=context,
+                        authored_by=authored_by if isinstance(authored_by, str) else None,
+                    )
+                )
+            return notes
+
+        if self._reader is None:
+            return await self.run_async(read, self._conn)
+        reader = self._reader
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._ensure_read_worker(), read, reader)
 
     def _hybrid_in_snapshot(
         self,

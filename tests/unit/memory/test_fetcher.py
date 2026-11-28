@@ -10,19 +10,21 @@ the fetcher's clock, which the fetcher must discard.
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from backend.errors import EmbeddingError, MemoryIndexError, MemoryRerankError
+from backend.errors import EmbeddingError, MemoryIndexError, MemoryRerankError, MistError
+from backend.event_store.models import SessionSpan
 from backend.knowledge.models import graph_ref, vault_ref
 from backend.memory.block import CLOSE_MARKER, HEADER, PARTIAL_LINE, MemoryBlockBuilder
 from backend.memory.config import MemoryConfig
@@ -49,11 +51,20 @@ from backend.memory.models import (
     NeedTrace,
     NoteSource,
     ServingProfile,
+    TimeWindow,
     fact_key,
 )
 from backend.memory.need_gate import NeedDecision, context_text
 from backend.memory.rerank import NullReranker
-from backend.memory.sources import ENTITY_POOL, FTS_POOL
+from backend.memory.sources import (
+    ENTITY_POOL,
+    FTS_POOL,
+    NOTE_WINDOW_POOL,
+    SessionWindow,
+    VaultCandidates,
+    note_item_id,
+)
+from backend.vault.sidecar_index import SessionNoteRow
 from tests.fakes.memory_fakes import FakeClock, FakeEmbedder, FakeReranker, FakeTokenCounter
 
 _MODEL = "all-MiniLM-L6-v2"
@@ -345,6 +356,7 @@ def _fetcher(
     need_gate: object | None = None,
     need_mode: str = "on",
     need_context: bool = True,
+    session_window: object | None = None,
 ) -> MemoryFetcher:
     config = config or _config()
     return MemoryFetcher(
@@ -364,6 +376,7 @@ def _fetcher(
         need_gate=need_gate,  # type: ignore[arg-type]
         need_mode=need_mode,  # type: ignore[arg-type]
         need_context=need_context,
+        session_window=session_window,  # type: ignore[arg-type]
     )
 
 
@@ -2425,6 +2438,342 @@ async def test_a_shared_embedder_is_never_called_from_two_threads_at_once(
     assert sorted(name.split("_")[0] for name in threads) == ["memory-gate", "memory-model"]
     assert peak[0] == 1
     assert result.stage.need == _trace("open", 0.9, context=True, context_p=0.9)
+
+
+# -- the session window -----------------------------------------------------------------------
+
+_YESTERDAY = "what did we plan yesterday about the survey office"
+_SESSION_PATH = "/vault/sessions/2026-10-21-garden.md"
+_SPAN_START = datetime(2026, 10, 21, 20, 0, tzinfo=UTC)
+_SPAN_END = datetime(2026, 10, 21, 20, 40, tzinfo=UTC)
+
+
+def _window_note(*, rank: int = 1) -> Candidate:
+    return Candidate(
+        kind="note",
+        item_id=note_item_id(_SESSION_PATH, None),
+        text="Garden planning. Order soil before the weekend.",
+        when=_SPAN_END,
+        source=NoteSource(path=_SESSION_PATH, heading=None, authored_by="mist"),
+        ranks={NOTE_WINDOW_POOL: rank},
+        span_start=_SPAN_START,
+        span_end=_SPAN_END,
+    )
+
+
+class StaticWindow:
+    """A session window giving fixed candidates; `bounded` replaces the window it is given."""
+
+    def __init__(
+        self,
+        candidates: list[Candidate],
+        *,
+        bounded: TimeWindow | None = None,
+        wait_s: float = 0.0,
+    ) -> None:
+        self.candidates = candidates
+        self.bounded = bounded
+        self.wait_s = wait_s
+        self.calls: list[TimeWindow] = []
+
+    async def gather(
+        self, window: TimeWindow, *, now: datetime, session_id: str, deadline: float
+    ) -> tuple[TimeWindow | None, list[Candidate]]:
+        self.calls.append(window)
+        if self.wait_s:
+            await asyncio.sleep(self.wait_s)
+        return (self.bounded or window), list(self.candidates)
+
+
+class OrderedLog:
+    """An event store whose one session is the garden conversation; reads go on `order`."""
+
+    def __init__(self, order: list[str]) -> None:
+        self.order = order
+        self.span = SessionSpan(
+            session_id="garden",
+            started=_SPAN_START,
+            ended=_SPAN_END,
+            first_utterance="let us plan the garden beds",
+            first_day="2026-10-21",
+        )
+
+    def session_spans(
+        self,
+        start: datetime,
+        end: datetime,
+        *,
+        origins: tuple[str, ...],
+        exclude_session_id: str | None,
+        limit: int,
+    ) -> list[SessionSpan]:
+        self.order.append("session_spans")
+        return [self.span]
+
+    def previous_session(
+        self, before: datetime, *, origins: tuple[str, ...], exclude_session_id: str | None
+    ) -> SessionSpan | None:
+        self.order.append("previous_session")
+        return self.span
+
+
+class QueuedSidecar:
+    """A sidecar with one read thread, as `VaultSidecarIndex` has, on which every read takes
+    30 ms; each read is recorded on `order` when the thread starts it.
+    """
+
+    def __init__(self, order: list[str]) -> None:
+        self.order = order
+        self.worker = ThreadPoolExecutor(1, thread_name_prefix="vault-sidecar-read")
+
+    async def _read(self, name: str, result: object) -> object:
+        def work() -> object:
+            self.order.append(name)
+            time.sleep(0.03)
+            return result
+
+        return await asyncio.get_running_loop().run_in_executor(self.worker, work)
+
+    async def session_notes_readonly(self, stems: Iterable[str]) -> list[SessionNoteRow]:
+        rows = [
+            SessionNoteRow(
+                path=_SESSION_PATH,
+                stem=stem,
+                title="Garden planning",
+                context_text="Order soil before the weekend.",
+                authored_by="mist",
+            )
+            for stem in stems
+            if stem == "2026-10-21-garden"
+        ]
+        return await self._read("session_notes_readonly", rows)  # type: ignore[return-value]
+
+    async def query_hybrid_readonly(
+        self, embedding: Sequence[float], text: str, *, k: int, match: str
+    ) -> list[dict[str, object]]:
+        return await self._read("query_hybrid_readonly", [])  # type: ignore[return-value]
+
+    async def path_texts_readonly(self, paths: Iterable[str]) -> dict[str, str]:
+        return await self._read("path_texts_readonly", {})  # type: ignore[return-value]
+
+
+class SteadyEmbedder(FakeEmbedder):
+    """The fake embedder at a model's pace: a few milliseconds per query, not microseconds."""
+
+    def generate_embedding(self, text: str) -> list[float]:
+        time.sleep(0.01)
+        return super().generate_embedding(text)
+
+
+@pytest.mark.asyncio
+async def test_the_window_is_read_first_and_its_note_served_first_within_the_deadline(
+    fact_index: FactIndex, index: HookedIndex
+) -> None:
+    fact_index.upsert([_fact("Survey Office North")])
+    order: list[str] = []
+    index.hooks["search_fts"] = lambda: order.append("search_fts")
+    index_pool = ThreadPoolExecutor(1, thread_name_prefix="memory-index")
+    model_pool = ThreadPoolExecutor(1, thread_name_prefix="memory-model")
+    gate_pool = ThreadPoolExecutor(1, thread_name_prefix="memory-gate")
+    sidecar = QueuedSidecar(order)
+    window = SessionWindow(
+        OrderedLog(order),
+        sidecar,  # type: ignore[arg-type]
+        note_path_for=lambda sid, words, day: f"/vault/sessions/{day}-{sid}.md",
+        origins=("real",),
+        executor=index_pool,
+    )
+    deadline_s = 1.0
+    try:
+        executors = FetcherExecutors(index=index_pool, model=model_pool, gate=gate_pool)
+        started = time.monotonic()
+        outcome = await _fetcher(
+            index,
+            executors,
+            clock=SystemClock(),
+            config=_config(deadline_ms=int(deadline_s * 1000)),
+            embedder=SteadyEmbedder(),
+            notes=VaultCandidates(sidecar, vault_root="/vault", tz=UTC),  # type: ignore[arg-type]
+            session_window=window,
+        ).fetch_outcome(_request(_YESTERDAY))
+        elapsed = time.monotonic() - started
+        result = outcome.result
+    finally:
+        for pool in (index_pool, model_pool, gate_pool, sidecar.worker):
+            pool.shutdown(wait=True)
+
+    # The event-store read queued ahead of the pools on the one index thread, and the
+    # window's sidecar read ahead of the note pool's on the sidecar's one read thread.
+    assert order.index("session_spans") < order.index("search_fts")
+    assert order.index("session_notes_readonly") < order.index("query_hybrid_readonly")
+    assert elapsed < deadline_s
+    assert not result.degraded
+    # The block packs in the fetch's order, and the in-window note leads it, ahead of a fact
+    # the reranker scores higher; the block then lays facts out before notes by section.
+    note_id = note_item_id(_SESSION_PATH, None)
+    assert [scored.candidate.item_id for scored in outcome.ranked] == [
+        note_id,
+        _key("Survey Office North"),
+    ]
+    assert outcome.ranked[0].window_applied
+    assert {item.item_id for item in result.items} == {note_id, _key("Survey Office North")}
+    assert result.block_text is not None and "Order soil before the weekend." in result.block_text
+
+
+@pytest.mark.asyncio
+async def test_the_windows_notes_are_kept_ahead_of_the_rerank_cut(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    rows = [_fact(f"Survey Office {n}") for n in range(4)]
+    fact_index.upsert(rows)
+    index.script(*rows)
+    note = _window_note(rank=3)
+
+    outcome = await _fetcher(
+        index,
+        executors,
+        config=_config(rerank_top_n=2, select_k=2),
+        session_window=StaticWindow([note]),
+    ).fetch_outcome(_request(_YESTERDAY))
+
+    assert note.item_id not in {fused.candidate.item_id for fused in outcome.fused[:2]}
+    shortlisted = [scored.candidate.item_id for scored in outcome.ranked]
+    assert len(shortlisted) == 2 and note.item_id in shortlisted
+
+
+@pytest.mark.asyncio
+async def test_a_path_the_note_pool_also_found_is_one_candidate_the_windows(
+    index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    pool_note = Candidate(
+        kind="note",
+        item_id=note_item_id(_SESSION_PATH, "Context for Next Session"),
+        text="Order soil before the weekend.",
+        when=None,
+        source=NoteSource(path=_SESSION_PATH, heading="Context for Next Session", authored_by=None),
+        ranks={"note_vector": 1, "note_fts": 2},
+    )
+
+    outcome = await _fetcher(
+        index,
+        executors,
+        notes=StaticNotes([pool_note]),
+        session_window=StaticWindow([_window_note(rank=1)]),
+    ).fetch_outcome(_request(_YESTERDAY))
+
+    [same_path] = [
+        fused.candidate
+        for fused in outcome.fused
+        if isinstance(fused.candidate.source, NoteSource)
+        and fused.candidate.source.path == _SESSION_PATH
+    ]
+    assert same_path.item_id == note_item_id(_SESSION_PATH, None)
+    assert dict(same_path.ranks) == {NOTE_WINDOW_POOL: 1, "note_vector": 1, "note_fts": 2}
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_last_time_orders_the_previous_sessions_note_first(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    row = _fact("Survey Office North")
+    fact_index.upsert([row])
+    index.script(row)
+    note = _window_note(rank=2)
+    bounded = TimeWindow(
+        start=_SPAN_START,
+        end=_SPAN_END + timedelta(microseconds=1),
+        phrase="last time",
+        previous_conversation=True,
+    )
+
+    outcome = await _fetcher(
+        index, executors, session_window=StaticWindow([note], bounded=bounded)
+    ).fetch_outcome(_request("what did we say last time about the survey office"))
+
+    assert outcome.fused[0].candidate.item_id == row.fact_key
+    first = outcome.ranked[0]
+    assert first.window_applied and first.candidate.item_id == note.item_id
+
+
+@pytest.mark.asyncio
+async def test_a_late_window_marks_the_fetch_deadline_and_the_facts_are_still_served(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    fact_index.upsert([_fact("Survey Office North")])
+
+    result = await _fetcher(
+        index,
+        executors,
+        config=_config(deadline_ms=50),
+        session_window=StaticWindow([_window_note()], wait_s=_WAIT_S),
+    ).fetch(_request(_YESTERDAY))
+
+    assert result.degraded_reason == "deadline"
+    assert [item.item_id for item in result.items] == [_key("Survey Office North")]
+
+
+class FailingWindow:
+    """A session window whose read raises `error`, as a fault past the window's own catch."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    async def gather(
+        self, window: TimeWindow, *, now: datetime, session_id: str, deadline: float
+    ) -> tuple[TimeWindow | None, list[Candidate]]:
+        raise self.error
+
+
+@pytest.mark.asyncio
+async def test_a_mist_error_from_the_window_skips_it_as_the_note_pool_is_skipped(
+    fact_index: FactIndex,
+    index: HookedIndex,
+    executors: FetcherExecutors,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fact_index.upsert([_fact("Survey Office North")])
+
+    with caplog.at_level(logging.WARNING, logger="backend.memory.fetcher"):
+        result = await _fetcher(
+            index, executors, session_window=FailingWindow(MistError("event store gone"))
+        ).fetch(_request(_YESTERDAY))
+
+    assert not result.degraded and result.stage.ran
+    assert [item.item_id for item in result.items] == [_key("Survey Office North")]
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
+        "memory session window skipped: MistError: event store gone"
+    ]
+
+
+@pytest.mark.parametrize("error", [TypeError("bad fake"), sqlite3.OperationalError("boom")])
+@pytest.mark.asyncio
+async def test_an_unexpected_window_failure_is_contained_as_a_pools_is(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors, error: Exception
+) -> None:
+    fact_index.upsert([_fact("Survey Office North")])
+
+    result = await _fetcher(index, executors, session_window=FailingWindow(error)).fetch(
+        _request(_YESTERDAY)
+    )
+
+    # As `test_an_unexpected_failure_is_contained_as_an_error_stage` for a fact pool.
+    assert result.stage.ran is False and result.stage.skip_reason == "error"
+    assert not result.degraded and result.items == ()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_without_a_dated_phrase_does_not_read_the_window(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    fact_index.upsert([_fact("Survey Office North")])
+    window = StaticWindow([_window_note()])
+
+    outcome = await _fetcher(index, executors, session_window=window).fetch_outcome(
+        _request("which survey office")
+    )
+
+    assert window.calls == []
+    assert all(NOTE_WINDOW_POOL not in fused.candidate.ranks for fused in outcome.fused)
 
 
 # -- helpers ----------------------------------------------------------------------------------

@@ -60,6 +60,7 @@ from backend.llm.models import LLMResponse, ThinkingConfig, UsageMetadata
 from backend.llm.models import ToolCall as LLMToolCall
 from backend.sentence_detector import SentenceBoundaryDetector, find_clause_boundary
 from backend.vault.conventions import ConventionsLoader
+from backend.vault.session_paths import session_note_path, session_note_slug
 
 from .retrieval_trace import TurnTraceBuilder, refs_removed, trace_failed
 from .turn_scope import CommitResult, StreamTurnState, TurnDelivery, TurnRequest, TurnScope
@@ -4112,9 +4113,9 @@ class ConversationHandler:
         Startup catch-up (`backend.vault.session_catchup.SessionNoteCatchup`)
         needs the path for a session that never got one -- the process that
         would have allocated it via `_get_or_allocate_vault_path` is gone.
-        This reuses the live path's slug derivation
-        (`_derive_session_slug_from_utterance`) so a catch-up note and a live
-        note for the same session land at the same place -- a second slug
+        This uses the live path's slug derivation
+        (`backend.vault.session_paths`) so a catch-up note and a live note
+        for the same session land at the same place -- a second slug
         algorithm would diverge silently.
 
         Deliberately does NOT touch `_vault_paths`: catch-up must not prime
@@ -4134,8 +4135,7 @@ class ConversationHandler:
         """
         if self._vault_writer is None:
             return None
-        slug = self._derive_session_slug_from_utterance(first_utterance, session_id)
-        return self._vault_writer.session_path(date, slug)
+        return session_note_path(self._vault_writer, session_id, first_utterance, date)
 
     def _derive_session_slug(self, session_id: str) -> str:
         """Sanitize a session_id into a vault-compatible kebab-case slug.
@@ -4152,99 +4152,6 @@ class ConversationHandler:
         # Truncate to a reasonable length
         return slug[:50]
 
-    # Stopwords filtered out of utterance-derived slugs. Mirrors the small
-    # set used by ExtractionPipeline._compute_significance so slug derivation
-    # uses the same notion of "significant" tokens.
-    _SLUG_STOPWORDS: frozenset[str] = frozenset(
-        {
-            "a",
-            "an",
-            "the",
-            "is",
-            "are",
-            "was",
-            "were",
-            "be",
-            "been",
-            "being",
-            "have",
-            "has",
-            "had",
-            "do",
-            "does",
-            "did",
-            "will",
-            "would",
-            "could",
-            "should",
-            "may",
-            "might",
-            "shall",
-            "can",
-            "to",
-            "of",
-            "in",
-            "for",
-            "on",
-            "with",
-            "at",
-            "by",
-            "from",
-            "as",
-            "into",
-            "and",
-            "or",
-            "but",
-            "if",
-            "while",
-            "about",
-            "up",
-            "it",
-            "its",
-            "i",
-            "me",
-            "my",
-            "we",
-            "our",
-            "you",
-            "your",
-            "he",
-            "him",
-            "his",
-            "she",
-            "her",
-            "they",
-            "them",
-            "their",
-            "this",
-            "that",
-            "these",
-            "those",
-            "what",
-            "which",
-            "who",
-            "whom",
-            "how",
-            "when",
-            "where",
-            "why",
-            "tell",
-            "let",
-            "please",
-            "want",
-            "need",
-            "so",
-            "just",
-            "very",
-            "much",
-            "some",
-            "any",
-            "all",
-            "no",
-            "not",
-        }
-    )
-
     def _derive_session_slug_from_utterance(
         self,
         utterance: str,
@@ -4252,58 +4159,18 @@ class ConversationHandler:
     ) -> str:
         """Derive a kebab-case slug from significant words in the first utterance.
 
-        ADR-010 "Session Slug Generation" specifies extracting the highest-
-        confidence Project/Concept/Topic/Goal entity from the first 3
-        utterances. Doing that synchronously at Step 0 would require either
-        blocking the response on extraction or renaming the file mid-session
-        (filewatcher / sidecar disruption). This method takes the pragmatic
-        middle ground: derive significant non-stopword tokens from the first
-        utterance and use them as the slug. The full entity-extraction-driven
-        approach is documented as future work pending VaultWriter atomic-rename
-        + filewatcher coordination support.
-
-        Algorithm:
-        1. Lowercase + tokenize (alphanumeric runs).
-        2. Filter stopwords (see `_SLUG_STOPWORDS`) and short tokens (< 3 chars).
-        3. Take the first 5 surviving tokens (preserve utterance order so
-           subject-verb-object reading is preserved).
-        4. Kebab-join.
-        5. Cap at 50 chars.
-        6. Fallback to a UUID-derived 8-char hex suffix on `session_id`
-           when no significant tokens survive (matches ADR-010 fallback).
-
-        Examples:
-        - "Tell me about the vault architecture for MIST" -> "vault-architecture-mist"
-        - "What's up?" -> "session-<hex8>"  (no significant tokens)
-        - "Hi" -> "session-<hex8>"  (single short token)
+        Delegates to `backend.vault.session_paths.session_note_slug`, the one
+        slug algorithm the live allocation, startup catch-up and the memory
+        read path's session window share; its docstring holds the algorithm.
 
         Args:
             utterance: Raw first user utterance for the session.
-            session_id: Used only to seed the deterministic UUID fallback.
+            session_id: Used only to seed the deterministic hash fallback.
 
         Returns:
             Kebab-case slug, max 50 chars.
         """
-        import hashlib
-        import re
-
-        tokens = re.findall(r"[a-z0-9]+", utterance.lower())
-        significant = [t for t in tokens if len(t) >= 3 and t not in self._SLUG_STOPWORDS][:5]
-
-        # 4-char session-id hash suffix guarantees per-session uniqueness even
-        # when two sessions open with similar utterances. Stable per session_id.
-        digest4 = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:4]
-
-        if not significant:
-            # No content tokens -- longer hash for the full identifier.
-            digest8 = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:8]
-            return f"session-{digest8}"
-
-        # Cap content portion to leave room for the hash suffix while staying
-        # under the 50-char total budget.
-        content_slug = "-".join(significant)
-        max_content_len = 50 - len(digest4) - 1  # -1 for the joining hyphen
-        return f"{content_slug[:max_content_len]}-{digest4}"
+        return session_note_slug(utterance, session_id)
 
     def _format_document_context(self, doc_results: list[dict[str, Any]]) -> str:
         """Format document search results for injection into context.

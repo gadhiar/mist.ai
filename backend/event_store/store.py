@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.errors import MistError
-from backend.event_store.models import ConversationSession, ConversationTurnEvent
+from backend.event_store.models import ConversationSession, ConversationTurnEvent, SessionSpan
 
 logger = logging.getLogger(__name__)
 
@@ -584,6 +584,141 @@ class EventStore:
             """
         )
         return [row[0] for row in cursor.fetchall()]
+
+    def session_spans(
+        self,
+        start: datetime,
+        end: datetime,
+        *,
+        origins: tuple[str, ...],
+        exclude_session_id: str | None,
+        limit: int,
+    ) -> list[SessionSpan]:
+        """The sessions with at least one turn timestamped in `[start, end)`, newest first.
+
+        The memory read path's session window reads this to find the conversations a phrase
+        such as "yesterday" names. A session that overlaps the window by one turn is returned
+        with its whole span, so a conversation that ran across midnight counts for both days.
+        One statement on the shared connection: the window's turns through
+        `idx_turns_timestamp`, then each hit session's turns through `idx_turns_session`.
+
+        Args:
+            start: Inclusive lower bound, timezone-aware.
+            end: Exclusive upper bound, timezone-aware.
+            origins: Only sessions whose `origin` is one of these.
+            exclude_session_id: A session to leave out (the turn's own), or None.
+            limit: At most this many spans, by newest `ended`.
+
+        Returns:
+            Spans ordered by `ended` descending, then session id.
+
+        Raises:
+            ValueError: A bound is naive, or `origins` is empty.
+            sqlite3.Error: The read fails.
+        """
+        for name, value in (("start", start), ("end", end)):
+            if value.utcoffset() is None:
+                raise ValueError(f"{name} must be timezone-aware, got {value!r}")
+        where, origin_params = _origin_clause(origins)
+        conn = self._get_connection()
+        rows = conn.execute(
+            f"""
+            WITH hit AS (
+                SELECT DISTINCT session_id FROM conversation_turn_events
+                WHERE timestamp >= ? AND timestamp < ?
+            ),
+            span AS (
+                SELECT t.session_id, MIN(t.timestamp) AS started, MAX(t.timestamp) AS last_turn
+                FROM conversation_turn_events t JOIN hit ON hit.session_id = t.session_id
+                GROUP BY t.session_id
+            )
+            SELECT span.session_id AS session_id,
+                   span.started AS started,
+                   COALESCE(s.ended_at, span.last_turn) AS ended,
+                   f.user_utterance AS first_utterance,
+                   f.timestamp AS first_stamp
+            FROM span
+            JOIN conversation_sessions s ON s.session_id = span.session_id
+            JOIN conversation_turn_events f ON f.rowid = (
+                SELECT rowid FROM conversation_turn_events
+                WHERE session_id = span.session_id
+                ORDER BY turn_index, rowid LIMIT 1
+            )
+            WHERE {where} AND (? IS NULL OR span.session_id != ?)
+            ORDER BY ended DESC, span.session_id
+            LIMIT ?
+            """,  # nosec B608 -- the origin clause is fixed text, its values are bound
+            [
+                start.astimezone(UTC).isoformat(),
+                end.astimezone(UTC).isoformat(),
+                *origin_params,
+                exclude_session_id,
+                exclude_session_id,
+                limit,
+            ],
+        ).fetchall()
+        return [SessionSpan.from_row(dict(row)) for row in rows]
+
+    def previous_session(
+        self,
+        before: datetime,
+        *,
+        origins: tuple[str, ...],
+        exclude_session_id: str | None,
+    ) -> SessionSpan | None:
+        """The session whose last turn before `before` is the latest, or None.
+
+        This dates "last time": the conversation before the current one. Its span covers all
+        its turns. One statement on the shared connection.
+
+        Args:
+            before: Exclusive bound on the turn's time, timezone-aware.
+            origins: Only sessions whose `origin` is one of these.
+            exclude_session_id: A session to leave out (the turn's own), or None.
+
+        Raises:
+            ValueError: `before` is naive, or `origins` is empty.
+            sqlite3.Error: The read fails.
+        """
+        if before.utcoffset() is None:
+            raise ValueError(f"before must be timezone-aware, got {before!r}")
+        where, origin_params = _origin_clause(origins)
+        conn = self._get_connection()
+        row = conn.execute(
+            f"""
+            WITH hit AS (
+                SELECT t.session_id FROM conversation_turn_events t
+                JOIN conversation_sessions s ON s.session_id = t.session_id
+                WHERE t.timestamp < ? AND {where} AND (? IS NULL OR t.session_id != ?)
+                ORDER BY t.timestamp DESC, t.rowid DESC
+                LIMIT 1
+            ),
+            span AS (
+                SELECT t.session_id, MIN(t.timestamp) AS started, MAX(t.timestamp) AS last_turn
+                FROM conversation_turn_events t JOIN hit ON hit.session_id = t.session_id
+                GROUP BY t.session_id
+            )
+            SELECT span.session_id AS session_id,
+                   span.started AS started,
+                   COALESCE(s.ended_at, span.last_turn) AS ended,
+                   f.user_utterance AS first_utterance,
+                   f.timestamp AS first_stamp
+            FROM span
+            JOIN conversation_sessions s ON s.session_id = span.session_id
+            JOIN conversation_turn_events f ON f.rowid = (
+                SELECT rowid FROM conversation_turn_events
+                WHERE session_id = span.session_id
+                ORDER BY turn_index, rowid LIMIT 1
+            )
+            """,  # nosec B608 -- the origin clause is fixed text, its values are bound
+            [
+                before.astimezone(UTC).isoformat(),
+                *origin_params,
+                exclude_session_id,
+                exclude_session_id,
+            ],
+        ).fetchone()
+        return SessionSpan.from_row(dict(row)) if row is not None else None
 
     def get_turn_count(self) -> int:
         """Total number of stored turns across all sessions.
