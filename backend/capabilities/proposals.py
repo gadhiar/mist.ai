@@ -415,27 +415,33 @@ class ConfirmationCapability(Capability):
         )
 
     def tools(self) -> Sequence[ToolSpec]:
+        """Return `confirmation.decide`, pinned so the catalog always offers it."""
         return (self._spec,)
 
     def routing_hints(self) -> RoutingHints:
-        # The old router path resolves a yes or no before routing, so it never routes here.
+        """Return no keywords: the old router path resolves a yes or no before it routes."""
         return RoutingHints(keywords=())
 
     async def start(self) -> None:
+        """Hold nothing to start; the proposal store belongs to the caller."""
         return None
 
     async def stop(self) -> None:
+        """Hold nothing to release."""
         return None
 
     def status(self) -> CapabilityStatus:
+        """Return `available` always: the host answers this tool itself."""
         return CapabilityStatus(
             name=CONFIRMATION, state="available", reason=None, checked_at=self._clock.now()
         )
 
     async def invoke(self, tool: str, args: BaseModel, ctx: InvocationContext) -> ToolOutcome:
+        """Refuse: the host answers the call over the proposal store, so it never lands here."""
         raise CapabilityInvocationError(f"{CONFIRM_TOOL} is answered by the capability host")
 
     def turn_context(self, session_id: str) -> tuple[str, ...]:
+        """Return the waiting question for ACTIVE NOW, or nothing while none is live."""
         live = self._proposals.live(session_id)
         if live is None:
             return ()
