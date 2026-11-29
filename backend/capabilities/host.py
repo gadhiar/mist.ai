@@ -99,6 +99,7 @@ from .contracts import (
     CapabilityState,
     CapabilityStatus,
     CapabilityTurnPort,
+    DecisionResult,
     DecodeFn,
     InvocationContext,
     OutcomeStatus,
@@ -125,7 +126,17 @@ from .events import (
 from .intents import normalize_utterance
 from .policy import PolicyTable
 from .power import FixedPower, PowerLevel, PowerState, TierProviders
-from .proposals import DecisionMatcher, Proposal, ProposalStore, ProposedCall
+from .proposals import (
+    CONFIRM_TOOL,
+    DECLINED_SUMMARY,
+    NOTHING_WAITING_SUMMARY,
+    ConfirmArgs,
+    ConfirmationCapability,
+    DecisionMatcher,
+    Proposal,
+    ProposalStore,
+    ProposedCall,
+)
 from .replies import (
     NoAddress,
     ReplyRegister,
@@ -409,7 +420,7 @@ class CapabilityHost(CapabilityTurnPort):
     `action_resolved` produced by `pre_llm`, `run_actions` and `invoke`) are buffered per
     session and delivered only through `drain_events`, so the `events` of the resolutions and
     results those methods return are empty. `decide` runs outside any turn: it returns its
-    payload in `PreTurnResolution.events` and never touches a session's buffer. Expiry goes to
+    payload in `DecisionResult.events` and never touches a session's buffer. Expiry goes to
     the event sink. The store reports it through `on_expire`, which is given no turn: it runs
     from the store's timer task, outside any turn, or synchronously inside a `pop` made by a
     turn or by `decide`. `capabilities_status` goes to the event sink too (module docstring).
@@ -490,6 +501,10 @@ class CapabilityHost(CapabilityTurnPort):
                 )
             self._by_name[capability.name] = capability
             for spec in capability.tools():
+                if spec.name == CONFIRM_TOOL:
+                    raise CapabilityRegistrationError(
+                        f"tool '{CONFIRM_TOOL}' of '{capability.name}' is the host's own"
+                    )
                 owner = self._tools.get(spec.name)
                 if owner is not None:
                     raise CapabilityRegistrationError(
@@ -509,6 +524,9 @@ class CapabilityHost(CapabilityTurnPort):
         self._timeout = timeout_runner
         self._matcher = DecisionMatcher()
         self._proposals = ProposalStore(clock, settings.proposal_ttl_s, self._on_expire)
+        # Not a configured capability: it is on the surface and in ACTIVE NOW, but `statuses`,
+        # `pre_llm` and the router never see it, and the host answers its tool itself.
+        self._confirmation = ConfirmationCapability(self._proposals, clock)
         self._locks: dict[str, asyncio.Lock] = {}
         self._events: dict[str, list[dict[str, object]]] = {}
         self._start_tasks: dict[str, asyncio.Task[None]] = {}
@@ -1046,32 +1064,33 @@ class CapabilityHost(CapabilityTurnPort):
 
     async def decide(
         self, session_id: str, proposal_id: str, decision: Literal["approve", "reject"]
-    ) -> PreTurnResolution:
+    ) -> DecisionResult:
         """Resolve a live proposal from the client's `action_decision`.
 
-        The proposal is popped before any await, so a racing spoken decision runs it at most
-        once. A proposal of another session is never resolved.
+        The proposal is popped before any await, so a racing spoken decision or
+        `confirmation.decide` call runs it at most once. A proposal of another session is
+        never resolved.
 
         Returns:
-            On a resolved proposal, `handled` true, the templated reply, the records of an
-            approval and its `action_resolved` payload in `events`. Otherwise `handled` false
-            and a reply saying why: `NO_LIVE_PROPOSAL_REPLY` when nothing matching is live (the
-            id is another session's, already resolved or superseded), or the store's reason
-            when the id has expired or is unknown.
+            On a resolved proposal, `handled` true, the records of an approval, the templated
+            reply and its `action_resolved` payload in `events`. Otherwise `handled` false, no
+            records or events, and a reply saying why: `NO_LIVE_PROPOSAL_REPLY` when nothing
+            matching is live (the id is another session's, already resolved or superseded), or
+            the store's reason when the id has expired or is unknown.
         """
         try:
             proposal = self._proposals.pop(session_id, proposal_id)
         except CapabilityInvocationError as exc:
-            return PreTurnResolution(False, self.redact(str(exc)), None, (), ())
+            return DecisionResult(False, (), self.redact(str(exc)), ())
         if proposal is None:
-            return PreTurnResolution(False, NO_LIVE_PROPOSAL_REPLY, None, (), ())
+            return DecisionResult(False, (), NO_LIVE_PROPOSAL_REPLY, ())
         received = time.monotonic()
         async with self._lock(session_id):
             records, payload, reply = await self._resolve(
                 proposal, decision, proposal.proposal_id, "", received
             )
         reply = self._addressed_reply(session_id, reply)
-        return PreTurnResolution(True, reply, None, records, (payload,))
+        return DecisionResult(True, records, reply, (payload,))
 
     def static_sentence(self) -> str:
         """Return `STATIC_SENTENCE`."""
@@ -1100,26 +1119,46 @@ class CapabilityHost(CapabilityTurnPort):
         """
         return self._catalog.surface()
 
+    def turn_context(self, session_id: str) -> str | None:
+        """Return the session's ACTIVE NOW lines, redacted, or None when there are none.
+
+        Each capability's `turn_context` lines in registration order, then the waiting
+        question, if any, so the model sees what `confirmation.decide` would answer.
+        """
+        lines = [
+            line
+            for capability in (*self._capabilities, self._confirmation)
+            for line in capability.turn_context(session_id)
+        ]
+        return self.redact("\n".join(lines)) if lines else None
+
     def owns(self, tool_name: str) -> bool:
-        """Return True for every registered tool, resident or not, and for the meta-tools."""
-        return tool_name in self._tools or tool_name in (FIND_TOOLS, USE_TOOL)
+        """Return True for every registered tool, resident or not, and for the host's own."""
+        return tool_name in self._tools or tool_name in (CONFIRM_TOOL, FIND_TOOLS, USE_TOOL)
 
     def owner(self, call: ToolCall, session_id: str) -> str | None:
         """Return the name of the capability that owns the call's tool, or a meta-tool key.
 
         The key is the owning capability, not the name's prefix (alarms owns `timers.start`).
-        `use_tool` takes the owner of the tool it names; one that names no registered tool,
-        and `find_tools`, take `FIND_TOOLS`, as neither runs a capability. None when `owns`
-        rejects the name.
+        `confirmation.decide`, direct or through `use_tool`, takes the capability of the
+        session's waiting calls, since approving runs them. `use_tool` takes the owner of the
+        tool it names. `find_tools`, a `use_tool` that names no registered tool, and a
+        `confirmation.decide` with nothing waiting take `FIND_TOOLS`, as none runs a
+        capability. None when `owns` rejects the name.
         """
+        name: str | None = call.name
         if call.name == USE_TOOL:
             inner = _use_tool_call(call)
-            found = None if inner is None else self._tools.get(inner.name)
-            return FIND_TOOLS if found is None else found[0].name
-        if call.name == FIND_TOOLS:
+            name = None if inner is None else inner.name
+        elif call.name == FIND_TOOLS:
             return FIND_TOOLS
-        found = self._tools.get(call.name)
-        return None if found is None else found[0].name
+        if name == CONFIRM_TOOL:
+            live = self._proposals.live(session_id)
+            return FIND_TOOLS if live is None else live.calls[0].capability
+        found = None if name is None else self._tools.get(name)
+        if found is not None:
+            return found[0].name
+        return FIND_TOOLS if call.name == USE_TOOL else None
 
     async def call(
         self,
@@ -1180,6 +1219,8 @@ class CapabilityHost(CapabilityTurnPort):
         key = self.owner(call, session_id) or call.name
         lock = self._call_locks.setdefault((session_id, key), asyncio.Lock())
         async with lock:
+            if inner.name == CONFIRM_TOOL:
+                return await self._confirm(session_id, turn_id, utterance, inner, received)
             records = await self._run_calls(
                 session_id,
                 [(inner, ctx)],
@@ -1208,6 +1249,47 @@ class CapabilityHost(CapabilityTurnPort):
                 data={"tools": [match.schema for match in matches]},
             )
         return ToolCallResult(outcome.to_llm_json(), (), tuple(self.drain_events(session_id)))
+
+    async def _confirm(
+        self, session_id: str, turn_id: str, utterance: str, call: ToolCall, received: float
+    ) -> ToolCallResult:
+        """Answer `confirmation.decide` by resolving the session's live proposal.
+
+        Invalid arguments leave the question waiting. The proposal is popped before any
+        await, as in `decide`, so the call, a spoken yes and a button press take it at most
+        once between them. The approved calls' records are returned with their results in
+        `data`; the status is the first failing call's, so a failed call is not reported ok.
+        """
+        (spec,) = self._confirmation.tools()
+        args, error = _validate(spec, call.arguments)
+        proposal = None if args is None else self._proposals.pop(session_id, None)
+        if args is None or proposal is None:
+            summary = (
+                f"Invalid details for {CONFIRM_TOOL}: {error}."
+                if args is None
+                else NOTHING_WAITING_SUMMARY
+            )
+            outcome = ToolOutcome(
+                status="invalid_args", summary=summary, reason=error or "nothing waiting"
+            )
+            return ToolCallResult(outcome.to_llm_json(), (), tuple(self.drain_events(session_id)))
+        approved = isinstance(args, ConfirmArgs) and args.approve
+        decision: Literal["approve", "reject"] = "approve" if approved else "reject"
+        async with self._lock(session_id):
+            records, payload, reply = await self._resolve(
+                proposal, decision, turn_id, utterance, received
+            )
+            self._buffer(session_id, payload)
+        if decision == "reject":
+            outcome = ToolOutcome(status="ok", summary=DECLINED_SUMMARY)
+        else:
+            failed = [r.outcome.status for r in records if r.outcome.status != "ok"]
+            outcome = ToolOutcome(
+                status=failed[0] if failed else "ok",
+                summary=reply,
+                data={"results": [json.loads(r.outcome.to_llm_json()) for r in records]},
+            )
+        return ToolCallResult(outcome.to_llm_json(), records, tuple(self.drain_events(session_id)))
 
     def _usage_counts(self) -> Mapping[str, int]:
         """The catalog's `usage`: the counts the last refresh read."""
@@ -1240,7 +1322,7 @@ class CapabilityHost(CapabilityTurnPort):
 
     def _new_catalog(self) -> CapabilityCatalog:
         return CapabilityCatalog(
-            self._capabilities,
+            (*self._capabilities, self._confirmation),
             counter=self._counter,
             resident_token_budget=self._settings.resident_token_budget,
             usage=self._usage_counts,

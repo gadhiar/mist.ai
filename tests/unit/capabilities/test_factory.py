@@ -747,7 +747,8 @@ class TestAssembly:
         assert kwargs["settings"].resident_token_budget == 3100
         assert kwargs["embedder"] is None
         assert [schema["function"]["name"] for schema in result.host.tool_surface().schemas] == [
-            "clock.now"
+            "clock.now",
+            "confirmation.decide",
         ]
 
     def test_the_build_lists_the_hosts_capabilities_in_order(self, enabled, build, monkeypatch):

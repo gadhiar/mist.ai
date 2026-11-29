@@ -42,8 +42,9 @@ SCREEN_VIEWS: frozenset[str] = frozenset({"alarms", "timers", "clock", "lights",
 ACK_WORDS_MAX = 5
 """An `ack` is spoken while a slow call runs, so it stays a few words long."""
 
-# The model reads outcomes in the actions block; a pending call must never read as done.
-_PENDING_NOTE = "not run: waiting for the user's yes or no"
+# The model reads outcomes in the actions block and as tool results; a pending call must never
+# read as done, so the note leads with "not done" and says what still has to happen.
+_PENDING_NOTE = "not done: nothing has changed; it runs only if the user says yes"
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,6 +265,13 @@ class Capability(abc.ABC):
         """Return the provider's own tool names, such as Home Assistant's MCP tools."""
         return ()
 
+    def turn_context(self, session_id: str) -> tuple[str, ...]:
+        """Return this capability's live items for the session, one line each, for ACTIVE NOW.
+
+        In-memory state only, read on every turn, so it does no I/O. Empty by default.
+        """
+        return ()
+
 
 @dataclass(frozen=True, slots=True)
 class ActionDecode:
@@ -388,6 +396,23 @@ class ToolCallResult:
     events: tuple[dict[str, object], ...]
 
 
+@dataclass(frozen=True, slots=True)
+class DecisionResult:
+    """What `CapabilityTurnPort.decide` hands back for the client's `action_decision`.
+
+    Attributes:
+        handled: True when a live proposal was resolved; the handler records nothing else.
+        records: The calls an approval ran; empty for a rejection or when nothing resolved.
+        reply: The templated reply, or why nothing was resolved.
+        events: The `action_resolved` payload, when a proposal was resolved.
+    """
+
+    handled: bool
+    records: tuple[ActionRecord, ...]
+    reply: str | None
+    events: tuple[dict[str, object], ...]
+
+
 class CapabilityTurnPort(Protocol):
     """The port a turn handler depends on, so it needs no import of the host implementation.
 
@@ -403,6 +428,13 @@ class CapabilityTurnPort(Protocol):
 
     def tool_surface(self) -> ToolSurface:
         """Return the capability tools a turn offers; read once per turn, sent on every pass."""
+        ...
+
+    def turn_context(self, session_id: str) -> str | None:
+        """Return the ACTIVE NOW text: every capability's lines, then the waiting question.
+
+        None when there is nothing to show.
+        """
         ...
 
     def owns(self, tool_name: str) -> bool:
@@ -454,7 +486,7 @@ class CapabilityTurnPort(Protocol):
 
     async def decide(
         self, session_id: str, proposal_id: str, decision: Literal["approve", "reject"]
-    ) -> PreTurnResolution:
+    ) -> DecisionResult:
         """Resolve a live proposal from the client's `action_decision`."""
         ...
 

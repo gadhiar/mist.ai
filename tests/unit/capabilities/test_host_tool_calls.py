@@ -26,15 +26,17 @@ from backend.capabilities.catalog import (
     meta_tool_schemas,
     schema_tokens,
 )
-from backend.capabilities.contracts import ToolCallResult
+from backend.capabilities.contracts import DecisionResult, ToolCallResult, ToolOutcome
 from backend.capabilities.db import CapabilitiesDb
 from backend.capabilities.decoder import ActionDecoder
 from backend.capabilities.host import CapabilityHost, HostSettings
 from backend.capabilities.policy import PolicyTable
+from backend.capabilities.proposals import CONFIRM_TOOL, CONFIRMATION, ConfirmationCapability
 from backend.capabilities.router import RouterConfig, ToolRouter
 from backend.capabilities.schema import to_function_schema
-from backend.capabilities.secrets import SecretRegistry
+from backend.capabilities.secrets import Secret, SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
+from backend.errors import CapabilityRegistrationError
 from backend.llm.models import ToolCall
 from tests.unit.capabilities.fakes import (
     DEFAULT_START,
@@ -125,7 +127,7 @@ def _rig(
         list(capabilities),
         counter=COUNTER,
         policy=PolicyTable.from_specs(specs, None),
-        secrets=SecretRegistry(),
+        secrets=extra.pop("secrets", SecretRegistry()),  # type: ignore[arg-type]
         action_log=log,
         event_sink=sink,
         clock=clock,
@@ -162,9 +164,12 @@ def _one_tool_budget(capability: FakeCapability) -> int:
     Residency then admits exactly one of its tools, so a test can see which.
     """
     meta_tokens = sum(schema_tokens(schema, COUNTER) for schema in meta_tool_schemas())
+    # `confirmation.decide` is pinned, so it claims its tokens before anything else.
+    (confirm,) = ConfirmationCapability(_StoreStub(), FakeClock()).tools()
+    pinned = schema_tokens(to_function_schema(confirm), COUNTER)
     index = DISCOVERY_HEADER + "\n" + f"- {capability.name}: {capability.description}"
     costs = [schema_tokens(to_function_schema(spec), COUNTER) for spec in capability.tools()]
-    budget = meta_tokens + COUNTER.count(index) + max(costs)
+    budget = pinned + meta_tokens + COUNTER.count(index) + max(costs)
     assert budget < sum(costs), "the tools must cost more than the budget"
     return budget
 
@@ -248,7 +253,12 @@ class TestToolSurface:
 
         surface = rig.host.tool_surface()
 
-        assert _names(surface.schemas) == ["lights.power", "lights.adjust", "music.play"]
+        assert _names(surface.schemas) == [
+            "lights.power",
+            "lights.adjust",
+            "music.play",
+            CONFIRM_TOOL,
+        ]
         assert surface.index is None
 
     def test_the_same_surface_object_is_served_while_nothing_changes(self):
@@ -263,8 +273,8 @@ class TestToolSurface:
         surface = rig.host.tool_surface()
 
         assert surface.index is not None
-        assert _names(surface.schemas)[-2:] == [FIND_TOOLS, USE_TOOL]
-        assert len(_names(surface.schemas)) == 3
+        assert _names(surface.schemas)[-3:] == [CONFIRM_TOOL, FIND_TOOLS, USE_TOOL]
+        assert len(_names(surface.schemas)) == 4
 
     def test_the_default_resident_budget_is_2400(self):
         assert HostSettings().resident_token_budget == 2400
@@ -287,7 +297,7 @@ class TestToolSurface:
         surface = rig.host.tool_surface()
 
         # Five calls older than 30 days count for nothing; two recent ones win.
-        assert _names(surface.schemas) == ["lights.adjust", FIND_TOOLS, USE_TOOL]
+        assert _names(surface.schemas) == ["lights.adjust", CONFIRM_TOOL, FIND_TOOLS, USE_TOOL]
 
     @pytest.mark.asyncio
     async def test_start_awaits_nothing_while_the_counts_are_read(self):
@@ -309,7 +319,11 @@ class TestToolSurface:
         await rig.host.start()
         await rig.host.wait_started()
 
-        assert _names(rig.host.tool_surface().schemas) == ["lights.power", "lights.adjust"]
+        assert _names(rig.host.tool_surface().schemas) == [
+            "lights.power",
+            "lights.adjust",
+            CONFIRM_TOOL,
+        ]
 
 
 def _entry(index: int, tool: str, at) -> ActionLogEntry:
@@ -663,3 +677,255 @@ class TestUseTool:
 
         assert _content(result)["status"] == "invalid_args"
         assert rig.caps["lights"].invocations == []
+
+
+# -- confirmation.decide -------------------------------------------------------------------------
+
+
+async def _propose_power(rig: Rig, call_id: str = "p1") -> str:
+    """Hold a lights.power call for confirmation; return its proposal id."""
+    power = _call("lights.power", call_id, target="bedroom")
+    result = await rig.host.call(SESSION, "turn-1", "lights off", power, call_index=0)
+    proposal_id = _content(result)["proposal_id"]
+    assert isinstance(proposal_id, str)
+    return proposal_id
+
+
+def _decide(approve: object, call_id: str = "d1") -> ToolCall:
+    return _call(CONFIRM_TOOL, call_id, approve=approve)
+
+
+class TestConfirmationCapability:
+    def test_its_one_tool_is_pinned_and_described_as_specified(self):
+        capability = ConfirmationCapability(_StoreStub(), FakeClock())
+
+        (spec,) = capability.tools()
+
+        assert capability.name == CONFIRMATION
+        assert spec.name == CONFIRM_TOOL == "confirmation.decide"
+        assert spec.pinned is True
+        assert spec.description == (
+            "Record the user's yes or no to the question MIST is waiting on, which ACTIVE NOW "
+            "shows. Only when ACTIVE NOW shows a waiting question."
+        )
+        parameters = to_function_schema(spec)["function"]["parameters"]
+        assert parameters["required"] == ["approve"]  # type: ignore[index]
+        assert parameters["properties"]["approve"]["type"] == "boolean"  # type: ignore[index]
+
+    def test_the_catalog_takes_it_as_a_capability_and_lookup_finds_its_owner(self):
+        rig = _rig(_lights())
+
+        # The catalog is private to the host; its lookup is what `use_tool` and `find_tools`
+        # rely on to name an owner.
+        found = rig.host._catalog.lookup(CONFIRM_TOOL)
+
+        assert found is not None
+        assert found[0].name == CONFIRMATION
+        assert found[1].name == CONFIRM_TOOL
+
+    def test_it_is_on_the_surface_last_and_stays_there_under_a_tight_budget(self):
+        lights = _lights()
+        roomy = _rig(lights, _music())
+        tight = _rig(_lights(), budget=_one_tool_budget(lights))
+
+        assert _names(roomy.host.tool_surface().schemas)[-1] == CONFIRM_TOOL
+        assert CONFIRM_TOOL in _names(tight.host.tool_surface().schemas)
+
+    def test_it_is_owned_and_is_not_a_configured_capability(self):
+        rig = _rig(_lights())
+
+        assert rig.host.owns(CONFIRM_TOOL)
+        assert [status.name for status in rig.host.statuses()] == ["lights"]
+
+    def test_a_capability_cannot_offer_its_tool(self):
+        impostor = FakeCapability("other", tools=(make_tool_spec(CONFIRM_TOOL, EmptyArgs),))
+
+        with pytest.raises(CapabilityRegistrationError, match="confirmation.decide"):
+            _rig(impostor)
+
+
+class _StoreStub:
+    def live(self, session_id: str):
+        return None
+
+
+class TestConfirmationDecide:
+    @pytest.mark.asyncio
+    async def test_approval_runs_the_waiting_calls_and_returns_their_records(self):
+        rig = _rig(_lights())
+        proposal_id = await _propose_power(rig)
+
+        result = await rig.host.call(SESSION, "turn-2", "yes", _decide(True), call_index=0)
+
+        ((tool, args, ctx),) = rig.caps["lights"].invocations
+        assert (tool, args, ctx.source) == ("lights.power", TargetArgs(target="bedroom"), "proposal")
+        (record,) = result.records
+        assert (record.tool, record.source, record.outcome.status) == (
+            "lights.power",
+            "proposal",
+            "ok",
+        )
+        content = _content(result)
+        assert content["status"] == "ok"
+        assert content["data"] == {"results": [json.loads(record.outcome.to_llm_json())]}
+        (resolved,) = [e for e in result.events if e["type"] == "action_resolved"]
+        assert (resolved["proposal_id"], resolved["decision"]) == (proposal_id, "approved")
+        assert rig.host.turn_context(SESSION) is None
+
+    @pytest.mark.asyncio
+    async def test_a_failed_approved_call_is_not_reported_ok(self):
+        rig = _rig(_lights())
+        await _propose_power(rig)
+        rig.caps["lights"].outcomes.append(
+            ToolOutcome(status="unavailable", summary="Lights are unavailable.", reason="down")
+        )
+
+        result = await rig.host.call(SESSION, "turn-2", "yes", _decide(True), call_index=0)
+
+        assert _content(result)["status"] == "unavailable"
+
+    @pytest.mark.asyncio
+    async def test_a_decline_runs_nothing_and_returns_no_record(self):
+        rig = _rig(_lights())
+        proposal_id = await _propose_power(rig)
+
+        result = await rig.host.call(SESSION, "turn-2", "no", _decide(False), call_index=0)
+
+        assert result.records == ()
+        assert rig.caps["lights"].invocations == []
+        assert _content(result)["status"] == "ok"
+        (resolved,) = [e for e in result.events if e["type"] == "action_resolved"]
+        assert (resolved["proposal_id"], resolved["decision"]) == (proposal_id, "rejected")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("approve", [True, False])
+    async def test_with_nothing_waiting_it_is_invalid_args(self, approve):
+        rig = _rig(_lights())
+
+        result = await rig.host.call(SESSION, "turn-1", "yes", _decide(approve), call_index=0)
+
+        content = _content(result)
+        assert content["status"] == "invalid_args"
+        assert content["summary"] == "Nothing is waiting for a yes or no, so nothing was done."
+        assert result.records == ()
+
+    @pytest.mark.asyncio
+    async def test_an_expired_proposal_is_not_waiting(self):
+        rig = _rig(_lights())
+        await _propose_power(rig)
+        await rig.clock.advance(HostSettings().proposal_ttl_s + 1)
+
+        result = await rig.host.call(SESSION, "turn-2", "yes", _decide(True), call_index=0)
+
+        assert _content(result)["status"] == "invalid_args"
+        assert rig.caps["lights"].invocations == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("approve", ["yes", None, 1])
+    async def test_a_non_boolean_answer_is_invalid_and_leaves_the_question_waiting(self, approve):
+        rig = _rig(_lights())
+        await _propose_power(rig)
+
+        result = await rig.host.call(SESSION, "turn-2", "yes", _decide(approve), call_index=0)
+
+        assert _content(result)["status"] == "invalid_args"
+        assert rig.caps["lights"].invocations == []
+        assert rig.host.turn_context(SESSION) is not None
+
+    @pytest.mark.asyncio
+    async def test_owner_is_the_waiting_proposals_capability_else_the_read_only_key(self):
+        rig = _rig(_lights(), _music())
+
+        assert rig.host.owner(_decide(True), SESSION) == FIND_TOOLS
+        await _propose_power(rig)
+        assert rig.host.owner(_decide(True), SESSION) == "lights"
+
+
+# -- turn_context --------------------------------------------------------------------------------
+
+
+class _Ringing(FakeCapability):
+    def __init__(self, name: str, lines: tuple[str, ...]) -> None:
+        super().__init__(name)
+        self.lines = lines
+        self.asked: list[str] = []
+
+    def turn_context(self, session_id: str) -> tuple[str, ...]:
+        self.asked.append(session_id)
+        return self.lines
+
+
+class TestTurnContext:
+    def test_none_when_every_capability_has_nothing(self):
+        rig = _rig(_lights(), _music())
+
+        assert rig.host.turn_context(SESSION) is None
+
+    def test_the_default_hook_gives_no_lines(self):
+        assert _lights().turn_context(SESSION) == ()
+
+    def test_joins_each_capabilitys_lines_in_registration_order(self):
+        first = _Ringing("alarms", ("Alarm 'wake' is ringing on desktop.",))
+        second = _Ringing("timers", ("Timer 'tea' is ringing.", "Timer 'eggs' is ringing."))
+        rig = _rig(first, second)
+
+        context = rig.host.turn_context(SESSION)
+
+        assert context == (
+            "Alarm 'wake' is ringing on desktop.\nTimer 'tea' is ringing.\nTimer 'eggs' is ringing."
+        )
+        assert first.asked == [SESSION] and second.asked == [SESSION]
+
+    @pytest.mark.asyncio
+    async def test_the_waiting_question_comes_last(self):
+        ringing = _Ringing("alarms", ("Alarm 'wake' is ringing.",))
+        rig = _rig(_lights(), ringing)
+        await _propose_power(rig)
+
+        context = rig.host.turn_context(SESSION)
+
+        assert context == (
+            "Alarm 'wake' is ringing.\n"
+            "MIST asked: turn off the bedroom lights. Waiting for the user's yes or no "
+            "(confirmation.decide)."
+        )
+
+    @pytest.mark.asyncio
+    async def test_another_sessions_question_is_not_shown(self):
+        rig = _rig(_lights())
+        await _propose_power(rig)
+
+        assert rig.host.turn_context("s2") is None
+
+    def test_lines_are_redacted(self):
+        secrets = SecretRegistry()
+        secrets.register(Secret("hunter2-secret"))
+        rig = _rig(_Ringing("alarms", ("token hunter2-secret leaked",)), secrets=secrets)
+
+        assert rig.host.turn_context(SESSION) == "token *** leaked"
+
+
+class TestDecideResult:
+    @pytest.mark.asyncio
+    async def test_decide_returns_a_decision_result_with_the_handlers_four_fields(self):
+        rig = _rig(_lights())
+        proposal_id = await _propose_power(rig)
+        rig.host.drain_events(SESSION)
+
+        result = await rig.host.decide(SESSION, proposal_id, "approve")
+
+        assert isinstance(result, DecisionResult)
+        assert result.handled is True
+        (record,) = result.records
+        assert record.source == "proposal"
+        assert isinstance(result.reply, str)
+        assert [event["type"] for event in result.events] == ["action_resolved"]
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_proposal_is_not_handled(self):
+        rig = _rig(_lights())
+
+        result = await rig.host.decide(SESSION, "p-unknown", "approve")
+
+        assert isinstance(result, DecisionResult)
+        assert (result.handled, result.records, result.events) == (False, (), ())
