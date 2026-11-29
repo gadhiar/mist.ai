@@ -1,10 +1,17 @@
-"""The default resident token budget holds every production tool (A21).
+"""The default resident token budget holds every production tool (A21, amended by A26).
+
+The budget is in the catalog's own unit: `catalog.schema_tokens` of each function schema, which
+with `ApproximateTokenCounter` is the schema's JSON length over 3.6 characters, rounded up. It
+charges the capability tool schemas, the pinned confirmation tool included, plus each
+capability's `refine_allowance_tokens`. The knowledge tools the chat handler adds are not in its
+scope.
 
 A host is built through the composition root over every capability in `KNOWN_CAPABILITIES`,
 with fake providers: a fake Home Assistant for lights, an unused Spotify client id for music, and
 a fixed zone for alarms, timers and the clock. Every one of their tools must be on the surface
 under the default budget, with no discovery index, so a longer description that pushes a tool
-behind discovery fails here rather than silently.
+behind discovery fails here rather than silently. Run with `-rP -k charged_total` to print each
+capability's charge and the total.
 """
 
 from __future__ import annotations
@@ -87,8 +94,8 @@ class TestDefaultResidentBudget:
             KNOWN_CAPABILITIES
         )
 
-    def test_the_default_budget_is_2400_tokens(self, every_capability):
-        assert HostSettings().resident_token_budget == 2400
+    def test_the_default_budget_is_3359_tokens(self, every_capability):
+        assert HostSettings().resident_token_budget == 3359
 
     def test_every_tool_is_resident_and_no_index_is_built(self, every_capability):
         surface = every_capability.host.tool_surface()

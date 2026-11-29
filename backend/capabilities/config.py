@@ -29,12 +29,17 @@ _FALSE_WORDS = frozenset({"0", "false", "no", "off"})
 RING_TIMEOUT_MAX_S = 3600.0
 PROPOSAL_TTL_MAX_S = 600.0
 
-RESIDENT_TOKEN_BUDGET_DEFAULT = 2400
+RESIDENT_TOKEN_BUDGET_DEFAULT = 3359
 """Tokens of capability tool schemas the main pass carries before tools go behind discovery.
 
-Every production tool fits under it with room for longer descriptions, and it stays under the
-2732 tokens of the H1 probe's 40-tool arm, whose indirect selection and false calls were worse
-than the 13-tool arm's.
+The unit is the catalog's own (A26): `catalog.schema_tokens` of each function schema, which with
+`ApproximateTokenCounter` is the schema's JSON length over 3.6 characters, rounded up. It charges
+the capability tool schemas, the pinned confirmation tool included, plus each capability's
+`refine_allowance_tokens`; past the budget the meta-tools and the discovery index are charged
+too. The knowledge tools the chat handler adds are not in its scope.
+Every production tool fits under it. The ceiling is 3359 in this unit: the H1 probe's 40-tool
+arm less its knowledge tools, whose indirect selection and false calls were worse than the
+13-tool arm's.
 `tests/unit/capabilities/test_resident_budget.py` fails when a tool no longer fits.
 """
 
