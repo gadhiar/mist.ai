@@ -710,6 +710,84 @@ def test_a_condition_judgment_is_read_when_present(chat):
     assert chat.run().labels["F8-g01.r1"].label == "model"
 
 
+def _judged_c0_miss(chat: World) -> World:
+    """C0 passes its deterministic checks and fails its judgment: a judged miss."""
+    return chat.grade("F8-g01.r1", E4B, "C0", True).judge("F8-g01.r1", E4B, "C0", ok=False)
+
+
+def test_after_a_judged_c0_miss_an_unjudged_condition_pass_is_not_judged(chat):
+    _judged_c0_miss(chat).grade("F8-g01.r1", E4B, "C1", True)
+    result = chat.run()
+    label = result.labels["F8-g01.r1"]
+    assert "code_context" not in label.matches
+    assert result.gaps["condition_judgment_missing"] == 1
+    assert result.doc["gaps"]["condition_judgment_missing"] == 1
+
+
+def test_after_a_judged_c0_miss_an_unjudged_null_pass_is_not_judged(chat):
+    _judged_c0_miss(chat).grade("F8-g01.r1", E4B, "C1-null", True)
+    result = chat.run()
+    assert "model_unstable" not in result.labels["F8-g01.r1"].matches
+    assert result.gaps["condition_judgment_missing"] == 1
+
+
+def test_after_a_judged_c0_miss_a_judged_condition_pass_reads_pass(chat):
+    _judged_c0_miss(chat).grade("F8-g01.r1", E4B, "C1", True)
+    chat.judge("F8-g01.r1", E4B, "C1", ok=True)
+    result = chat.run()
+    assert result.labels["F8-g01.r1"].label == "code_context"
+    assert "condition_judgment_missing" not in result.gaps
+
+
+def _judged_c5_miss(chat: World) -> World:
+    """C0 misses deterministically; C5 passes its deterministic checks and fails its judgment."""
+    chat.fail_all("F8-g01.r1", arms=False)
+    chat.grades = [
+        g for g in chat.grades if not (g["case_id"] == "F8-g01.r1" and g["condition"] == "C5")
+    ]
+    return chat.grade("F8-g01.r1", E4B, "C5", True).judge("F8-g01.r1", E4B, "C5", ok=False)
+
+
+def test_after_a_judged_c5_miss_an_unjudged_arm_pass_is_not_credited(chat):
+    _judged_c5_miss(chat).grade("F8-g01.r1", "A-12B", "C5", True)
+    result = chat.run()
+    label = result.labels["F8-g01.r1"]
+    assert label.label == "model"
+    assert _details(label, "model") == {("no_arm_passed", None, None)}
+    assert result.gaps["arm_judgment_missing"] == 1
+    arms = {
+        (r["arm"], r["condition"]): r for r in result.doc["attribution"]["row7"]["rest"]["arms"]
+    }
+    assert arms[("A-12B", "C5")]["not_judged"] == 1
+    assert result.doc["gaps"]["arm_judgment_missing"] == 1
+
+
+def test_after_a_judged_c5_miss_a_judged_arm_pass_is_credited(chat):
+    _judged_c5_miss(chat).grade("F8-g01.r1", "A-12B", "C5", True)
+    chat.judge("F8-g01.r1", "A-12B", "C5", ok=True)
+    result = chat.run()
+    assert _details(result.labels["F8-g01.r1"], "model") == {("passed", "A-12B", "C5")}
+    assert "arm_judgment_missing" not in result.gaps
+
+
+def test_after_an_unjudged_c5_pass_an_unjudged_arm_pass_is_not_credited(chat):
+    _judged_c0_miss(chat).grade("F8-g01.r1", E4B, "C5", True)
+    chat.grade("F8-g01.r1", "A-12B", "C5", True)
+    result = chat.run()
+    label = result.labels["F8-g01.r1"]
+    assert _details(label, "model") == {("no_arm_passed", None, None)}
+    assert result.gaps["condition_judgment_missing"] == 1
+    assert result.gaps["arm_judgment_missing"] == 1
+
+
+def test_after_a_deterministic_c5_miss_an_unjudged_arm_pass_stands(chat):
+    chat.fail_all("F8-g01.r1", arms=False)
+    chat.grade("F8-g01.r1", "A-12B", "C5", True)
+    result = chat.run()
+    assert _details(result.labels["F8-g01.r1"], "model") == {("passed", "A-12B", "C5")}
+    assert "arm_judgment_missing" not in result.gaps
+
+
 def test_repeat_and_calibration_judgments_move_nothing(chat):
     chat.grade("F8-g01.r1", E4B, "C0", True)
     chat.judge("F8-g01.r1", E4B, "C0", ok=True)
@@ -1123,6 +1201,22 @@ def test_cli_exits_5_with_gaps_and_still_writes(tmp_path, world):
     world.fail_all(S)
     assert attr.main(_cli_files(tmp_path, world)) == 5
     assert (tmp_path / "attr.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("arm", "gap"),
+    [(E4B, "condition_judgment_missing"), ("A-12B", "arm_judgment_missing")],
+)
+def test_cli_exits_5_on_a_missing_judgment_after_a_judged_miss(tmp_path, chat, arm, gap):
+    case_id = "F8-g01.r1"
+    if arm == E4B:
+        _judged_c0_miss(chat).grade(case_id, E4B, "C1", True)
+    else:
+        _judged_c5_miss(chat).grade(case_id, "A-12B", "C5", True)
+    chat.audit.append({"case_id": case_id, "verdict": "clear", "confirmed": None})
+    assert attr.main(_cli_files(tmp_path, chat)) == 5
+    doc = json.loads((tmp_path / "attr.json").read_text(encoding="utf-8"))
+    assert doc["gaps"] == {gap: 1}
 
 
 def test_cli_reads_calibration_probe_and_cuts(tmp_path, world):

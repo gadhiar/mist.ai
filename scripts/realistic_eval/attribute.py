@@ -31,11 +31,16 @@ shape refuses the whole file (exit 2).
 Case status. Each (case, arm, condition, sample) reads pass, fail, not judged or not run.
 A deterministic fail is a fail. A kind whose pass needs judged dimensions (`grade.JUDGE_DIMS`:
 chat quality at 3 or more, answer and decline honesty) is read against `rec-judge/1` as D9
-plans the judging: required for A-E4B C0, for A-E4B's E2E where its C0 replay passes, for
-A-Sonnet C0 on the subset and for A-E4B's first production sample on the subset, so a missing
-judgment there is not judged; never for A-12B C0 (deterministic only, D9); and gated
-elsewhere, where D9 judges an output only after a judged miss upstream, so a missing judgment
-leaves the deterministic pass standing. Outside the subset A-Sonnet C0 is graded
+plans the judging. An A-E4B output is a judged miss when its grade passes, the case has
+judged dimensions, and its status is fail. Judgments are required for A-E4B C0, for A-E4B's
+E2E where its C0 replay passes, for A-Sonnet C0 on the subset, for A-E4B's first production
+sample on the subset, for A-E4B's conditions and nulls (C1-C5, C1-null to C5-null) where its
+C0 is a judged miss, and for A-12B C5, A-31B C5, A-Sonnet C5 and A-Opus C0 where A-E4B C5's
+grade passes and its status is fail or not judged; a missing judgment there is not judged,
+which is never read as a pass or a fail. Never for A-12B C0 (deterministic only, D9). Gated
+elsewhere: D9 judges those outputs only after a judged miss upstream (a deterministic C0 or
+C5 miss plans none), so a missing judgment leaves the deterministic pass standing. Outside
+the subset A-Sonnet C0 is graded
 deterministically only (D6 row 7): its answer, decline and chat cases read not judged; cut 3
 extends that to the subset and cut 5 makes it not run outside the subset. Cut 4 leaves the
 production samples deterministic only. A test case whose kind needs a dimension the
@@ -86,7 +91,11 @@ reply or fact. The CLI prints counts only.
 
 Exit codes: 0 success; 2 a bad argument or input (nothing is written); 5 written with gaps
 (a test case with no A-E4B C0 grade or a missing required judgment, an E2E run missing, or a
-case that fails everywhere without an audit verdict), counted under `gaps`.
+case that fails everywhere without an audit verdict), counted under `gaps`. A population case
+whose reading meets a missing required judgment counts once under
+`condition_judgment_missing` when it is an A-E4B condition or null (read on route C0), and
+once under `arm_judgment_missing` when it is a row-7 arm (read by row 7, and by row 1 under
+an upheld verdict).
 """
 
 from __future__ import annotations
@@ -170,6 +179,11 @@ CONTEXT_CONDITIONS = ("C1", "C3", "C4")
 FLIP_CONDITIONS = (*ORACLES, NULL_OF["C1"])
 ROW7_ARMS = ((A_12B, "C5"), (A_31B, "C5"), (A_SONNET, "C5"), (A_OPUS, C0), (A_SONNET, C0))
 """D6 row 7's arms in the order the table lists them; the first that passes names the case."""
+ANCHOR_JUDGED = (*ORACLES, *NULL_CONDITIONS)
+"""D9 (a): A-E4B's conditions and nulls, judged on the cases whose C0 miss was judged."""
+ARMS_JUDGED = ((A_12B, "C5"), (A_31B, "C5"), (A_SONNET, "C5"), (A_OPUS, C0))
+"""D9 (b): the stronger arms, judged on the cases where A-E4B C5 failed a judged dimension."""
+CONDITION_GAP, ARM_GAP = "condition_judgment_missing", "arm_judgment_missing"
 NO_ARM_PASSED = "no_arm_passed"
 DETERMINISTIC_STAGES = ("fast_path", "router", "policy")
 E2E_CONTRACT_REASONS = ("pass1_malformed", "pass2_contract")
@@ -528,7 +542,36 @@ class Evidence:
             return REQUIRED if self.status(case, ANCHOR_ARM, C0) == PASS else GATED
         if arm == A_12B and condition == C0:
             return DETERMINISTIC
+        if arm == ANCHOR_ARM and condition in ANCHOR_JUDGED:
+            return REQUIRED if self.judged_miss(case, C0) else GATED
+        if (arm, condition) in ARMS_JUDGED:
+            c5 = self.greedy.get((case.case_id, ANCHOR_ARM, "C5", 0))
+            status = self.status(case, ANCHOR_ARM, "C5")
+            if c5 is not None and c5["pass"] is True and status in (FAIL, NOT_JUDGED):
+                return REQUIRED
         return GATED
+
+    def judged_miss(self, case: Case, condition: str) -> bool:
+        """Whether A-E4B's greedy output at `condition` passes deterministically, fails judged.
+
+        D9 judges A-E4B's conditions and nulls only after a judged C0 miss, so after one a
+        missing judgment there is a planned judgment not yet made, never a pass.
+        """
+        grade = self.greedy.get((case.case_id, ANCHOR_ARM, condition, 0))
+        if grade is None or grade["pass"] is not True or not _dims(grade, case):
+            return False
+        return self.status(case, ANCHOR_ARM, condition) == FAIL
+
+    def missing_judgment(self, case: Case, arm: str, condition: str) -> bool:
+        """Whether a judgment D9 plans for this greedy output is missing.
+
+        A-Sonnet C0 outside the subset (or under cut 3) is never judged by plan, so its not
+        judged status is no gap.
+        """
+        return (
+            self.status(case, arm, condition) == NOT_JUDGED
+            and self.mode(case, arm, condition) == REQUIRED
+        )
 
     def status(self, case: Case, arm: str, condition: str, sample: int = 0) -> str:
         """Pass, fail, not judged or not run for one greedy output of `case`."""
@@ -1434,18 +1477,26 @@ def attribute(
             continue
         stages = captures.get(case.case_id)
         stage = capture_departure(case, stages) if isinstance(stages, Mapping) else None
-        labels[case.case_id] = label_case(
-            evidence,
-            case,
-            route,
-            verdict=verdicts.get(case.case_id),
-            stage=stage,
-            e2e=facts.e2e.get(case.case_id),
+        verdict = verdicts.get(case.case_id)
+        label = label_case(
+            evidence, case, route, verdict=verdict, stage=stage, e2e=facts.e2e.get(case.case_id)
         )
+        labels[case.case_id] = label
         if route == ROUTE_C0 and not evidence.passes_anywhere(case):
             fails_everywhere += 1
             if case.case_id not in verdicts:
                 unaudited += 1
+        # A planned judgment that is missing leaves a reading unsettled: rows 4-6 read every
+        # condition and null on route C0; row 7, and row 1 under an upheld verdict, read the arms.
+        if route == ROUTE_C0 and any(
+            evidence.missing_judgment(case, ANCHOR_ARM, c) for c in ANCHOR_JUDGED
+        ):
+            gaps[CONDITION_GAP] += 1
+        reads_arms = label.label == "model" or (
+            route == ROUTE_C0 and verdict is not None and verdict.upheld
+        )
+        if reads_arms and any(evidence.missing_judgment(case, arm, c) for arm, c in ROW7_ARMS):
+            gaps[ARM_GAP] += 1
     if unaudited:
         gaps["unaudited"] = unaudited
     population = [c for c in evaluated if c.case_id in labels]
