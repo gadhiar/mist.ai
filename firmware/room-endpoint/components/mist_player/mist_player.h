@@ -21,7 +21,10 @@
 //   level at -100), at each `stream_start` before its audio, on every dial change and on every
 //   change of ringing. No sample is ever scaled for volume.
 // - Models and LEDs follow `UiState`: the name model while connected and unmuted, the stop model
-//   while she speaks or a ring plays, the ring's effect per `UiState::led()`.
+//   while she speaks or a ring plays, the ring's effect per `UiState::led()`. Each inbound
+//   `state_cycle` is stamped with `millis()`, and a `dropped`, `wake_rejected` or `wake_lost`
+//   decision is noted, so that every pass of `loop()` can return a state MIST never ended to idle
+//   (`UiState::expire`), with one warning per expiry.
 // - Inputs come from `packages/controls.yaml`: the button's presses (`on_button`, which sends
 //   `interrupt` itself and never touches the uplink), the dial (`on_dial`) and the stop model's
 //   detections (`on_stop_detected`, beside `MistPrewake::on_stop_detected`).
@@ -75,6 +78,12 @@ class MistPlayer : public Component, public mist_link::LinkListener {
   void set_stop_model(micro_wake_word::WakeWordModel *model) { this->stop_model_ = model; }
   void set_mute_switch(binary_sensor::BinarySensor *mute_switch) { this->mute_switch_ = mute_switch; }
   void set_leds(light::LightState *leds) { this->leds_ = leds; }
+  // The uplink's cap (`${uplink_cap_ms}`, as `mist_prewake` has it): no listen is real longer
+  // than the cap, so `listen` and `attend` go idle `kClosedGraceMs` after it.
+  void set_uplink_cap_ms(uint32_t cap_ms) {
+    this->uplink_cap_ms_ = cap_ms;
+    this->ui_.set_listen_bound_ms(cap_ms + mist_core::UiState::kClosedGraceMs);
+  }
 
   void setup() override;
   void loop() override;
@@ -127,6 +136,7 @@ class MistPlayer : public Component, public mist_link::LinkListener {
   mist_core::UiState ui_;
   mist_core::TagQueue queue_;
   ESPPreferenceObject volume_pref_;
+  uint32_t uplink_cap_ms_{30000};
   bool led_shown_{false};
   mist_core::LedPattern led_pattern_{mist_core::LedPattern::Idle};
 

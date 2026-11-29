@@ -35,3 +35,6 @@ mist_player:
   mute_switch: hardware_mute_switch
   leds: mist_leds
   ring_volume_floor: ${ring_volume_floor}
+  # The uplink's cap, as `packages/link.yaml` hands it to `mist_prewake`: the ring's `listen`
+  # falls back to idle 2 s after it.
+  uplink_cap_ms: ${uplink_cap_ms}

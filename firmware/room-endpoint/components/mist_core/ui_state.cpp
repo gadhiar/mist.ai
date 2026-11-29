@@ -9,7 +9,67 @@ namespace mist_core {
 
 void UiState::set_connected(bool connected) {
   connected_ = connected;
-  if (!connected) state_ = MistState::Idle;
+  if (!connected) set_idle();
+}
+
+void UiState::set_state(MistState state) {
+  state_ = state;
+  timed_ = false;
+  closed_ = false;
+  heard_audio_ = false;
+}
+
+void UiState::set_state_at(MistState state, uint32_t now_ms) {
+  state_ = state;
+  timed_ = true;
+  state_at_ms_ = now_ms;
+  closed_ = false;
+  heard_audio_ = false;
+}
+
+void UiState::note_uplink_closed(uint32_t now_ms) {
+  if (closed_) return;
+  closed_ = true;
+  closed_at_ms_ = now_ms;
+}
+
+bool UiState::expire(uint32_t now_ms, bool audio_playing) {
+  if (audio_playing) {
+    heard_audio_ = true;
+    audio_at_ms_ = now_ms;
+  }
+  if (!timed_ || state_ == MistState::Idle) return false;
+  // Unsigned subtraction: right across the wrap of `millis()`.
+  const uint32_t since_state = now_ms - state_at_ms_;
+  bool expired = false;
+  switch (state_) {
+    case MistState::Listen:
+    case MistState::Attend:
+      expired = since_state >= listen_bound_ms_ ||
+                (closed_ && now_ms - closed_at_ms_ >= kClosedGraceMs);
+      break;
+    case MistState::Think:
+      expired = since_state >= kThinkBoundMs;
+      break;
+    case MistState::Speak: {
+      // Audio is forgotten at each inbound state, so a pass with audio is never older than the
+      // state and the smaller interval is the one from the later of the two.
+      const uint32_t since_audio = now_ms - audio_at_ms_;
+      const uint32_t quiet = heard_audio_ && since_audio < since_state ? since_audio : since_state;
+      expired = quiet >= kSpeakSilentBoundMs;
+      break;
+    }
+    case MistState::Idle:
+      break;
+  }
+  if (expired) set_idle();
+  return expired;
+}
+
+void UiState::set_idle() {
+  state_ = MistState::Idle;
+  closed_ = false;
+  heard_audio_ = false;
 }
 
 LedPattern UiState::led() const {
