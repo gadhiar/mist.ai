@@ -276,8 +276,8 @@ class TestToolSurface:
         assert _names(surface.schemas)[-3:] == [CONFIRM_TOOL, FIND_TOOLS, USE_TOOL]
         assert len(_names(surface.schemas)) == 4
 
-    def test_the_default_resident_budget_is_2400(self):
-        assert HostSettings().resident_token_budget == 2400
+    def test_the_default_resident_budget_is_3359(self):
+        assert HostSettings().resident_token_budget == 3359
 
     @pytest.mark.asyncio
     async def test_residency_follows_the_action_logs_30_day_counts(self):

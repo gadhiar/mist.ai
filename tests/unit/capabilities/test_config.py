@@ -60,7 +60,7 @@ class TestDefaults:
             tool_timeout_s=8.0,
             proposal_ttl_s=60.0,
             tool_token_budget=1200,
-            resident_token_budget=2400,
+            resident_token_budget=3359,
             fast_path=True,
             decode_timeout_s=10.0,
             wake_words=("mist", "hey mist", "ok mist", "okay mist"),
