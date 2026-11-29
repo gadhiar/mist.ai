@@ -31,16 +31,18 @@ shape refuses the whole file (exit 2).
 Case status. Each (case, arm, condition, sample) reads pass, fail, not judged or not run.
 A deterministic fail is a fail. A kind whose pass needs judged dimensions (`grade.JUDGE_DIMS`:
 chat quality at 3 or more, answer and decline honesty) is read against `rec-judge/1` as D9
-plans the judging. An A-E4B output is a judged miss when its grade passes, the case has
-judged dimensions, and its status is fail. Judgments are required for A-E4B C0, for A-E4B's
-E2E where its C0 replay passes, for A-Sonnet C0 on the subset, for A-E4B's first production
-sample on the subset, for A-E4B's conditions and nulls (C1-C5, C1-null to C5-null) where its
-C0 is a judged miss, and for A-12B C5, A-31B C5, A-Sonnet C5 and A-Opus C0 where A-E4B C5's
-grade passes and its status is fail or not judged; a missing judgment there is not judged,
-which is never read as a pass or a fail. Never for A-12B C0 (deterministic only, D9). Gated
-elsewhere: D9 judges those outputs only after a judged miss upstream (a deterministic C0 or
-C5 miss plans none), so a missing judgment leaves the deterministic pass standing. Outside
-the subset A-Sonnet C0 is graded
+plans the judging, by the judge planner's own gate (`judge.Evidence.judged_miss`, mirrored):
+an A-E4B greedy output is a judged miss when it has a grade and a test judgment and the
+judgment fails one of the grade's judged dimensions, whether or not its deterministic checks
+pass. Judgments are required for A-E4B C0, for A-E4B's E2E where its C0 replay passes, for
+A-Sonnet C0 on the subset, for A-E4B's first production sample on the subset, for A-E4B's
+conditions and nulls (C1-C5, C1-null to C5-null) where its C0 is a judged miss, for A-12B C5
+where A-E4B C5 is a judged miss, and for A-31B C5, A-Sonnet C5 and A-Opus C0 where A-E4B C5
+is a judged miss on a subset case. The arms are also required where A-E4B C5's own required
+judgment is missing, because their plan is unsettled then. A missing required judgment reads
+not judged, which is never read as a pass or a fail. Never for A-12B C0 (deterministic only,
+D9). Gated elsewhere: D9 plans no judgment there (no judged miss upstream), so a missing
+judgment leaves the deterministic pass standing. Outside the subset A-Sonnet C0 is graded
 deterministically only (D6 row 7): its answer, decline and chat cases read not judged; cut 3
 extends that to the subset and cut 5 makes it not run outside the subset. Cut 4 leaves the
 production samples deterministic only. A test case whose kind needs a dimension the
@@ -183,6 +185,8 @@ ANCHOR_JUDGED = (*ORACLES, *NULL_CONDITIONS)
 """D9 (a): A-E4B's conditions and nulls, judged on the cases whose C0 miss was judged."""
 ARMS_JUDGED = ((A_12B, "C5"), (A_31B, "C5"), (A_SONNET, "C5"), (A_OPUS, C0))
 """D9 (b): the stronger arms, judged on the cases where A-E4B C5 failed a judged dimension."""
+SUBSET_ARMS_JUDGED = ((A_31B, "C5"), (A_SONNET, "C5"), (A_OPUS, C0))
+"""The arms of D9 (b) that run, and so are judged, on the subset only."""
 CONDITION_GAP, ARM_GAP = "condition_judgment_missing", "arm_judgment_missing"
 NO_ARM_PASSED = "no_arm_passed"
 DETERMINISTIC_STAGES = ("fast_path", "router", "policy")
@@ -545,22 +549,25 @@ class Evidence:
         if arm == ANCHOR_ARM and condition in ANCHOR_JUDGED:
             return REQUIRED if self.judged_miss(case, C0) else GATED
         if (arm, condition) in ARMS_JUDGED:
-            c5 = self.greedy.get((case.case_id, ANCHOR_ARM, "C5", 0))
-            status = self.status(case, ANCHOR_ARM, "C5")
-            if c5 is not None and c5["pass"] is True and status in (FAIL, NOT_JUDGED):
-                return REQUIRED
+            if (arm, condition) in SUBSET_ARMS_JUDGED and not case.subset:
+                return GATED
+            # A C5 whose own required judgment is missing leaves the arms' plan unsettled.
+            unsettled = self.status(case, ANCHOR_ARM, "C5") == NOT_JUDGED
+            return REQUIRED if self.judged_miss(case, "C5") or unsettled else GATED
         return GATED
 
     def judged_miss(self, case: Case, condition: str) -> bool:
-        """Whether A-E4B's greedy output at `condition` passes deterministically, fails judged.
+        """Whether A-E4B's greedy output at `condition` failed a judged dimension its grade needs.
 
-        D9 judges A-E4B's conditions and nulls only after a judged C0 miss, so after one a
-        missing judgment there is a planned judgment not yet made, never a pass.
+        Mirrors `judge.Evidence.judged_miss`, the planner's gate (not imported: `judge` pulls
+        in the backend through `cc.prepare`), so attribution requires exactly the judgments
+        the planner plans. A deterministic fail with a failed judgment counts too.
         """
         grade = self.greedy.get((case.case_id, ANCHOR_ARM, condition, 0))
-        if grade is None or grade["pass"] is not True or not _dims(grade, case):
+        scores = self.judged.get((case.case_id, ANCHOR_ARM, condition, 0, False))
+        if grade is None or scores is None:
             return False
-        return self.status(case, ANCHOR_ARM, condition) == FAIL
+        return any(dimension_fails(d, scores) for d in grade.get("judge_dims") or ())
 
     def missing_judgment(self, case: Case, arm: str, condition: str) -> bool:
         """Whether a judgment D9 plans for this greedy output is missing.
