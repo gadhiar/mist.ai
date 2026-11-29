@@ -160,7 +160,8 @@ _PRE_1_4_0_REASON = (
 
 class TestTheTurnActionsFloor:
     """A 1.3.0 service ignores `ExtractRequest.actions` (no field forbids extras), so the
-    dispatcher waits on it rather than send actions it would drop."""
+    dispatcher waits on it rather than send actions it would drop.
+    """
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("bound", [False, True], ids=["unbound", "bound"])

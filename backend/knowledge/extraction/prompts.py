@@ -3,7 +3,15 @@
 Contains the system prompt, few-shot examples, and user template used by
 OntologyConstrainedExtractor. The prompt enforces strict ontology types and
 produces structured JSON output in a single LLM call.
+
+`TURN_ACTIONS_BLOCK` and `render_turn_actions` frame a command turn's capability
+actions as Stage 2 context in the extraction service. The block goes into the
+user template's `{context}` slot, so neither template changes for it, and a
+turn with no actions renders exactly as before.
 """
+
+from collections.abc import Sequence
+from typing import Protocol
 
 EXTRACTION_SYSTEM_PROMPT = """You are a knowledge extraction engine for a personal AI assistant. Your task is to extract structured knowledge from conversation text.
 
@@ -235,3 +243,56 @@ Subject scope: {subject_scope}
 Utterance: "{utterance}"
 
 Output:"""
+
+# Frames a command turn's capability actions in the Stage 2 context. The
+# actions record what MIST did, so the block tells the model they are not the
+# user's words. "Or about MIST" is there because Stage 2 may emit
+# MIST_HAS_CAPABILITY, and MIST's skills come from the capability fold, not
+# from extraction. The extraction service folds this text into
+# `prompt_sha256` (`backend/extraction_service/engine.py`
+# `_compute_prompt_sha256`).
+TURN_ACTIONS_BLOCK = (
+    "MIST's tool calls on this turn, made at the user's request. They record what MIST "
+    "did or tried and are not statements by the user. Extract only what the user's own "
+    "words state; a tool call alone is never a fact about the user or about MIST."
+)
+
+
+class TurnActionLike(Protocol):
+    """The fields of one turn action the block renders.
+
+    Structural, so this module needs no import of the extraction contract;
+    `backend.extraction_contract.models.TurnAction` satisfies it.
+    """
+
+    tool: str
+    arguments: str
+    status: str
+
+
+def render_turn_actions(actions: Sequence[TurnActionLike]) -> str:
+    """`TURN_ACTIONS_BLOCK` followed by one line per action, or "" for no actions.
+
+    The empty string is what keeps a turn with no actions byte-identical to a
+    request built before turn actions existed: the caller adds nothing.
+
+    Each action is exactly one line. Whitespace inside a field, a newline
+    included, collapses to one space, so stored text cannot start a line that
+    reads as another action or as more framing.
+    """
+    if not actions:
+        return ""
+    return "\n".join([TURN_ACTIONS_BLOCK, *(_turn_action_line(action) for action in actions)])
+
+
+def _turn_action_line(action: TurnActionLike) -> str:
+    tool = _one_line(action.tool)
+    status = _one_line(action.status)
+    arguments = _one_line(action.arguments)
+    if arguments:
+        return f"- {tool} ({arguments}): {status}"
+    return f"- {tool}: {status}"
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
