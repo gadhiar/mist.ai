@@ -27,8 +27,9 @@
 //   `wake_rejected`, `wake_lost`) unless a state arrives first;
 // - `think`: `kThinkBoundMs` after the last inbound state;
 // - `speak`: `kSpeakSilentBoundMs` after the later of the last inbound state and the last
-//   `expire` call that saw audio playing (the player passes true only while reply audio is still
-//   buffered for the speaker), so a long reply never expires and silence after it does.
+//   `expire` call that saw audio playing (the player passes true only while a reply plays, its
+//   prebuffer queued, and its audio is still in the player's FIFO or the speaker chain), so a long
+//   reply never expires and silence after it does.
 // The state under a mute or a ring expires too, so neither brings back a stale state. Times are
 // `millis()` values compared by unsigned subtraction, so its 49.7-day wrap is harmless.
 //

@@ -24,8 +24,9 @@
 //   while she speaks or a ring plays, the ring's effect per `UiState::led()`. Each inbound
 //   `state_cycle` is stamped with `millis()`, and a `dropped`, `wake_rejected` or `wake_lost`
 //   decision is noted, so that every pass of `loop()` can return a state MIST never ended to idle
-//   (`UiState::expire`), with one warning per expiry. Only reply audio still in the FIFO or the
-//   speaker chain counts as playing, so a reply whose `0x02` never arrives still ends `speak`.
+//   (`UiState::expire`), with one warning per expiry. Only reply audio past the prebuffer and
+//   still in the FIFO or the speaker chain counts as playing, so a reply whose `0x02` never
+//   arrives still ends `speak`.
 // - Inputs come from `packages/controls.yaml`: the button's presses (`on_button`, which sends
 //   `interrupt` itself and never touches the uplink), the dial (`on_dial`) and the stop model's
 //   detections (`on_stop_detected`, beside `MistPrewake::on_stop_detected`).
