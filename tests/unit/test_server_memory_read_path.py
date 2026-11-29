@@ -1,13 +1,14 @@
 """The server's memory read path: `_start_memory_read_path`, publishing, and the shutdown order.
 
-`lifespan()` cannot be driven without faking the whole model stack, so, as
-`test_server_catchup_lifecycle.py` does, these tests drive the helpers it calls with fakes, and
-check by source inspection where `lifespan` calls them.
+Most tests drive the helpers `lifespan` calls with fakes, as `test_server_catchup_lifecycle.py`
+does. The order tests at the end run the real `lifespan` on `lifespan_harness` from
+`test_server_health_wiring.py`, with the dispatcher's start and the read path's build faked, and
+record what each step of startup and shutdown saw.
 """
 
 from __future__ import annotations
 
-import inspect
+import asyncio
 import logging
 import threading
 from types import SimpleNamespace
@@ -17,6 +18,10 @@ import pytest
 from backend import server
 from backend.errors import MemoryConfigError, MemoryIndexError, MemoryRerankError
 from backend.realtime.degraded import DirectResponder
+from tests.unit.test_server_health_wiring import (  # noqa: F401 -- the fixture
+    FakeIdleDispatcher,
+    lifespan_harness,
+)
 
 
 class Recorder:
@@ -275,22 +280,133 @@ def test_taking_the_read_path_leaves_none_for_a_later_resume(recorder, monkeypat
     assert recorder.calls == []
 
 
-def test_lifespan_starts_the_read_path_after_the_dispatcher():
-    source = inspect.getsource(server.lifespan)
-
-    dispatcher = source.index("_start_extraction_dispatcher_recording_failure(")
-    memory = source.index("await _start_memory_read_path(")
-
-    assert dispatcher < memory
-    assert "dispatcher=extraction_dispatcher" in source[memory:]
+# -- The order in the real `lifespan` ------------------------------------------------------------
 
 
-def test_lifespan_closes_the_read_path_after_the_dispatcher_stops():
-    source = inspect.getsource(server.lifespan)
+def _gpu_yield_task() -> asyncio.Task:
+    (task,) = (t for t in asyncio.all_tasks() if t.get_name() == "gpu-yield")
+    return task
 
-    stop = source.index("await extraction_dispatcher.stop()")
-    take = source.index("asyncio.to_thread(_publish_memory_read_path, None)")
-    close = source.index("await closing_read_path.aclose()")
-    gpu_yield_cancel = source.index("gpu_yield_task.cancel()")
 
-    assert stop < take < close < gpu_yield_cancel
+class OrderedRuntime:
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+
+    async def start(self) -> None:
+        self.events.append("read path started")
+
+    def mark_dirty(self) -> None:
+        return None
+
+
+class OrderedReadPath:
+    """The built read path: records, as it closes, what shutdown had done by then."""
+
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+        self.runtime = OrderedRuntime(events)
+        self.loader = SimpleNamespace(request_load=lambda: None, release=lambda: None)
+        self.published_at_close: object = "not closed"
+        self.gpu_yield_cancels_at_close: int | None = None
+
+    async def aclose(self) -> None:
+        await asyncio.sleep(0)
+        self.published_at_close = server._memory_read_path
+        self.gpu_yield_cancels_at_close = _gpu_yield_task().cancelling()
+        self.events.append("read path closed")
+
+
+class OrderedDispatcher(FakeIdleDispatcher):
+    """The started dispatcher: records its listener, and as its stop ends, what was published."""
+
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+        self.listeners: list[object] = []
+        self.published_at_stop: object = "not stopped"
+
+    def add_apply_listener(self, listener: object) -> None:
+        self.events.append("listener added")
+        self.listeners.append(listener)
+
+    async def stop(self) -> None:
+        await asyncio.sleep(0)
+        self.published_at_stop = server._memory_read_path
+        self.events.append("dispatcher stopped")
+
+
+@pytest.fixture
+def ordered_lifespan(lifespan_harness, monkeypatch, tmp_path):  # noqa: F811 -- the fixture
+    """`lifespan_harness` with a handler the read path can be built over, and gaming mode on.
+
+    The dispatcher's start and the read path's build are faked; `_start_memory_read_path` and
+    `_publish_memory_read_path` run for real. `MIST_OPS_DIR` is set, so the gpu-yield task
+    exists; with no marker in it the poll stays `normal`.
+    """
+    events: list[str] = []
+    read_path = OrderedReadPath(events)
+    dispatcher = OrderedDispatcher(events)
+    built_kwargs: dict[str, object] = {}
+
+    async def start_dispatcher(start):
+        events.append("dispatcher started")
+        return dispatcher
+
+    def build(knowledge_config, **kwargs):
+        events.append("read path built")
+        built_kwargs.update(kwargs)
+        return read_path
+
+    monkeypatch.setattr(server, "_start_extraction_dispatcher_recording_failure", start_dispatcher)
+    monkeypatch.setattr(server, "build_memory_read_path", build)
+    monkeypatch.setattr(server, "build_graph_executor", lambda config, connection: object())
+    monkeypatch.setattr(server, "_memory_read_path", None)
+    monkeypatch.setattr(server, "_gpu_engines_wanted", server._gpu_engines_wanted)
+    monkeypatch.setenv("MIST_MEMORY_ENABLED", "true")
+    monkeypatch.setenv("MIST_OPS_DIR", str(tmp_path))
+    live = lifespan_harness.handler
+    for name, value in vars(handler()).items():
+        setattr(live, name, value)
+    lifespan_harness.configure(tts_enabled=False)
+    return SimpleNamespace(
+        events=events, read_path=read_path, dispatcher=dispatcher, built_kwargs=built_kwargs
+    )
+
+
+@pytest.mark.asyncio
+async def test_lifespan_starts_the_read_path_after_the_dispatcher_and_hands_it_over(
+    ordered_lifespan,
+):
+    async with server.lifespan(server.app):
+        published = server._memory_read_path
+        events = list(ordered_lifespan.events)
+
+    assert events == [
+        "dispatcher started",
+        "read path built",
+        "read path started",
+        "listener added",
+    ]
+    assert published is ordered_lifespan.read_path
+    # The read path got the started dispatcher: it listens on it and refreshes only on its marks.
+    assert len(ordered_lifespan.dispatcher.listeners) == 1
+    assert ordered_lifespan.built_kwargs["refresh_periodic"] is False
+
+
+@pytest.mark.asyncio
+async def test_lifespan_stops_the_dispatcher_takes_closes_then_cancels_the_gpu_yield(
+    ordered_lifespan,
+):
+    async with server.lifespan(server.app):
+        gpu_yield = _gpu_yield_task()
+        del ordered_lifespan.events[:]
+
+    read_path = ordered_lifespan.read_path
+    assert ordered_lifespan.events == ["dispatcher stopped", "read path closed"]
+    # Still published when the dispatcher's stop ended, so the take came after it ...
+    assert ordered_lifespan.dispatcher.published_at_stop is read_path
+    # ... and taken (published None) before `aclose` ran.
+    assert read_path.published_at_close is None
+    # The gpu-yield task was not yet cancelled while the read path closed, and is after.
+    assert read_path.gpu_yield_cancels_at_close == 0
+    assert gpu_yield.cancelled()
+    assert server._memory_read_path is None
