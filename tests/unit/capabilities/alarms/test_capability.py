@@ -46,7 +46,7 @@ from backend.capabilities.intents import normalize_utterance
 from backend.capabilities.policy import PolicyTable
 from backend.capabilities.replies import is_brief_sentence
 from backend.capabilities.router import RouterConfig, ToolRouter, count_catalog_tokens
-from backend.capabilities.schema import to_args_schema, to_catalog_line
+from backend.capabilities.schema import to_args_schema, to_catalog_line, to_function_schema
 from backend.capabilities.secrets import SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
 from backend.errors import CapabilityStoreError, CapabilityUnavailableError
@@ -381,6 +381,170 @@ class TestContracts:
         assert rig.timers.escalate("timers.cancel", timers_one) is False
         set_args = _spec(rig.alarms, "alarms.set").args_model.model_validate({"time": "7"})
         assert rig.alarms.escalate("alarms.set", set_args) is False
+
+
+# -- Tool text ---------------------------------------------------------------------------------
+
+
+RING_ON = (
+    "Where it rings, by device name, or 'here' for the device the user is speaking to. Leave out"
+    " to ring on every device."
+)
+
+EXPECTED_TEXT: dict[str, tuple[str, dict[str, str | None]]] = {
+    "alarms.set": (
+        "Set an alarm for a clock time, or re-arm a saved alarm by its label. For a span of time"
+        " from now, use timers.start. Not for an alarm that is ringing now; alarms.ringing stops"
+        " or snoozes that.",
+        {
+            "time": "The clock time in digits, with am or pm unless it is 24-hour, on a repeating"
+            " alarm too, such as '9:20 am', '10 pm' or '22:40'. Leave out when re-arming a saved"
+            " alarm by label.",
+            "day": "'today', 'tomorrow', a weekday name or a YYYY-MM-DD date. Leave out for the"
+            " next time it comes round. 'weekdays', 'weekends', 'daily' or 'every day' here set"
+            " repeat instead, and a day the repeat already covers is dropped. Not with days.",
+            "label": "A short name for the alarm, only when the user gives one.",
+            "repeat": "How it repeats; custom needs days, or one weekday as day.",
+            "days": "The weekdays of a custom repeat. With repeat none they set the repeat: all"
+            " seven are daily, Monday to Friday weekdays, Saturday and Sunday weekends, any"
+            " others custom.",
+            "ring_on": RING_ON,
+        },
+    ),
+    "alarms.list": (
+        "List the alarms that are set, or the saved ones.",
+        {"scope": "'live' for alarms that are set, 'saved' for saved ones."},
+    ),
+    "alarms.cancel": (
+        "Cancel one alarm by its time or label, or every alarm.",
+        {
+            "alarm_id": "An alarm_id from alarms.list, to pick one alarm of several.",
+            "label": "The alarm's label.",
+            "time": "The alarm's time in digits, such as '7 am'.",
+            "all": "True to cancel every alarm.",
+        },
+    ),
+    "alarms.ringing": (
+        "Stop or snooze an alarm that is ringing now. While an alarm rings, only words about it"
+        " stop or snooze it; other talk is answered without calling this.",
+        {"action": None, "minutes": "Snooze length; leave out for the default."},
+    ),
+    "timers.start": (
+        "Start a countdown for a span of time from now. It rings when the time is up.",
+        {
+            "hours": None,
+            "minutes": None,
+            "seconds": None,
+            "label": "A short name for the timer, only when the user gives one.",
+            "ring_on": RING_ON,
+        },
+    ),
+    "timers.list": ("List running timers and the time left on each.", {}),
+    "timers.cancel": (
+        "Cancel one timer by its label, or every timer.",
+        {
+            "timer_id": "A timer_id from timers.list, to pick one timer of several.",
+            "label": "The timer's label.",
+            "all": "True to cancel every timer.",
+        },
+    ),
+    "timers.stop": (
+        "Stop a timer that is ringing now. While a timer rings, only words about it stop it;"
+        " other talk is answered without calling this.",
+        {},
+    ),
+    "clock.now": ("Read the current local time and date.", {}),
+}
+
+
+def _text(spec: object) -> tuple[str, dict[str, str | None]]:
+    function = to_function_schema(spec)["function"]  # type: ignore[arg-type]
+    properties = function["parameters"]["properties"]
+    return function["description"], {
+        name: prop.get("description") for name, prop in properties.items()
+    }
+
+
+class TestToolText:
+    @pytest.mark.parametrize("tool", list(EXPECTED_TEXT))
+    @pytest.mark.asyncio
+    async def test_each_tool_and_parameter_description_is_pinned(self, rig, tool):
+        spec = next(s for c in _capabilities(rig) for s in c.tools() if s.name == tool)  # type: ignore[attr-defined]
+
+        assert _text(spec) == EXPECTED_TEXT[tool]
+
+    @pytest.mark.asyncio
+    async def test_the_audit_fixes_are_in_the_text(self, rig):
+        set_text, set_params = EXPECTED_TEXT["alarms.set"]
+        # F6: a ringing alarm goes to alarms.ringing, not alarms.set.
+        assert "Not for an alarm that is ringing now; alarms.ringing stops or snoozes that." in (
+            set_text
+        )
+        # F8: am or pm on a repeating alarm too.
+        assert "with am or pm unless it is 24-hour, on a repeating alarm too" in set_params["time"]
+        # F1: how day, repeat and days combine.
+        assert "set repeat instead" in set_params["day"]
+        assert "Not with days" in set_params["day"]
+        assert "With repeat none they set the repeat" in set_params["days"]
+        # F9: only words about a ringing item stop it.
+        for tool in ("alarms.ringing", "timers.stop"):
+            assert "only words about it stop" in EXPECTED_TEXT[tool][0]
+            assert "other talk is answered without calling this." in EXPECTED_TEXT[tool][0]
+
+    @pytest.mark.asyncio
+    async def test_the_grammar_schemas_carry_no_descriptions(self, rig):
+        for capability in _capabilities(rig):
+            for spec in capability.tools():  # type: ignore[attr-defined]
+                assert "description" not in json.dumps(to_args_schema(spec)), spec.name
+
+
+class TestValidationReasons:
+    """A refused call's reason reaches the model, so it says what was wrong, never what to do."""
+
+    @pytest.mark.parametrize(
+        ("tool", "args", "reason"),
+        [
+            ("alarms.set", {}, "neither a time nor the label of a saved alarm was given"),
+            (
+                "alarms.set",
+                {"label": "gym", "day": "today"},
+                "a saved alarm re-armed by label takes no day or repeat",
+            ),
+            (
+                "alarms.set",
+                {"time": "7am", "repeat": "custom", "days": ["monday", "monday"]},
+                "days was empty or named a weekday twice",
+            ),
+            (
+                "alarms.set",
+                {"time": "7am", "days": ["monday"]},
+                "days come only with repeat custom, and custom only with days",
+            ),
+            ("alarms.set", {"time": "7am", "repeat": "daily", "day": "today"}, "takes no day"),
+            ("alarms.set", {"time": "7am", "ring_on": [" "]}, "ring_on was empty or held a"),
+            (
+                "alarms.cancel",
+                {"label": "gym", "all": True},
+                "the alarm was named more than one way: alarm_id, label, time, all",
+            ),
+            ("alarms.ringing", {"action": "stop", "minutes": 5}, "minutes go with snooze only"),
+            ("timers.start", {}, "neither a duration nor the label of a saved timer was given"),
+            ("timers.start", {"hours": 24, "seconds": 1}, "a timer runs 1 second to 24 hours"),
+            (
+                "timers.cancel",
+                {"label": "eggs", "all": True},
+                "the timer was named more than one way: timer_id, label, all",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_each_refusal_states_what_was_wrong(self, rig, tool, args, reason):
+        spec = next(s for c in _capabilities(rig) for s in c.tools() if s.name == tool)  # type: ignore[attr-defined]
+
+        with pytest.raises(ValidationError) as caught:
+            spec.args_model.model_validate(args)
+
+        assert reason in str(caught.value)
 
 
 # -- Time zone and status ----------------------------------------------------------------------
@@ -920,7 +1084,11 @@ class TestAlarmsCancel:
         await _call(rig.alarms, "alarms.set", {"time": "8am"}, clock=rig.clock)
 
         several = await _call(rig.alarms, "alarms.cancel", clock=rig.clock)
-        assert several.status == "invalid_args"
+        assert (several.status, several.summary) == (
+            "invalid_args",
+            "No alarm was cancelled, as more than one is set. You have 2 alarms. 8:00 AM today."
+            " 7:00 AM tomorrow.",
+        )
         assert len(await rig.live()) == 2
 
         await _call(rig.alarms, "alarms.cancel", {"time": "8am"}, clock=rig.clock)
@@ -1338,8 +1506,8 @@ class TestTimers:
         several = await _call(rig.timers, "timers.cancel", clock=rig.clock)
         assert several.status == "invalid_args"
         assert several.summary == (
-            "Which timer should I cancel? 2 timers are running. Eggs, 5 minutes left. "
-            "10 minutes left."
+            "No timer was cancelled, as more than one is running. 2 timers are running. Eggs, 5"
+            " minutes left. 10 minutes left."
         )
         assert len(await rig.live()) == 2
 
@@ -1539,8 +1707,8 @@ class TestFastPath:
         [record] = several.records
         assert record.outcome.status == "invalid_args"
         assert record.outcome.summary == (
-            "Which timer should I cancel? 2 timers are running. Eggs, 5 minutes left. "
-            "10 minutes left."
+            "No timer was cancelled, as more than one is running. 2 timers are running. Eggs, 5"
+            " minutes left. 10 minutes left."
         )
         assert len(await rig.live()) == 2
 

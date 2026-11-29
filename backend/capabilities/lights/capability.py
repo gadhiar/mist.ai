@@ -13,7 +13,6 @@ without a schema change the decode grammar would see.
 from __future__ import annotations
 
 import json
-import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, TypeVar
@@ -37,8 +36,8 @@ from ..contracts import (
 )
 from ..home_registry import HomeEntity
 from ..replies import ok_summary, render_read
-from ..schema import to_args_schema
-from .catalog import LIGHT_LIST_NOT_LOADED, LightCatalog, LightTarget
+from ..schema import quote_names, to_args_schema
+from .catalog import ALL_LIGHTS, LIGHT_LIST_NOT_LOADED, LightCatalog, LightTarget
 from .intents import match_lights_intent
 
 if TYPE_CHECKING:
@@ -54,14 +53,23 @@ REFINE_ALLOWANCE_TOKENS = 200
 KNOWN_TARGETS_NAMED = 10
 """How many known targets an unknown-target answer names; the rest are counted."""
 
-TARGET_NAME_MAX_CHARS = 64
-"""The most of one target's name the target description quotes."""
+TARGET_DESCRIPTION = (
+    f"A light or room by name, or '{ALL_LIGHTS}'. Leave out for the room the user is speaking"
+    " from."
+)
+"""The power and adjust target description before the light list loads; `refine_schema` then
+names the lights and rooms."""
 
-_TARGET_TOOLS = (POWER, ADJUST, STATUS)
+STATUS_TARGET_DESCRIPTION = "A light or room by name; leave out for every light."
+
+# The tools whose target `refine_schema` names the lights for. A status call answers a question
+# about the lights; its target needs no list.
+_TARGET_TOOLS = (POWER, ADJUST)
+_TARGET_TAIL = f"; or '{ALL_LIGHTS}'. Leave out for the room the user is speaking from."
 # The user's words for these name a light already ("the bedroom lamp"), so a summary does not
 # add "lights" after them.
 _LIGHT_WORDS = frozenset({"light", "lights", "lamp", "lamps", "bulb", "bulbs", "strip", "strips"})
-_NO_TARGET = "Say which light or room."
+_NO_TARGET = "No light or room was named, and this device has no room or default light."
 
 _Args = TypeVar("_Args", bound=BaseModel)
 
@@ -77,8 +85,8 @@ class PowerArgs(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    target: str | None = None
-    on: bool
+    target: str | None = Field(default=None, description=TARGET_DESCRIPTION)
+    on: bool = Field(description="True for on, false for off.")
 
     @field_validator("target")
     @classmethod
@@ -92,10 +100,23 @@ class AdjustArgs(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    target: str | None = None
-    brightness_pct: int | None = Field(default=None, ge=0, le=100)
-    color: str | None = None
-    kelvin: int | None = Field(default=None, ge=1000, le=10000)
+    target: str | None = Field(default=None, description=TARGET_DESCRIPTION)
+    brightness_pct: int | None = Field(
+        default=None,
+        ge=0,
+        le=100,
+        description=(
+            "Brightness in percent, absolute: the level to set, not a step. With no amount"
+            " given, 'dim' means 30 and 'brighter' means 80."
+        ),
+    )
+    color: str | None = Field(default=None, description="A color name.")
+    kelvin: int | None = Field(
+        default=None,
+        ge=1000,
+        le=10000,
+        description="Color temperature in kelvin; lower is warmer.",
+    )
 
     @field_validator("target", "color")
     @classmethod
@@ -107,7 +128,7 @@ class AdjustArgs(BaseModel):
     def require_a_setting(self) -> AdjustArgs:
         """Refuse a call that would change nothing; the grammar cannot express this rule."""
         if self.brightness_pct is None and self.color is None and self.kelvin is None:
-            raise ValueError("give at least one of brightness_pct, color and kelvin")
+            raise ValueError("none of brightness_pct, color and kelvin was given")
         return self
 
 
@@ -116,7 +137,7 @@ class StatusArgs(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    target: str | None = None
+    target: str | None = Field(default=None, description=STATUS_TARGET_DESCRIPTION)
 
     @field_validator("target")
     @classmethod
@@ -270,7 +291,7 @@ class LightsCapability(Capability):
         self._tools = (
             ToolSpec(
                 name=POWER,
-                description="turn lights on or off",
+                description="Turn lights on or off.",
                 args_model=PowerArgs,
                 risk="physical",
                 default_policy="confirm_inferred",
@@ -280,7 +301,7 @@ class LightsCapability(Capability):
             ),
             ToolSpec(
                 name=ADJUST,
-                description="set brightness, color or color temperature",
+                description="Change the brightness, color or color temperature of lights.",
                 args_model=AdjustArgs,
                 risk="physical",
                 default_policy="confirm_inferred",
@@ -290,7 +311,10 @@ class LightsCapability(Capability):
             ),
             ToolSpec(
                 name=STATUS,
-                description="report which lights are on",
+                description=(
+                    "Report which lights are on, to answer a question about the lights. Never a"
+                    " step before changing a light; lights.power and lights.adjust act directly."
+                ),
                 args_model=StatusArgs,
                 risk="read",
                 default_policy="allow",
@@ -333,17 +357,18 @@ class LightsCapability(Capability):
         return match_lights_intent(text, self._provider.catalog().targets())
 
     def refine_schema(self, tool: str, schema: dict[str, object]) -> dict[str, object]:
-        """Write the sorted known targets into each tool's target description.
+        """Write the sorted known lights and rooms into the power and adjust target description.
 
-        `target` stays a free string, which the provider resolves. The names are quoted as
-        JSON strings, without control characters and capped at `TARGET_NAME_MAX_CHARS`, so a
-        name reads as data. When the whole list would add more than `refine_allowance_tokens`
-        over the three tools' arguments schemas, the description names as many as fit and
-        counts the rest ("and N more; lights.status lists them all").
+        `target` stays a free string, which the provider resolves. The names come from Home
+        Assistant, so they go through `quote_names`: one JSON string each, without control
+        characters or line breaks, capped at 64 characters, so a light renamed to an
+        instruction is one string in a list. When the whole list would add more than
+        `refine_allowance_tokens` over the two tools' arguments schemas, the description names
+        as many as fit and counts the rest ("and N more").
         """
         if tool not in _TARGET_TOOLS:
             return schema
-        description = self._target_description(self._provider.catalog().described_targets())
+        description = self._target_description(self._provider.catalog().targets())
         if description is None:
             return schema
         return _with_target_description(schema, description)
@@ -514,7 +539,7 @@ class LightsCapability(Capability):
         cached_targets, cached = self._described
         if cached_targets == targets:
             return cached
-        quoted = [_quoted(target) for target in targets]
+        quoted = [quote_names([target]) for target in targets]
         description: str | None = None
         if quoted and self._added_tokens(_described(quoted, len(quoted))) <= (
             self.refine_allowance_tokens
@@ -535,9 +560,11 @@ class LightsCapability(Capability):
         return description
 
     def _added_tokens(self, description: str) -> int:
-        """The tokens `description` adds over the three tools' arguments schemas."""
+        """The tokens `description` adds over the power and adjust arguments schemas."""
         added = 0
         for spec in self._tools:
+            if spec.name not in _TARGET_TOOLS:
+                continue
             static = to_args_schema(spec)
             refined = _with_target_description(static, description)
             added += self._counter.count(json.dumps(refined)) - self._counter.count(
@@ -589,21 +616,11 @@ def _named(names: Sequence[str], most: int = 3) -> str:
     return f"{', '.join(shown[:-1])} and {shown[-1]}"
 
 
-def _quoted(name: str) -> str:
-    """Quote a target name as a JSON string, its control characters spaced and its length capped.
-
-    A name comes from Home Assistant, so it is data in the description, never an instruction
-    on a line of its own.
-    """
-    spaced = "".join(" " if unicodedata.category(char)[0] == "C" else char for char in name)
-    return json.dumps(" ".join(spaced.split())[:TARGET_NAME_MAX_CHARS], ensure_ascii=False)
-
-
 def _described(quoted: Sequence[str], listed: int) -> str:
     names = ", ".join(quoted[:listed])
-    if listed >= len(quoted):
-        return f"Known targets: {names}."
-    return f"Known targets: {names}, and {len(quoted) - listed} more; lights.status lists them all."
+    if listed < len(quoted):
+        names += f", and {len(quoted) - listed} more"
+    return f"A light or room by name: {names}{_TARGET_TAIL}"
 
 
 def _with_target_description(schema: dict[str, object], description: str) -> dict[str, object]:
