@@ -1641,8 +1641,10 @@ def build_capability_host(
         secret_source: Where the Home Assistant token is read from.
         secret_registry: Receives every secret value, for redaction.
         clock: The host's and every capability's clock.
-        embedder: For the router's embedding stage; None turns that stage off.
-        token_counter: Counts catalog tokens for the router and the lights enum check.
+        embedder: For the router's embedding stage and the host's `find_tools` ranking; None
+            turns the stage off and ranks `find_tools` by word overlap alone.
+        token_counter: Counts catalog tokens for the router, the host's tool surface and the
+            lights enum check.
         transport_factory: Builds a Home Assistant MCP transport from the URL and token; None
             uses the MCP SDK transport, imported here so a missing `mcp` package costs only
             lights.
@@ -1802,6 +1804,7 @@ def build_capability_host(
         tiers=tiers,
         register=register,
         endpoint_of=endpoint_of,
+        embedder=embedder,
     )
     if connection is not None:
         connection.set_state_listener(host.status_changed)

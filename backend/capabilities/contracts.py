@@ -20,8 +20,12 @@ from pydantic import BaseModel
 from .power import PowerLevel
 
 if TYPE_CHECKING:
-    # `RouteDecision` belongs to the router module, which builds on these contracts. A
-    # type-only import keeps this module free of any runtime dependency on the router.
+    # `RouteDecision` and `ToolSurface` belong to the router and catalog modules, which build
+    # on these contracts. Type-only imports keep this module free of any runtime dependency
+    # on them, and on the LLM models.
+    from backend.llm.models import ToolCall
+
+    from .catalog import ToolSurface
     from .router import RouteDecision
 
 RiskClass = Literal["read", "reversible", "physical"]
@@ -165,6 +169,9 @@ class InvocationContext:
         now: Aware UTC time of the call.
         endpoint: The endpoint the turn came from (`desktop` for typed turns), so a capability
             such as alarms can act where the user is; None when no host filled it.
+        call_index: The call's place among the turn's tool calls, for the trace: calls of
+            different capabilities run concurrently and finish out of order. None on the paths
+            that run no model tool call (the fast path, a proposal, a client action).
     """
 
     session_id: str
@@ -174,6 +181,7 @@ class InvocationContext:
     source: CallSource
     now: datetime
     endpoint: str | None = None
+    call_index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,13 +371,63 @@ class PreTurnResolution:
     events: tuple[dict[str, object], ...]
 
 
+@dataclass(frozen=True, slots=True)
+class ToolCallResult:
+    """What `CapabilityTurnPort.call` hands back for one native tool call.
+
+    Attributes:
+        content: The tool message the model reads: the outcome's `to_llm_json()`, or for
+            `find_tools` an outcome whose data holds the matching function schemas.
+        records: The calls that ran or were proposed: one for a capability tool or
+            `use_tool`, none for `find_tools`.
+        events: The session's in-turn WS payloads, drained by this call.
+    """
+
+    content: str
+    records: tuple[ActionRecord, ...]
+    events: tuple[dict[str, object], ...]
+
+
 class CapabilityTurnPort(Protocol):
     """The port a turn handler depends on, so it needs no import of the host implementation.
 
-    `pre_llm` and `plan_turn` take `received_at`, the `time.monotonic()` at which the handler
-    received the user message, so each call's `turn_ms` in the action log runs from there. None,
-    the default, means the time of the call, so a handler that does not pass it stays valid.
+    `pre_llm`, `plan_turn` and `call` take `received_at`, the `time.monotonic()` at which the
+    handler received the user message, so each call's `turn_ms` in the action log runs from
+    there. None, the default, means the time of the call, so a handler that does not pass it
+    stays valid.
+
+    The tool-call methods (`tool_surface`, `owns`, `owner`, `call`) serve capability tools as
+    native tool calls of the main chat pass; `pre_llm`, `plan_turn`, `run_actions` and
+    `record_turn` serve the routed decode until it is removed.
     """
+
+    def tool_surface(self) -> ToolSurface:
+        """Return the capability tools a turn offers; read once per turn, sent on every pass."""
+        ...
+
+    def owns(self, tool_name: str) -> bool:
+        """Return True for every registered tool, resident or not, and for the meta-tools."""
+        ...
+
+    def owner(self, call: ToolCall, session_id: str) -> str | None:
+        """Return the key a turn groups this call under, or None when `owns` rejects its name.
+
+        Calls with different keys may run concurrently; calls with one key run in call order.
+        """
+        ...
+
+    async def call(
+        self,
+        session_id: str,
+        turn_id: str,
+        utterance: str,
+        call: ToolCall,
+        *,
+        call_index: int,
+        received_at: float | None = None,
+    ) -> ToolCallResult:
+        """Run one native tool call that `owns` accepts, through the invoke pipeline."""
+        ...
 
     async def pre_llm(
         self, session_id: str, turn_id: str, utterance: str, *, received_at: float | None = None

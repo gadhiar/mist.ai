@@ -26,6 +26,7 @@ from backend.capabilities.contracts import (
     InvocationContext,
     PreTurnResolution,
     RoutingHints,
+    ToolCallResult,
     ToolOutcome,
     ToolSpec,
 )
@@ -486,3 +487,25 @@ class TestToolSpecPinned:
 
     def test_pinned_can_be_set(self):
         assert dataclasses.replace(make_tool_spec("x.do"), pinned=True).pinned is True
+
+
+class TestToolCallPort:
+    """The types of the host's tool-call port, which the chat turn calls per tool call."""
+
+    def test_invocation_context_call_index_defaults_to_none(self):
+        assert _context().call_index is None
+
+    def test_invocation_context_carries_a_call_index(self):
+        assert dataclasses.replace(_context(), call_index=3).call_index == 3
+
+    def test_tool_call_result_is_frozen_and_slotted(self):
+        result = ToolCallResult(content="{}", records=(), events=())
+
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            result.content = "x"  # type: ignore[misc]
+        assert not hasattr(result, "__dict__")
+        assert [field.name for field in dataclasses.fields(result)] == [
+            "content",
+            "records",
+            "events",
+        ]
