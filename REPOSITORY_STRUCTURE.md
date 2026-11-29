@@ -67,6 +67,13 @@ Python backend repository. Frontend is in a separate repo at `./mist-frontend/` 
     - `make_probes.py` - Writes the utterance-only probes file from gold
     - `score_runs.py` - Scores raw runs with a pinned checkout's scorer and classifier: exact and aligned figures, paired lines, the worksheet and pending pairs
     - `adjudicated.py` - Checks an adjudicated worksheet, prints the corrected figures, and checks the aligner's credits against the adjudicated classes
+  - `naturalness/` - The naturalness eval: the authored set, forced-reply markers, blinded judge worksheets and their scorers (see its `README.md`)
+    - `conversations.json` - The authored conversations, their references and the judge rubric (`naturalness-v1`)
+    - `runner.py` - Plays the set through the real conversation handler over copies of the vault and sidecar
+    - `markers.py` - The forced-reply markers each reply is checked for
+    - `worksheet.py`, `pairs.py`, `owner_sheet.py` - Blinded judge worksheets, forced-choice pair sheets and the owner sheet, each with a separate key
+    - `score.py`, `score_pairs.py` - Sign tests, agreement and verdicts over the judged lines
+    - `recall.py` - The recall sub-eval: blinded recall sheets and the scorer of used, missed and wrong
 - `daily/` - The daily instance's host tools
   - `instance.py` - Host CLI for a daily instance root (init, release-build, up, status, gaming mode, night extraction, backups, restore drill, promote)
   - `volume_safety.py` - Refuses `down -v`, `rm -v` and `volume rm` before any `instance.py` command runs
