@@ -9,12 +9,14 @@ import a module the plan withdrew) and the record contract the judging commands 
 from __future__ import annotations
 
 import ast
+import dataclasses
 import hashlib
 import json
 import os
 import shutil
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,7 +24,11 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from backend.knowledge.config import SidecarIndexConfig  # noqa: E402
+from backend.knowledge.config import (  # noqa: E402
+    KnowledgeConfig,
+    LLMEndpoint,
+    SidecarIndexConfig,
+)
 from backend.llm.models import UsageMetadata  # noqa: E402
 from backend.vault.sidecar_index import VaultSidecarIndex  # noqa: E402
 from scripts.eval_harness.naturalness import runner  # noqa: E402
@@ -255,3 +261,102 @@ class TestRecall:
     def test_a_bad_today_is_refused(self, live: dict[str, Path]) -> None:
         provider = FakeStreamingLLMProvider(_passes())
         assert _run(live, "--label", "main", "--today", "20 Nov", provider=provider) == 2
+
+
+@dataclasses.dataclass
+class _StyledConfig(KnowledgeConfig):
+    """A config that carries the persona style, as one built where the styles exist does."""
+
+    persona_style: str = "voice_guide"
+
+
+def _with_role(config: KnowledgeConfig) -> KnowledgeConfig:
+    """`config` with a conversation endpoint, as `MIST_LLM_CONVERSATION_URL` would set."""
+    role = LLMEndpoint(base_url="http://role-host:8080", model="conversation-model")
+    return dataclasses.replace(
+        config, llm=dataclasses.replace(config.llm, roles={"conversation": role})
+    )
+
+
+class TestMain:
+    """`main` wires the production edges the way the server does; the edges themselves are fakes."""
+
+    @pytest.fixture()
+    def edges(self, monkeypatch: pytest.MonkeyPatch) -> dict:
+        import backend.chat.persona_register as persona_register
+        import backend.factories as factories
+        import backend.knowledge.embeddings as embeddings
+
+        seen: dict = {}
+
+        def build_llm_provider(config, role=None):
+            seen.update(provider_config=config, role=role)
+            return "provider"
+
+        class _Persona:
+            def prompt_line(self) -> str:
+                return "register"
+
+        def load(profiles_root, profile, **kwargs):
+            seen["persona_kwargs"] = kwargs
+            return _Persona()
+
+        def run_eval(args, **kwargs):
+            seen["run"] = kwargs
+            return 0
+
+        monkeypatch.setattr(factories, "build_llm_provider", build_llm_provider)
+        monkeypatch.setattr(embeddings, "EmbeddingGenerator", lambda *a, **k: "embedder")
+        monkeypatch.setattr(persona_register.PersonaRegister, "load", load)
+        monkeypatch.setattr(runner, "run_eval", run_eval)
+        return seen
+
+    @staticmethod
+    def _main(monkeypatch: pytest.MonkeyPatch, config, *extra: str) -> int:
+        monkeypatch.setattr(runner.KnowledgeConfig, "from_env", lambda: config)
+        return runner.main(
+            ["--label", "x", "--vault", "v", "--sidecar", "s.db", "--out-dir", "o", *extra]
+        )
+
+    def test_an_explicit_server_wins_over_the_conversation_role(
+        self, edges: dict, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert (
+            self._main(
+                monkeypatch, _with_role(build_test_config()), "--server", "http://given:9000"
+            )
+            == 0
+        )
+        llm = edges["provider_config"].llm
+        assert edges["role"] == "conversation"
+        assert llm.endpoint("conversation") == LLMEndpoint(
+            base_url="http://given:9000", model="conversation-model"
+        )
+        assert llm.base_url == "http://given:9000"
+
+    def test_without_server_the_role_url_stands(
+        self, edges: dict, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert self._main(monkeypatch, _with_role(build_test_config())) == 0
+        endpoint = edges["provider_config"].llm.endpoint("conversation")
+        assert endpoint.base_url == "http://role-host:8080"
+
+    def test_the_config_persona_style_reaches_the_register(
+        self, edges: dict, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        base = build_test_config()
+        styled = _StyledConfig(
+            **{f.name: getattr(base, f.name) for f in dataclasses.fields(base) if f.init},
+        )
+        styled.persona_style = "voice_guide"
+        assert self._main(monkeypatch, styled) == 0
+        assert edges["persona_kwargs"] == {"style": "voice_guide"}
+        assert edges["run"]["register_prompt"] == "register"
+
+    def test_a_config_without_the_style_loads_the_register_without_one(
+        self, edges: dict, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        base = build_test_config()
+        bare = SimpleNamespace(llm=base.llm, embedding=base.embedding)
+        assert self._main(monkeypatch, bare) == 0
+        assert edges["persona_kwargs"] == {}

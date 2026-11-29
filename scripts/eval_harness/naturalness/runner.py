@@ -36,7 +36,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from collections.abc import AsyncGenerator, Generator, Iterator
+from collections.abc import AsyncGenerator, Callable, Generator, Iterator
 from contextlib import closing, contextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -834,6 +834,34 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def with_server(config: KnowledgeConfig, server: str | None) -> KnowledgeConfig:
+    """`config` pointed at `--server` when one is given.
+
+    The conversation role's endpoint takes the URL as well as the base, keeping its model id:
+    `MIST_LLM_CONVERSATION_URL` would otherwise outrank the URL the run was asked to use.
+    """
+    if not server:
+        return config
+    roles = dict(config.llm.roles)
+    if "conversation" in roles:
+        roles["conversation"] = dataclasses.replace(roles["conversation"], base_url=server)
+    llm = dataclasses.replace(config.llm, base_url=server, roles=roles)
+    return dataclasses.replace(config, llm=llm)
+
+
+def load_persona(loader: Callable[..., Any], profiles_root: Path, profile: str, config: Any) -> Any:
+    """Load the voice register as the server's lifespan does.
+
+    A config with `persona_style` passes it to the loader, so the register line matches the
+    identity block the handler renders from the same field. A config without the field (a
+    build before the persona styles) loads the register with the loader's own default, as
+    that build's server does.
+    """
+    if not hasattr(config, "persona_style"):
+        return loader(profiles_root, profile)
+    return loader(profiles_root, profile, style=config.persona_style)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run with the production edges: the configured provider, embedder and voice register."""
     from backend.chat.persona_register import PersonaRegister
@@ -842,18 +870,17 @@ def main(argv: list[str] | None = None) -> int:
     from backend.realtime.budget import load_voice_settings
 
     args = build_parser().parse_args(argv)
-    config = KnowledgeConfig.from_env()
-    if args.server:
-        config = dataclasses.replace(
-            config, llm=dataclasses.replace(config.llm, base_url=args.server)
-        )
+    config = with_server(KnowledgeConfig.from_env(), args.server)
     role = "conversation" if "conversation" in config.llm.roles else None
     provider = build_llm_provider(config, role=role)
     embedder = EmbeddingGenerator(
         config.embedding.model_name, device=config.embedding.resolved_device()
     )
-    persona = PersonaRegister.load(
-        _REPO_ROOT / "voice_profiles", load_voice_settings(os.environ).profile
+    persona = load_persona(
+        PersonaRegister.load,
+        _REPO_ROOT / "voice_profiles",
+        load_voice_settings(os.environ).profile,
+        config,
     )
     return run_eval(
         args,
