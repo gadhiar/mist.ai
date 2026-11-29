@@ -1735,7 +1735,9 @@ async def lifespan(app: FastAPI):
     capability_tiers = _capability_tiers(_capability_power)
     power_gate = _build_power_gate(_capability_power, capability_tiers, _gpu_yield)
     voice_settings = load_voice_settings(os.environ)
-    persona = PersonaRegister.load(VOICE_PROFILES_ROOT, voice_settings.profile)
+    persona = PersonaRegister.load(
+        VOICE_PROFILES_ROOT, voice_settings.profile, style=knowledge_config.persona_style
+    )
     _capability_sink = CapabilitySink()
 
     # Room devices' configuration and registry, read before the capability

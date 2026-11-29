@@ -3,7 +3,12 @@
 import pytest
 from pydantic import ValidationError
 
-from backend.chat.conversation_handler import ConversationHandler
+from backend.chat.conversation_handler import (
+    _CONVERSATION_IDENTITY_HEADER,
+    _STATIC_IDENTITY_HEADER,
+    _STATIC_SYSTEM_TEMPLATE_BODY,
+    ConversationHandler,
+)
 from backend.chat.turn_scope import TurnScope
 from backend.knowledge.extraction.tool_usage_tracker import ToolUsageTracker
 from backend.knowledge.retrieval.knowledge_retriever import KnowledgeRetriever
@@ -704,6 +709,101 @@ class TestPersonaInjection:
         assert messages[-1]["role"] == "user"
         assert "RETRIEVED_CONTEXT_SENTINEL" in messages[-1]["content"]
         assert messages[-1]["content"].endswith("what did we decide")
+
+
+def _styled_handler(style: str) -> ConversationHandler:
+    """The Task 6 handler, built on a config with `persona_style` set."""
+    import dataclasses
+
+    conn = FakeNeo4jConnection()
+    gs = GraphStore(conn, FakeEmbeddingGenerator())
+    config = dataclasses.replace(build_test_config(), persona_style=style)
+    return ConversationHandler(
+        config=config,
+        graph_store=gs,
+        extraction_pipeline=FakeExtractionPipeline(),
+        retriever=_make_retriever(config, gs),
+        llm_provider=FakeLLM(),
+        conventions_loader=make_test_conventions_loader(),
+    )
+
+
+def _system_messages(handler: ConversationHandler, mist_context) -> list[dict]:
+    session = handler.get_or_create_session("persona-style")
+    return handler._build_messages(
+        session,
+        max_history=10,
+        retrieval_result=None,
+        mist_context=mist_context,
+        pending_user_message="hello",
+    ).messages
+
+
+class TestPersonaStyleProduction:
+    """The default style renders today's persona: the contract block and the static header."""
+
+    def test_a_seeded_identity_is_the_system_prompt_block(
+        self, conversation_handler, sample_mist_context
+    ):
+        messages = _system_messages(conversation_handler, sample_mist_context)
+
+        assert conversation_handler.config.persona_style == "production"
+        assert messages[0] == {
+            "role": "system",
+            "content": sample_mist_context.as_system_prompt_block(),
+        }
+        assert not any(_CONVERSATION_IDENTITY_HEADER in m["content"] for m in messages)
+
+    def test_no_seed_opens_with_the_static_identity_header(self, conversation_handler):
+        messages = _system_messages(conversation_handler, None)
+
+        assert messages[0]["role"] == "system"
+        assert messages[0]["content"].startswith(
+            _STATIC_IDENTITY_HEADER + _STATIC_SYSTEM_TEMPLATE_BODY
+        )
+        assert _STATIC_IDENTITY_HEADER == (
+            "You are MIST, a conversational AI assistant with a personal knowledge graph.\n\n"
+        )
+
+
+class TestPersonaStyleVoiceGuide:
+    """`voice_guide` renders the conversation block, and a header with its identity line."""
+
+    def test_a_seeded_identity_is_the_conversation_block(self, sample_mist_context):
+        handler = _styled_handler("voice_guide")
+
+        messages = _system_messages(handler, sample_mist_context)
+
+        assert messages[0] == {
+            "role": "system",
+            "content": sample_mist_context.as_conversation_block(),
+        }
+        combined_system = "\n".join(m["content"] for m in messages if m["role"] == "system")
+        assert "HARD RULE" not in combined_system
+        assert "No emoji or unicode decoration" in combined_system
+        assert "Warm" in combined_system
+
+    def test_no_seed_opens_with_the_conversation_identity_header(self):
+        handler = _styled_handler("voice_guide")
+
+        messages = _system_messages(handler, None)
+
+        assert messages[0]["role"] == "system"
+        assert messages[0]["content"].startswith(
+            _CONVERSATION_IDENTITY_HEADER + _STATIC_SYSTEM_TEMPLATE_BODY
+        )
+        assert _STATIC_IDENTITY_HEADER not in messages[0]["content"]
+
+    def test_the_header_opens_with_the_conversation_blocks_identity_line(self):
+        """Seeded or not, the persona opens the same way: `MistContext`'s fallback identity."""
+        from backend.chat.mist_context import MistContext
+
+        identity_line = MistContext(
+            display_name="MIST", pronouns="she/her", self_concept=""
+        ).as_conversation_block()
+
+        assert identity_line + "\n" == _CONVERSATION_IDENTITY_HEADER
+        assert _CONVERSATION_IDENTITY_HEADER.startswith("You are MIST")
 
 
 class TestMistContextCaching:

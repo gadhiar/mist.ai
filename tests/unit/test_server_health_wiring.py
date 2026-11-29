@@ -1025,14 +1025,16 @@ class RecordingPersona:
     """`PersonaRegister` in place: records where it was loaded from."""
 
     loads: list[tuple[Path, str]] = []
+    styles: list[str] = []
 
     def __init__(self, root: Path, profile: str) -> None:
         self.root = root
         self.profile = profile
 
     @classmethod
-    def load(cls, root: Path, profile: str) -> "RecordingPersona":
+    def load(cls, root: Path, profile: str, style: str = "production") -> "RecordingPersona":
         cls.loads.append((root, profile))
+        cls.styles.append(style)
         return cls(root, profile)
 
     def prompt_line(self) -> str:
@@ -1092,6 +1094,7 @@ def lifespan_harness(monkeypatch, tmp_path):
     factory = RuntimeFactory(handler=handler)
     monkeypatch.setattr(server, "build_mist_runtime", factory)
     RecordingPersona.loads = []
+    RecordingPersona.styles = []
     monkeypatch.setattr(server, "PersonaRegister", RecordingPersona)
     host_kwargs: dict = {}
     real_build_host = server.build_capability_host
@@ -1119,6 +1122,7 @@ def lifespan_harness(monkeypatch, tmp_path):
         "MIST_DEVICE_TLS_CERT",
         "MIST_DEVICE_TLS_KEY",
         "MIST_DEVICE_REGISTRY",
+        "MIST_PERSONA_STYLE",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -1343,6 +1347,33 @@ async def test_lifespan_wires_the_registry_the_sink_the_gate_and_the_gpu(lifespa
     # The handler is drained, then every lane closed last.
     assert lifespan_harness.handler.closed
     assert lifespan_harness.factory.closed == ["lane"] * 6
+
+
+@pytest.mark.asyncio
+async def test_lifespan_loads_the_persona_in_the_configured_style(lifespan_harness, monkeypatch):
+    """`MIST_PERSONA_STYLE` reaches the register line through `KnowledgeConfig`.
+
+    The fake's default is production, as the config's is, so only a passed style turns it.
+    """
+    monkeypatch.setenv("MIST_PERSONA_STYLE", "voice_guide")
+    lifespan_harness.configure(tts_enabled=False)
+    await lifespan_harness.start()
+
+    async with server.lifespan(server.app):
+        pass
+
+    assert RecordingPersona.styles == ["voice_guide"]
+
+
+@pytest.mark.asyncio
+async def test_lifespan_loads_the_production_persona_when_the_style_is_unset(lifespan_harness):
+    lifespan_harness.configure(tts_enabled=False)
+    await lifespan_harness.start()
+
+    async with server.lifespan(server.app):
+        pass
+
+    assert RecordingPersona.styles == ["production"]
 
 
 @pytest.mark.asyncio
