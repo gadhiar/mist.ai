@@ -97,6 +97,7 @@ from backend.devices.ring_sink import DeviceRingSink, registry_ring_sinks  # iso
 from backend.devices.server import DeviceListener, ListenerState  # isort:skip
 from backend.errors import (  # isort:skip
     CapabilityConfigError,
+    MemoryConfigError,
     MemoryIndexError,
     MemoryRerankError,
     MistError,
@@ -172,6 +173,7 @@ if TYPE_CHECKING:
     from backend.interfaces import EventStoreProvider, SidecarIndexProtocol
     from backend.knowledge.extraction.tool_usage_tracker import ToolUsageTracker
     from backend.llm import StreamingLLMProvider
+    from backend.memory.block import BlockPlacement
     from backend.realtime.budget import VoiceSettings
     from backend.realtime.protocol import PowerLevel
     from backend.realtime.runtime import MistRuntime
@@ -1000,8 +1002,9 @@ async def _start_memory_read_path(
         turns then stay on the legacy path.
 
     Raises:
-        MemoryConfigError: A memory setting the read path cannot run with;
-            startup stops, as for a bad `MIST_MEMORY_*` value.
+        MemoryConfigError: A memory setting the read path cannot run with, or a
+            delta placement the block builder does not know; startup stops, as
+            for a bad `MIST_MEMORY_*` value.
     """
     if not knowledge_config.memory.enabled:
         logger.warning("Memory read path not built: MIST_MEMORY_ENABLED is false")
@@ -1017,6 +1020,18 @@ async def _start_memory_read_path(
             "Memory read path not built: the ConversationHandler has no event store or graph store"
         )
         return None
+    # `ContextBudgetConfig` checks the placement but holds it as a `str`; the block builder
+    # takes the `Literal`, so the value is narrowed here, before anything is built.
+    placements: dict[str, BlockPlacement] = {
+        "user_prefix": "user_prefix",
+        "system_tail": "system_tail",
+    }
+    delta_placement = handler._context_budget_config.delta_placement
+    if delta_placement not in placements:
+        raise MemoryConfigError(
+            f"the memory block's placement must be one of {tuple(placements)} "
+            f"(MIST_CTX_BUDGET_DELTA_PLACEMENT), got {delta_placement!r}"
+        )
     graph_store = handler.graph_store
     profile = handler._resolve_user_profile_path()
     try:
@@ -1029,7 +1044,7 @@ async def _start_memory_read_path(
                 event_store=handler.event_store,
                 vault_sidecar=vault_sidecar,
                 counter=handler._prompt_counter,
-                placement=handler._context_budget_config.delta_placement,
+                placement=placements[delta_placement],
                 profile_path=None if profile is None else str(profile),
                 note_path_for=handler.derive_session_note_path,
                 session_origin=handler._session_origin,

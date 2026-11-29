@@ -103,6 +103,7 @@ from backend.user_timezone import USER_TIMEZONE_ENV, resolve_user_timezone
 if TYPE_CHECKING:
     from backend.chat.context_budget import TokenCounter
     from backend.event_store.store import EventStore
+    from backend.memory.block import BlockPlacement
     from backend.memory.fetcher import MemoryFetcher
     from backend.memory.rerank import CrossEncoderFactory, Reranker
     from backend.memory.rerank_loader import RerankerLoader
@@ -2102,7 +2103,7 @@ def build_memory_read_path(
     event_store: "EventStore",
     vault_sidecar: SidecarIndexProtocol | None,
     counter: "TokenCounter",
-    placement: str,
+    placement: "BlockPlacement",
     profile_path: str | None,
     note_path_for: Callable[[str, str, str], str | None] | None,
     session_origin: str,
@@ -2267,7 +2268,7 @@ def build_memory_read_path(
         block_builder = MemoryBlockBuilder(
             counter=counter,
             config=memory,
-            placement=placement,  # type: ignore[arg-type]
+            placement=placement,
         )
 
         need_gate = None

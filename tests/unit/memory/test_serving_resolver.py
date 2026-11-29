@@ -16,7 +16,10 @@ def test_each_level_maps_to_its_profile_at_the_top_tier(level):
     assert resolve() == ServingProfile(level, "top")
 
 
-@pytest.mark.parametrize(("level", "tokens"), [("full", 500), ("low", 0), ("off", 0)])
+# `full` serves the configured budget, whatever its default; this test is about the mapping.
+@pytest.mark.parametrize(
+    ("level", "tokens"), [("full", MemoryConfig().block_tokens), ("low", 0), ("off", 0)]
+)
 def test_each_profile_serves_its_levels_budget(level, tokens):
     config = MemoryConfig()
 
