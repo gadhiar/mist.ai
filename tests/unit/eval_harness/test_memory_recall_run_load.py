@@ -1395,7 +1395,7 @@ def _fake_gate(tmp_path: Path, *, b: float) -> NeedGate:
 
 def _settings(tmp_path: Path) -> tuple[RunSetting, RunSetting]:
     """An ungated setting and a gated one that selects fewer candidates."""
-    gated = replace(_BASE, need_gate="on", select_k=5)
+    gated = replace(_BASE, need_gate="on", select_k=_BASE.select_k - 1)
     return RunSetting(_BASE, None), RunSetting(gated, _fake_gate(tmp_path, b=0.0))
 
 
