@@ -18,7 +18,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from scripts.eval_harness.naturalness import (  # noqa: E402  # noqa: E402
+from scripts.eval_harness.naturalness import (  # noqa: E402
     owner_sheet,
     pairs,
     score,

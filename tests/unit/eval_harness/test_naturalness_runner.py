@@ -114,16 +114,24 @@ def _records(live: dict[str, Path]) -> list[dict]:
 
 
 class TestImports:
-    def test_no_withdrawn_or_late_module_at_module_level(self) -> None:
-        tree = ast.parse(Path(runner.__file__).read_text(encoding="utf-8"))
-        imported: set[str] = set()
-        for node in tree.body:
-            if isinstance(node, ast.Import):
-                imported |= {alias.name for alias in node.names}
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported.add(node.module)
-                imported |= {f"{node.module}.{alias.name}" for alias in node.names}
-        assert not imported & _WITHDRAWN
+    def test_no_harness_module_imports_a_withdrawn_or_late_module_at_module_level(self) -> None:
+        # Every module in the package, since any of them is imported on `main`, where the
+        # goal-only modules do not exist.
+        modules = sorted(Path(runner.__file__).parent.glob("*.py"))
+        assert Path(runner.__file__) in modules
+        found: dict[str, set[str]] = {}
+        for module in modules:
+            tree = ast.parse(module.read_text(encoding="utf-8"))
+            imported: set[str] = set()
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    imported |= {alias.name for alias in node.names}
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imported.add(node.module)
+                    imported |= {f"{node.module}.{alias.name}" for alias in node.names}
+            if imported & _WITHDRAWN:
+                found[module.name] = imported & _WITHDRAWN
+        assert found == {}
 
 
 class TestRun:
