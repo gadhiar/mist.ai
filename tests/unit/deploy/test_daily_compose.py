@@ -109,6 +109,13 @@ EXTRACTION_BACKEND_ENTRIES = {
     "MIST_HEALTH_BACKLOG_MAX_AGE_S": "${MIST_HEALTH_BACKLOG_MAX_AGE_S:-86400}",
     "MIST_EXTRACTION_REQUEST_TIMEOUT_S": "1800",
 }
+# The memory read path: its index beside the other stores, as a literal, and its reranker on the
+# GPU, interpolated so a daily.env line can move it to the CPU (ADR-043's 7 Nov amendment). Not
+# in STORE_PATH_LITERALS: mist-backup does not capture the index, which is rebuilt from the graph.
+MEMORY_BACKEND_ENTRIES = {
+    "MIST_MEMORY_INDEX_PATH": "/app/data/memory_index.db",
+    "MIST_MEMORY_RERANK_DEVICE": "${MIST_MEMORY_RERANK_DEVICE:-cuda}",
+}
 BACKEND_LITERALS = {
     "NEO4J_URI": "bolt://mist-neo4j:7687",
     "LLM_SERVER_URL": "http://mist-llm:8080",
@@ -121,6 +128,7 @@ BACKEND_LITERALS = {
     "MIST_BACKUP_STATUS_PATH": "/app/ops/backup-status.json",
     **CAPABILITY_LITERALS,
     **EXTRACTION_BACKEND_ENTRIES,
+    **MEMORY_BACKEND_ENTRIES,
 }
 SECRETS_SOURCE = "${MIST_DAILY_ROOT}/secrets"
 # Her voice identities, under the instance root and outside every repository, and the engine
@@ -172,11 +180,15 @@ VOICE_EXAMPLE_VARIABLES = (
     "MIST_VOICE_VERIFY_MODEL",
 )
 VOICE_SETTINGS_PATH = REPO_ROOT / "backend" / "realtime" / "budget.py"
+# The memory rows of `daily.env.example`, commented out: the rollback switch, read by the
+# backend from `daily.env`, and the reranker's device, which compose interpolates.
+MEMORY_EXAMPLE_VARIABLES = ("MIST_MEMORY_ENABLED", "MIST_MEMORY_RERANK_DEVICE")
 # Read by the backend from `daily.env` or by `instance.py`, not interpolated by compose.
 EXAMPLE_EXTRA_VARIABLES = (
     "MIST_EXTRACTION_WINDOW",
     "MIST_INSTANCE_NAME",
     "MODEL",
+    "MIST_MEMORY_ENABLED",
     *CAPABILITY_EXAMPLE_VARIABLES,
     *VOICE_EXAMPLE_VARIABLES,
 )
@@ -1251,6 +1263,35 @@ class TestReadmeVoice:
 
     def test_gaming_mode_no_longer_says_tts_is_off(self):
         assert "TTS is off" not in " ".join(_readme_section("Gaming mode").split())
+
+
+class TestMemory:
+    """The memory read path on this instance: its compose lines, example rows and README."""
+
+    def test_the_reranker_device_defaults_to_cuda_and_the_index_path_is_a_literal(self, compose):
+        environment = _environment(compose["services"][BACKEND])
+
+        assert environment["MIST_MEMORY_RERANK_DEVICE"] == "${MIST_MEMORY_RERANK_DEVICE:-cuda}"
+        assert environment["MIST_MEMORY_INDEX_PATH"] == "/app/data/memory_index.db"
+
+    def test_the_example_lists_the_memory_variables_commented_out(self):
+        by_name = {name: commented for commented, name, _value in _example_assignments()}
+
+        for name in MEMORY_EXAMPLE_VARIABLES:
+            assert by_name[name] is True, f"{name} must be commented out"
+
+    @pytest.mark.parametrize(
+        "phrase",
+        [
+            pytest.param("runs on the GPU", id="gpu-use"),
+            pytest.param("`MIST_MEMORY_RERANK_DEVICE=cpu`", id="cpu-fallback"),
+            pytest.param("`MIST_MEMORY_ENABLED=false`", id="rollback"),
+            pytest.param("The first start builds it from the graph", id="index-build"),
+            pytest.param("`MIST_TIMEZONE` must be set", id="timezone"),
+        ],
+    )
+    def test_readme_covers(self, phrase):
+        assert phrase in " ".join(_readme_section("Memory").split())
 
 
 def _readme_section(title: str) -> str:

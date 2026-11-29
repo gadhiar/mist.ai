@@ -1,0 +1,285 @@
+"""The server's memory read path: `_start_memory_read_path`, publishing, and the shutdown order.
+
+`lifespan()` cannot be driven without faking the whole model stack, so, as
+`test_server_catchup_lifecycle.py` does, these tests drive the helpers it calls with fakes, and
+check by source inspection where `lifespan` calls them.
+"""
+
+from __future__ import annotations
+
+import inspect
+import logging
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from backend import server
+from backend.errors import MemoryConfigError, MemoryIndexError, MemoryRerankError
+from backend.realtime.degraded import DirectResponder
+
+
+class Recorder:
+    """One list of calls shared by every fake, each with the thread it ran on."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.threads: dict[str, threading.Thread] = {}
+
+    def add(self, name: str) -> None:
+        self.calls.append(name)
+        self.threads[name] = threading.current_thread()
+
+
+class FakeLoader:
+    def __init__(self, recorder: Recorder) -> None:
+        self.recorder = recorder
+
+    def request_load(self) -> None:
+        self.recorder.add("request_load")
+
+    def release(self) -> None:
+        self.recorder.add("release")
+
+
+class FakeMemoryRuntime:
+    def __init__(self, recorder: Recorder) -> None:
+        self.recorder = recorder
+        self.dirty = 0
+
+    async def start(self) -> None:
+        self.recorder.add("start")
+
+    def mark_dirty(self) -> None:
+        self.dirty += 1
+
+
+class FakeDispatcher:
+    def __init__(self, recorder: Recorder) -> None:
+        self.recorder = recorder
+        self.listeners: list[object] = []
+
+    def add_apply_listener(self, listener: object) -> None:
+        self.recorder.add("listener")
+        self.listeners.append(listener)
+
+
+def fake_read_path(recorder: Recorder) -> SimpleNamespace:
+    return SimpleNamespace(runtime=FakeMemoryRuntime(recorder), loader=FakeLoader(recorder))
+
+
+def note_path_for(session_id: str, first_utterance: str, first_day: str) -> str | None:
+    return None
+
+
+def handler(**overrides: object) -> SimpleNamespace:
+    fields: dict[str, object] = {
+        "event_store": SimpleNamespace(name="event-store"),
+        "graph_store": SimpleNamespace(
+            connection=SimpleNamespace(name="connection"),
+            embedding_generator=SimpleNamespace(name="embedder"),
+        ),
+        "_prompt_counter": SimpleNamespace(name="counter"),
+        "_context_budget_config": SimpleNamespace(delta_placement="system_tail"),
+        "_session_origin": "real",
+        "derive_session_note_path": note_path_for,
+        "_resolve_user_profile_path": lambda: None,
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def runtime_for(conversation_handler: object | None, responder: object | None = None):
+    return SimpleNamespace(
+        conversation_handler=conversation_handler,
+        responder=responder if responder is not None else conversation_handler,
+    )
+
+
+def config(*, enabled: bool = True) -> SimpleNamespace:
+    return SimpleNamespace(memory=SimpleNamespace(enabled=enabled))
+
+
+@pytest.fixture
+def recorder(monkeypatch) -> Recorder:
+    """A fresh recorder, with the builder and the graph executor faked and the globals reset."""
+    rec = Recorder()
+    rec.kwargs = {}  # type: ignore[attr-defined]
+    rec.read_path = fake_read_path(rec)  # type: ignore[attr-defined]
+
+    def build(knowledge_config, **kwargs):
+        rec.add("build")
+        rec.kwargs.update(kwargs)  # type: ignore[attr-defined]
+        return rec.read_path  # type: ignore[attr-defined]
+
+    def build_graph_executor(knowledge_config, connection):
+        return SimpleNamespace(executor_over=connection)
+
+    monkeypatch.setattr(server, "build_memory_read_path", build)
+    monkeypatch.setattr(server, "build_graph_executor", build_graph_executor)
+    monkeypatch.setattr(server, "_memory_read_path", None)
+    monkeypatch.setattr(server, "_gpu_engines_wanted", True)
+    return rec
+
+
+async def start(runtime, *, dispatcher=None, knowledge_config=None, sidecar=None):
+    return await server._start_memory_read_path(
+        runtime,
+        knowledge_config or config(),
+        level=lambda: "full",
+        vault_sidecar=sidecar,
+        dispatcher=dispatcher,
+    )
+
+
+def direct_responder() -> DirectResponder:
+    return DirectResponder.__new__(DirectResponder)
+
+
+@pytest.mark.parametrize(
+    ("runtime", "knowledge_config"),
+    [
+        (runtime_for(handler()), config(enabled=False)),
+        (runtime_for(None, direct_responder()), config()),
+        (runtime_for(handler(event_store=None)), config()),
+        (runtime_for(handler(graph_store=None)), config()),
+    ],
+    ids=["memory-off", "direct-responder", "no-event-store", "no-graph-store"],
+)
+@pytest.mark.asyncio
+async def test_returns_none_with_one_warning(recorder, caplog, runtime, knowledge_config):
+    with caplog.at_level(logging.WARNING, logger="backend.server"):
+        result = await start(runtime, knowledge_config=knowledge_config)
+
+    assert result is None
+    assert recorder.calls == []
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+
+
+@pytest.mark.asyncio
+async def test_builds_off_the_loop_publishes_starts_then_listens(recorder):
+    live = handler()
+    dispatcher = FakeDispatcher(recorder)
+    sidecar = SimpleNamespace(name="sidecar")
+    loop_thread = threading.current_thread()
+
+    result = await start(runtime_for(live), dispatcher=dispatcher, sidecar=sidecar)
+
+    assert result is recorder.read_path
+    assert recorder.calls == ["build", "request_load", "start", "listener"]
+    assert recorder.threads["build"] is not loop_thread
+    assert recorder.threads["request_load"] is not loop_thread
+    assert server._memory_read_path is recorder.read_path
+    kwargs = recorder.kwargs
+    assert kwargs["graph_executor"].executor_over is live.graph_store.connection
+    assert kwargs["embedding_generator"] is live.graph_store.embedding_generator
+    assert kwargs["event_store"] is live.event_store
+    assert kwargs["counter"] is live._prompt_counter
+    assert kwargs["placement"] == "system_tail"
+    assert kwargs["note_path_for"] is note_path_for
+    assert kwargs["session_origin"] == "real"
+    assert kwargs["vault_sidecar"] is sidecar
+    assert kwargs["load_reranker"] is False
+
+    await dispatcher.listeners[0](SimpleNamespace())
+
+    assert recorder.read_path.runtime.dirty == 1
+
+
+@pytest.mark.asyncio
+async def test_publishing_while_the_gpu_is_not_wanted_requests_no_load(recorder, monkeypatch):
+    monkeypatch.setattr(server, "_gpu_engines_wanted", False)
+
+    await start(runtime_for(handler()))
+
+    assert recorder.calls == ["build", "start"]
+    assert server._memory_read_path is recorder.read_path
+
+
+@pytest.mark.parametrize(("has_dispatcher", "periodic"), [(False, True), (True, False)])
+@pytest.mark.asyncio
+async def test_refreshes_on_the_timer_only_without_a_dispatcher(recorder, has_dispatcher, periodic):
+    dispatcher = FakeDispatcher(recorder) if has_dispatcher else None
+
+    await start(runtime_for(handler()), dispatcher=dispatcher)
+
+    assert recorder.kwargs["refresh_periodic"] is periodic
+
+
+@pytest.mark.asyncio
+async def test_a_config_error_propagates(recorder, monkeypatch):
+    def build(knowledge_config, **kwargs):
+        raise MemoryConfigError("on with a shadow-only model")
+
+    monkeypatch.setattr(server, "build_memory_read_path", build)
+
+    with pytest.raises(MemoryConfigError):
+        await start(runtime_for(handler()))
+
+
+@pytest.mark.parametrize("error", [MemoryIndexError, MemoryRerankError])
+@pytest.mark.asyncio
+async def test_an_index_or_reranker_error_logs_one_error_and_returns_none(
+    recorder, monkeypatch, caplog, error
+):
+    def build(knowledge_config, **kwargs):
+        raise error("cannot build")
+
+    monkeypatch.setattr(server, "build_memory_read_path", build)
+
+    with caplog.at_level(logging.ERROR, logger="backend.server"):
+        result = await start(runtime_for(handler()))
+
+    assert result is None
+    assert server._memory_read_path is None
+    assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 1
+
+
+def test_publishing_waits_for_the_lock(recorder):
+    read_path = fake_read_path(recorder)
+
+    with server._gpu_engines_lock:
+        publishing = threading.Thread(target=server._publish_memory_read_path, args=(read_path,))
+        publishing.start()
+        publishing.join(0.2)
+        assert publishing.is_alive()
+        assert server._memory_read_path is None
+    publishing.join(5)
+
+    assert server._memory_read_path is read_path
+    assert recorder.calls == ["request_load"]
+
+
+def test_taking_the_read_path_leaves_none_for_a_later_resume(recorder, monkeypatch):
+    monkeypatch.setattr(server, "runtime", None)
+    read_path = fake_read_path(recorder)
+    server._publish_memory_read_path(read_path)
+    recorder.calls.clear()
+
+    taken = server._publish_memory_read_path(None)
+    server._reload_gpu_engines()
+
+    assert taken is read_path
+    assert server._memory_read_path is None
+    assert recorder.calls == []
+
+
+def test_lifespan_starts_the_read_path_after_the_dispatcher():
+    source = inspect.getsource(server.lifespan)
+
+    dispatcher = source.index("_start_extraction_dispatcher_recording_failure(")
+    memory = source.index("await _start_memory_read_path(")
+
+    assert dispatcher < memory
+    assert "dispatcher=extraction_dispatcher" in source[memory:]
+
+
+def test_lifespan_closes_the_read_path_after_the_dispatcher_stops():
+    source = inspect.getsource(server.lifespan)
+
+    stop = source.index("await extraction_dispatcher.stop()")
+    take = source.index("asyncio.to_thread(_publish_memory_read_path, None)")
+    close = source.index("await closing_read_path.aclose()")
+    gpu_yield_cancel = source.index("gpu_yield_task.cancel()")
+
+    assert stop < take < close < gpu_yield_cancel
