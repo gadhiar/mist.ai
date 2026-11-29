@@ -363,36 +363,6 @@ class TestRecordingAtOff:
         assert handler._extraction_tasks == {}
 
     @pytest.mark.asyncio
-    async def test_the_turn_is_recorded_as_the_pre_llm_branch_records_it(self):
-        # The same resolution answered on the normal path and at off gives the same row.
-        reply = "Turned the lights on."
-        normal_port = _ScriptedPort([_handled(reply, _record())])
-        off_port = _ScriptedPort([_handled(reply, _record())])
-        normal, _p1, normal_store = _make_handler(normal_port)
-        off, _p2, off_store = _make_handler(off_port)
-
-        async for _event in normal.handle_message_streaming(
-            user_message="turn the lights on", session_id="s1"
-        ):
-            pass
-        await off.handle_capability_only("turn the lights on", "s1")
-
-        def _row(event: Any) -> tuple[Any, ...]:
-            return (
-                event.session_id,
-                event.turn_index,
-                event.user_utterance,
-                event.system_response,
-                event.context_window,
-                event.retrieval_context,
-                event.tool_calls,
-                event.answered_by,
-            )
-
-        assert [_row(e) for e in off_store.events] == [_row(e) for e in normal_store.events]
-        assert off_port.record_turn_calls == normal_port.record_turn_calls == [("s1", ["lights"])]
-
-    @pytest.mark.asyncio
     async def test_an_unhandled_message_does_not_count_as_a_turn(self):
         port = _ScriptedPort([None])
         handler, _provider, store = _make_handler(port)

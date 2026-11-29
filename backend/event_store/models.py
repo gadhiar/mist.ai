@@ -22,10 +22,10 @@ TurnModality = Literal["voice", "text"]
 TURN_OUTCOMES: frozenset[str] = frozenset({"completed", "interrupted", "superseded", "error"})
 TURN_MODALITIES: frozenset[str] = frozenset({"voice", "text"})
 
-# Who answered a turn. "capability": a capability's template was the whole
-# reply and no model pass ran, so the text is a command and a template, not
-# knowledge. "model": everything else, the error backstop included. The memory
-# writers read this through one predicate,
+# Who answered a turn. "capability": every tool call of the turn was a
+# capability call (at least one), or the gaming-mode path answered it with no
+# model pass; the session note leaves it out. "model": everything else, the
+# error backstop included. The memory writers read this through one predicate,
 # `backend.extraction_backlog.eligibility.policy_skip_reason`.
 AnsweredBy = Literal["model", "capability"]
 ANSWERED_BY_VALUES: frozenset[str] = frozenset({"model", "capability"})

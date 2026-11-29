@@ -224,7 +224,9 @@ class TestHandleMessageStreamingRecordsAsBefore:
             "user_utterance": "what do I know",
             "system_response": "You know Rust.",
             "context_window": provider.calls[1].messages,
-            "tool_calls": [{"name": "query_knowledge_graph", "args": {"query": "rust"}}],
+            "tool_calls": [
+                {"name": "query_knowledge_graph", "args": {"query": "rust"}, "kind": "knowledge"}
+            ],
             "audio_hash": None,
             "audio_format": None,
             "audio_duration_ms": None,

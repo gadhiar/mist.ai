@@ -164,7 +164,9 @@ class TestCancelRecordsNothing:
 
         _assert_nothing_recorded(handler)
         assert scope.tool_dispatched is True
-        assert scope.tool_calls == [{"name": "query_knowledge_graph", "args": {"query": "rust"}}]
+        assert scope.tool_calls == [
+            {"name": "query_knowledge_graph", "args": {"query": "rust"}, "kind": "knowledge"}
+        ]
 
     @pytest.mark.asyncio
     async def test_cancel_mid_pass_two(self):
@@ -345,7 +347,9 @@ class TestToolOutlivesCancel:
         )
 
         row = handler.event_store.get_turns("s1")[0]
-        assert row["tool_calls"] == [{"name": "query_knowledge_graph", "args": {"query": "rust"}}]
+        assert row["tool_calls"] == [
+            {"name": "query_knowledge_graph", "args": {"query": "rust"}, "kind": "knowledge"}
+        ]
         assistant = handler.sessions["s1"].messages[-1]
         assert assistant.tool_results == scope.tool_results
 
@@ -378,7 +382,12 @@ class TestToolOutlivesCancel:
         assert finished is False
         row = handler.event_store.get_turns("s1")[0]
         assert row["tool_calls"] == [
-            {"name": "query_knowledge_graph", "args": {"query": "rust"}, "effect_unknown": True}
+            {
+                "name": "query_knowledge_graph",
+                "args": {"query": "rust"},
+                "kind": "knowledge",
+                "effect_unknown": True,
+            }
         ]
 
 

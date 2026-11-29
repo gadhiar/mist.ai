@@ -25,7 +25,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from backend.capabilities.contracts import DecodeReply
 from backend.capabilities.tool_events import tool_event_fields
 from backend.chat.context_budget import (
     ApproximateTokenCounter,
@@ -65,13 +64,8 @@ from .retrieval_trace import TurnTraceBuilder, refs_removed, trace_failed
 from .turn_scope import CommitResult, StreamTurnState, TurnDelivery, TurnRequest, TurnScope
 
 if TYPE_CHECKING:
-    from backend.capabilities.contracts import (
-        ActionDecode,
-        ActionRecord,
-        ActionResult,
-        CapabilityTurnPort,
-        DecodeFn,
-    )
+    from backend.capabilities.catalog import ToolSurface
+    from backend.capabilities.contracts import ActionRecord, CapabilityTurnPort
     from backend.capabilities.power import TierProviders
     from backend.chat.hydration_clock import HydrationClock
     from backend.debug_jsonl_logger import DebugJSONLLogger, TurnRecord
@@ -545,11 +539,10 @@ KNOWLEDGE_TOOL_SCHEMAS = [
         "function": {
             "name": "frontend.switch_form",
             "description": (
-                "Switch the visible FE form. USE when the form needs to match"
-                " what you're doing: 'graph' for showing knowledge graph results,"
-                " 'cloud' for ambient or casual conversation, 'ring' for the"
-                " default focused conversation view. Always provide a brief"
-                " reason for the switch (one sentence) so the user has context."
+                "Change what the screen shows, when the user asks for it: 'graph' for knowledge"
+                " graph results, 'cloud' for ambient or casual conversation, 'ring' for the"
+                " default focused conversation view. Never use it to announce or confirm an"
+                " action. Give a one-sentence reason for the switch."
             ),
             "parameters": {
                 "type": "object",
@@ -841,16 +834,14 @@ class PromptLayout:
     """The prompt `_build_messages` composed, with what the turn reports about it.
 
     Attributes:
-        messages: The message list for the LLM: stable prefix, history, the
-            capability actions block when there is one, then the delta and the
-            user's words.
+        messages: The message list for the LLM: stable prefix, history, then
+            the delta and the user's words.
         prefix_fingerprint: `(component, sha256)` for each stable-prefix
-            component and the tool schemas, in a fixed order, so the handler
-            can tell which one changed between turns.
+            component and the full tool array, in a fixed order, so the
+            handler can tell which one changed between turns.
         prefix_tokens_est: Estimated tokens of the prefix messages and tools.
         history_tokens_est: Estimated tokens of the history messages shown.
-        delta_tokens_est: Estimated tokens of the rendered delta text, plus
-            the capability actions block when there is one.
+        delta_tokens_est: Estimated tokens of the rendered delta text.
         history_compacted: The history selection's `compacted`.
     """
 
@@ -958,13 +949,6 @@ class _PreTurnResult:
                 self.used.append(record.capability)
 
 
-@dataclass(slots=True)
-class _ActionsOutcome:
-    """What the model-path capability step decided; `result` is None when nothing was decoded."""
-
-    result: ActionResult | None = None
-
-
 @dataclass(frozen=True, slots=True)
 class CapabilityOnlyTurn:
     """What `ConversationHandler.handle_capability_only` made of one message at the off level.
@@ -1035,6 +1019,15 @@ def _capability_tool_events(
         **tool_event_fields(record, "completed", redact=redact),
     }
     return started, completed
+
+
+def _only_capability_calls(tool_calls: Sequence[dict[str, object]]) -> bool:
+    """True when the turn made at least one tool call and every one was a capability call.
+
+    Reads `kind` with `.get`, because a scope filled outside `stream_turn` (a test double of
+    the realtime path) can list entries without it; such an entry is not a capability call.
+    """
+    return bool(tool_calls) and all(entry.get("kind") == "capability" for entry in tool_calls)
 
 
 class ConversationHandler:
@@ -1309,15 +1302,17 @@ class ConversationHandler:
         # Capabilities: None until `attach_capability_host`, and every turn is today's turn
         # while it is None. `_capability_history` holds, per session, the history entries of
         # decisions made between turns (`decide_proposal`), merged at the next turn's start.
-        # `_capability_tiers` serves the action decode; while it is None no turn is routed.
+        # `_capability_tiers` keeps what `attach_capability_host` was given; no turn step reads
+        # it.
         self._capability_host: CapabilityTurnPort | None = None
         self._capability_tiers: TierProviders | None = None
         self._capability_history: dict[str, list[tuple[str, str]]] = {}
-        # `TurnScope.turn_index` of each streamed turn a capability's template answered with no
-        # model pass, so `commit_turn` records it as `answered_by="capability"` and keeps it out
-        # of extraction. Held here rather than on `TurnScope` because the scope is the contract
-        # the realtime controller shares; `commit_turn` removes the index, and the text path
-        # removes it again in its `finally` for a turn that never commits.
+        # `TurnScope.turn_index` of each turn `handle_capability_only` answered with no model
+        # pass, so `commit_turn` records it as `answered_by="capability"` and keeps it out of
+        # extraction. A streamed turn needs no mark: `commit_turn` reads its tool calls. Held
+        # here rather than on `TurnScope` because the scope is the contract the realtime
+        # controller shares; `commit_turn` removes the index, and the text path removes it
+        # again in its `finally` for a turn that never commits.
         self._capability_answered_turns: set[int] = set()
 
         logger.info("ConversationHandler initialized with model: %s", llm_provider.model)
@@ -1689,7 +1684,7 @@ class ConversationHandler:
         return await handler(scope, **tool_call.arguments)
 
     async def _dispatch_tool_with_observability(
-        self, scope: TurnScope, tool_call: LLMToolCall
+        self, scope: TurnScope, tool_call: LLMToolCall, *, call_index: int | None = None
     ) -> str:
         """Dispatch a tool call with FE-bound observability events.
 
@@ -1703,12 +1698,20 @@ class ConversationHandler:
         Duration via perf_counter to avoid wall-clock drift, in integer
         milliseconds. Events drain via handle_message_streaming as WSEvent
         yields per ADR-017 Wave 2.
+
+        `call_index` is the call's 1-based place among the turn's tool
+        calls, which the trace records; `stream_turn` passes it, so a
+        capability call between two knowledge calls keeps the count. None
+        counts this call as the one after the scope's last.
         """
         # Propagate the provider-assigned id so FE events, message history,
         # and JSONL records all join on ONE tool_call_id (ADR-017 UUID
         # convention); mint only when the provider sent none.
         tool_call_id = tool_call.id or str(uuid.uuid4())
-        scope.tool_call_index += 1
+        if call_index is None:
+            scope.tool_call_index += 1
+        else:
+            scope.tool_call_index = call_index
         scope.emit(
             {
                 "type": "tool_call_started",
@@ -1745,20 +1748,25 @@ class ConversationHandler:
         )
         return tool_result
 
-    async def _run_dispatched_tool(self, scope: TurnScope, tool_call: LLMToolCall) -> str:
-        """Run one dispatched tool to completion and put its result on `scope`.
+    async def _run_dispatched_tool(
+        self, scope: TurnScope, tool_call: LLMToolCall, *, call_index: int | None = None
+    ) -> str:
+        """Run one dispatched knowledge tool to completion and put its result on `scope`.
 
         Runs as its own task (see `stream_turn`), so it finishes, and its
         result reaches `scope.tool_results` for the commit, even when the
         stream that dispatched it was cancelled. Tool usage is recorded here
-        for the same reason.
+        for the same reason; a capability call runs through
+        `_run_capability_call` instead, so it never reaches the tracker.
 
         ADR-017 Wave 2: `_dispatch_tool_with_observability` emits
         tool_call_started before `_dispatch_tool` runs and
         tool_call_completed after (success or failure) into the scope's
         buffer; the stream drains them right after the tool returns.
         """
-        tool_result = await self._dispatch_tool_with_observability(scope, tool_call)
+        tool_result = await self._dispatch_tool_with_observability(
+            scope, tool_call, call_index=call_index
+        )
         scope.tool_results.append(
             {
                 "name": tool_call.name,
@@ -1786,6 +1794,43 @@ class ConversationHandler:
                 )
             )
         return tool_result
+
+    async def _run_capability_call(
+        self,
+        scope: TurnScope,
+        host: CapabilityTurnPort,
+        tool_call: LLMToolCall,
+        *,
+        turn_id: str,
+        utterance: str,
+        call_index: int,
+        received_at: float,
+    ) -> str:
+        """Run one capability call through the host and put its result on `scope`.
+
+        Runs as its own task, as `_run_dispatched_tool` does, so a call the host started
+        reaches `scope.tool_results` even when the stream was cancelled. Each record of the
+        result emits its tool-event pair (`_capability_tool_events`), then the result's own
+        payloads follow: the same payloads `decide_proposal` sends for a call. Returns the tool
+        message content the next pass reads.
+        """
+        result = await host.call(
+            scope.session_id,
+            turn_id,
+            utterance,
+            tool_call,
+            call_index=call_index,
+            received_at=received_at,
+        )
+        for record in result.records:
+            for payload in _capability_tool_events(record, host.redact):
+                scope.emit(payload)
+        for payload in result.events:
+            scope.emit(dict(payload))
+        scope.tool_results.append(
+            {"name": tool_call.name, "result": result.content, "tool_call_id": tool_call.id}
+        )
+        return result.content
 
     def get_or_create_session(self, session_id: str, user_id: str = "User") -> ConversationSession:
         """Get existing session or create new one."""
@@ -2267,101 +2312,6 @@ class ConversationHandler:
                 return
             result.utterance = remainder
 
-    async def _capability_actions(
-        self,
-        host: CapabilityTurnPort,
-        *,
-        session: ConversationSession,
-        turn_id: str,
-        received_at: float,
-        pre: _PreTurnResult,
-        outcome: _ActionsOutcome,
-    ) -> AsyncIterator[StreamEvent]:
-        """Route the turn through the host and run the actions its decode chooses.
-
-        `plan_turn` reads `pre.utterance` (the remainder after a handled "yes", else the user
-        message) and, as `recent`, the session's stored messages before this turn's user
-        message. Neither carries retrieval, profile or memory text, so the decode prompt never
-        holds the main prompt's context. A plan with no decode leaves the turn as today's, with
-        no `run_actions` call.
-
-        Otherwise each record yields its tool-event pair, then the result's payloads and the
-        session's drained ones follow, all before any main-pass text: every call has its
-        outcome before the model speaks.
-
-        Mutates `outcome` (async generators cannot return a value) with the `ActionResult`, and
-        `pre.used` with the records' capabilities.
-        """
-        session_id = session.session_id
-        # `stream_turn` writes no history, so every stored message predates this turn's user
-        # message; the decode receives the utterance separately.
-        recent = [(m.role, m.content) for m in session.messages]
-        plan = host.plan_turn(session_id, pre.utterance, recent, received_at=received_at)
-        if plan.decode is None:
-            return
-        result = await host.run_actions(
-            session_id, turn_id, pre.utterance, plan, self._capability_decoder(session_id)
-        )
-        outcome.result = result
-        pre.note_records(result.records)
-        for record in result.records:
-            for payload in _capability_tool_events(record, host.redact):
-                yield WSEvent(payload=payload)
-        for payload in (*result.events, *host.drain_events(session_id)):
-            yield WSEvent(payload=payload)
-
-    def _capability_decoder(self, session_id: str) -> DecodeFn:
-        """Bind the action decode to this turn's session, as the host's `DecodeFn`."""
-
-        async def decode(request: ActionDecode) -> DecodeReply:
-            return await self._run_capability_decode(request, session_id=session_id)
-
-        return decode
-
-    async def _run_capability_decode(self, decode: ActionDecode, *, session_id: str) -> DecodeReply:
-        """Run one constrained action decode on the interaction tier and join its content.
-
-        The tier's provider is read at call time, not at attach time, because the tier can
-        go away between turns (a power level that forbids it, a model being reloaded). The
-        decode sends no tools and switches thinking off (`enabled=False`): the JSON-schema
-        grammar is the whole answer, and reasoning tokens would only delay it. It does not
-        send a zero budget, which on Gemma 4 force-closes the thinking channel rather than
-        turning thinking off.
-
-        The stream is closed through `contextlib.aclosing` whichever way the loop ends, as
-        `adaptive_thinking.py` closes its streams. When the host's decode timeout cancels this
-        coroutine, the provider's HTTP stream therefore closes at once; llama-server has one
-        slot, so an orphaned decode would otherwise hold back the turn's main pass.
-
-        Raises:
-            CapabilityUnavailableError: No capability tiers are attached, or the interaction
-                tier has no provider now. `run_actions` turns it into its decode-failure notice.
-        """
-        tiers = self._capability_tiers
-        provider = tiers.provider("interaction") if tiers is not None else None
-        if provider is None:
-            raise CapabilityUnavailableError("the interaction model tier is not available")
-        request = self._build_request(
-            call_site="chat.capability_actions",
-            session_id=session_id,
-            messages=[dict(message) for message in decode.messages],
-            tools=None,
-            response_schema=dict(decode.response_schema),
-            thinking=ThinkingConfig(enabled=False),
-            temperature=decode.temperature,
-            max_tokens=decode.max_tokens,
-        )
-        parts: list[str] = []
-        finish_reason: str | None = None
-        with llm_call_context(session_id=session_id, call_site="chat.capability_actions"):
-            async with aclosing(provider.generate(request, stream=True)) as stream:
-                async for chunk in stream:
-                    if chunk.content:
-                        parts.append(chunk.content)
-                    if not chunk.partial:
-                        finish_reason = chunk.finish_reason
-        return DecodeReply(content="".join(parts), finish_reason=finish_reason)
-
     async def handle_message(
         self, user_message: str, session_id: str, user_id: str = "User", max_history: int = 10
     ) -> str:
@@ -2483,19 +2433,19 @@ class ConversationHandler:
         `tests/unit/chat/test_handle_message_streaming.py::TestPass1ContentBeforeToolCall`.
 
         With a capability host attached (`attach_capability_host`), the turn
-        first asks `host.pre_llm`. A ringing item, a proposal decision or a
-        fast-path intent is answered there: its tool events and its templated
-        reply stream like a normal reply's, the turn is committed with no
-        extraction, and no LLM call is made (`_capability_pre_llm`). Otherwise,
-        with tiers attached too, the host routes the turn and runs the calls a
-        constrained decode chooses (`_capability_actions`): calls that answer
-        the turn alone stream their templated reply in place of the main
-        passes; calls that also need an answer give today's passes an actions
-        block and append their notices after the final text. With no calls the
-        turn is today's, plus any decode-failure notice. Without a host the turn
-        is today's. Either way `stream_turn`'s `try` covers prompt assembly
-        too, so an exception from `_get_or_fetch_mist_context` or
-        `_build_messages` gets the committed error turn.
+        reads the host's tool surface once and sends the knowledge tools plus
+        the surface's schemas on every pass, in one unchanged array, so the
+        prompt prefix llama-server cached for pass 1 serves every later pass.
+        The model decides whether to call a capability tool. A call whose
+        `host.owner` is not None runs through `host.call` and streams its
+        tool-event pair per record; any other call runs through the knowledge
+        dispatch. Each result goes back as a tool message, and the next pass
+        answers from it. A turn whose every tool call was a capability call is
+        recorded with `answered_by="capability"`. Without a host every pass
+        sends the knowledge tools alone. Either way `stream_turn`'s `try`
+        covers prompt assembly too, so an exception from
+        `_get_or_fetch_mist_context` or `_build_messages` gets the committed
+        error turn.
 
         Thinking and Filler events are reserved for future iterations and
         are not emitted here.
@@ -2564,12 +2514,11 @@ class ConversationHandler:
         Capabilities are the exception, because what they write has happened
         whatever becomes of this turn. Decisions made on screen since the
         last turn (`decide_proposal`) enter history before the prompt is
-        built, and a capability call has its effect when it runs. With a host
-        attached, the turn therefore waits for `scope.dispatch_gate` before
-        its first host call, as tool dispatch waits for it, so a held turn
-        makes no capability call and can still be cancelled without trace. A
-        turn a capability's template answered is marked for `commit_turn`,
-        which records it with `answered_by="capability"` and no extraction.
+        built, and a capability call has its effect when it runs. A capability
+        call is a tool call, so it waits for `scope.dispatch_gate` as every
+        tool call does: a held turn makes no capability call and can still be
+        cancelled without trace. Each call is listed on `scope.tool_calls` with
+        its `kind`, which `commit_turn` reads for `answered_by`.
 
         Cancellation-safe: `CancelledError` and `GeneratorExit` pass through
         untouched (only `Exception` reaches the error path), nothing yields
@@ -2617,14 +2566,12 @@ class ConversationHandler:
         # Set on the error path; yielded after the drain below, not from
         # inside the except block (see the comment there).
         error_token: Token | None = None
-        pre = _PreTurnResult(utterance=user_message)
-        # One id for every host call this turn makes, pre-LLM and model path.
+        # One id for every host call this turn makes.
         turn_id = str(uuid.uuid4())
-        actions = _ActionsOutcome()
         retrieval_result: RetrievalResult | None = None
         mist_context: MistContext | None = None
         # A spoken turn waits on the model's first words, so it sends its
-        # voice thinking setting on both passes. A budget of 0 switches thinking off
+        # voice thinking setting on every pass. A budget of 0 switches thinking off
         # (`enabled=False`) instead of sending a zero budget: on Gemma 4 a zero
         # budget force-closes the thinking channel and the model writes its plan
         # into the spoken reply. Either way thinking is caller-set, which stops
@@ -2649,293 +2596,240 @@ class ConversationHandler:
         # from any of them takes the error path below rather than escaping
         # the generator with the user's message unanswered.
         try:
-            if host is not None:
-                # A capability call has its effect when it runs, so a held
-                # turn makes none until the controller releases it.
-                await scope.dispatch_gate.wait()
-                async for stream_event in self._capability_pre_llm(
-                    host,
+            # Read once, so every pass of the turn sends the same tools in the
+            # same order and llama-server keeps the prefix it cached for pass
+            # 1. A surface that changes mid-turn reaches the next turn.
+            surface = host.tool_surface() if host is not None else None
+            tools = self._turn_tools(surface)
+
+            # Auto-inject runs against the vault sidecar only, per ADR-010
+            # invariant 4 ("No semantic read cross-pollination. Reasoning
+            # queries target graph. Prose/history queries target vault
+            # sidecar."). The vault carries canonical user-approved prose
+            # (sessions, decisions, identity, user fact sheets) and
+            # MIST-architecture documents. Graph traversal is the explicit
+            # `query_knowledge_graph` tool's job.
+            #
+            # Pre-fix history: auto-inject was running against the merged
+            # graph + vector + sidecar pipeline, which leaked graph hits
+            # into pass 1's system prompt as "Relevant knowledge from your
+            # graph (query: <user query>)". The model treated that framing
+            # as a definitive search result, producing FN (skipped tool when
+            # off-topic graph hits looked personal) and FP (tool-called when
+            # any user-related graph fact surfaced for an unrelated query).
+            # Bias compounded as the graph filled with extracted noise.
+            #
+            # `force_intent="historical"` bypasses the query classifier and
+            # routes the retriever exclusively to the vault sidecar. Graph
+            # is left untouched here — reserved for the tool path.
+            auto_inject_enabled = self.config.auto_inject_docs and len(user_message.split()) >= 3
+            if auto_inject_enabled:
+                try:
+                    retrieval_result = await self.retriever.retrieve(
+                        query=user_message,
+                        user_id=user_id,
+                        limit=self.config.auto_inject_limit,
+                        similarity_threshold=self.config.auto_inject_threshold,
+                        session_id=session_id,
+                        force_intent="historical",
+                    )
+                    logger.info(
+                        "[AUTO-RAG] Vault-only retrieval: chunks=%d (intent=%s)",
+                        retrieval_result.document_chunks_used,
+                        retrieval_result.intent,
+                    )
+                except Exception as e:
+                    logger.error("[AUTO-RAG] Error during vault-only retrieval: %s", e)
+                    retrieval_result = None
+            # Fed after the retrieval's own `try`, so a trace error can never be
+            # caught there and turn into a failed retrieval.
+            self._feed_trace(
+                scope,
+                lambda trace: self._trace_auto_inject(trace, auto_inject_enabled, retrieval_result),
+            )
+
+            mist_context = await self._get_or_fetch_mist_context(session_id)
+
+            layout = self._build_messages(
+                session,
+                max_history,
+                retrieval_result=retrieval_result,
+                mist_context=mist_context,
+                max_output_tokens=self.config.llm.conversation_max_tokens,
+                pending_user_message=user_message,
+                interruption_note=scope.request.interruption_note,
+                scope=scope,
+                origin=scope.request.origin,
+                channel=scope.request.channel,
+                surface=surface,
+            )
+            messages = list(layout.messages)
+            scope.context_window = messages
+            scope.retrieval_result = retrieval_result
+            scope.prompt_stats = PromptStats(
+                prefix_tokens_est=layout.prefix_tokens_est,
+                history_tokens_est=layout.history_tokens_est,
+                delta_tokens_est=layout.delta_tokens_est,
+                prompt_tokens=None,
+                cached_tokens=None,
+                prefix_changed=self._note_prefix_change(session_id, layout.prefix_fingerprint),
+                history_compacted=layout.history_compacted,
+            )
+
+            # LLM autonomously decides to use tools
+            logger.info(f"Processing message in session {session_id}")
+
+            request = self._build_request(
+                call_site="chat.initial",
+                session_id=session_id,
+                messages=messages,
+                tools=tools,
+                temperature=self.config.llm.conversation_temperature,
+                max_tokens=self.config.llm.conversation_max_tokens,
+                thinking=thinking,
+            )
+            async with aclosing(
+                self._stream_llm_pass(
+                    request,
                     session_id=session_id,
-                    turn_id=turn_id,
-                    received_at=received_at,
+                    call_site="chat.initial",
+                    pass_num=1,
                     state=state,
-                    result=pre,
-                ):
-                    if (
-                        isinstance(stream_event, WSEvent)
-                        and stream_event.payload.get("type") == "tool_call_started"
-                    ):
-                        tool_calls_used += 1
+                    first_clause_min_chars=first_clause_min_chars,
+                )
+            ) as pass1_events:
+                async for stream_event in pass1_events:
                     yield stream_event
 
-            if not pre.answered:
-                # When pre-LLM handled a leading "yes" and left a remainder,
-                # `pre.utterance` holds it for routing and the action decode;
-                # retrieval and the prompt still read the whole user message.
-                #
-                # Auto-inject runs against the vault sidecar only, per ADR-010
-                # invariant 4 ("No semantic read cross-pollination. Reasoning
-                # queries target graph. Prose/history queries target vault
-                # sidecar."). The vault carries canonical user-approved prose
-                # (sessions, decisions, identity, user fact sheets) and
-                # MIST-architecture documents. Graph traversal is the explicit
-                # `query_knowledge_graph` tool's job.
-                #
-                # Pre-fix history: auto-inject was running against the merged
-                # graph + vector + sidecar pipeline, which leaked graph hits
-                # into pass 1's system prompt as "Relevant knowledge from your
-                # graph (query: <user query>)". The model treated that framing
-                # as a definitive search result, producing FN (skipped tool when
-                # off-topic graph hits looked personal) and FP (tool-called when
-                # any user-related graph fact surfaced for an unrelated query).
-                # Bias compounded as the graph filled with extracted noise.
-                #
-                # `force_intent="historical"` bypasses the query classifier and
-                # routes the retriever exclusively to the vault sidecar. Graph
-                # is left untouched here — reserved for the tool path.
-                auto_inject_enabled = (
-                    self.config.auto_inject_docs and len(user_message.split()) >= 3
-                )
-                if auto_inject_enabled:
-                    try:
-                        retrieval_result = await self.retriever.retrieve(
-                            query=user_message,
-                            user_id=user_id,
-                            limit=self.config.auto_inject_limit,
-                            similarity_threshold=self.config.auto_inject_threshold,
-                            session_id=session_id,
-                            force_intent="historical",
-                        )
-                        logger.info(
-                            "[AUTO-RAG] Vault-only retrieval: chunks=%d (intent=%s)",
-                            retrieval_result.document_chunks_used,
-                            retrieval_result.intent,
-                        )
-                    except Exception as e:
-                        logger.error("[AUTO-RAG] Error during vault-only retrieval: %s", e)
-                        retrieval_result = None
-                # Fed after the retrieval's own `try`, so a trace error can never be
-                # caught there and turn into a failed retrieval.
-                self._feed_trace(
-                    scope,
-                    lambda trace: self._trace_auto_inject(
-                        trace, auto_inject_enabled, retrieval_result
-                    ),
+            pass1_response = _pass_response(state, 1)
+            # Pass 1 is the request this layout was built for; pass 2 adds
+            # tool messages, so its counts describe a longer prompt.
+            pass1_usage = state.pass_usage.get(1)
+            if pass1_usage is not None:
+                scope.prompt_stats = replace(
+                    scope.prompt_stats,
+                    prompt_tokens=pass1_usage.prompt_tokens,
+                    cached_tokens=pass1_usage.cached_prompt_tokens,
                 )
 
-                mist_context = await self._get_or_fetch_mist_context(session_id)
+            if pass1_response is not None and pass1_response.tool_calls:
+                logger.info("[TOOLS] LLM made %d tool calls", len(pass1_response.tool_calls))
 
-                # Capability actions on the model path. Without tiers there is
-                # no decode to run, so the turn is not routed at all.
-                if host is not None and self._capability_tiers is not None:
-                    async for stream_event in self._capability_actions(
-                        host,
-                        session=session,
-                        turn_id=turn_id,
-                        received_at=received_at,
-                        pre=pre,
-                        outcome=actions,
-                    ):
-                        if (
-                            isinstance(stream_event, WSEvent)
-                            and stream_event.payload.get("type") == "tool_call_started"
-                        ):
+                # A held turn may still be cancelled without trace, so it
+                # streams but dispatches nothing until the controller sets
+                # the gate. A cancel here dispatches and records nothing.
+                await scope.dispatch_gate.wait()
+
+                # Execute tool calls
+                tool_results: list[str] = []
+                for tc in pass1_response.tool_calls:
+                    logger.info("[TOOLS] Executing tool: %s", tc.name)
+                    logger.info("[TOOLS]   Args: %s", tc.arguments)
+
+                    # A call the host owns is a capability call; any other
+                    # name goes to the knowledge dispatch, which answers an
+                    # unknown name with its not-found sentinel.
+                    owner = host.owner(tc, session_id) if host is not None else None
+                    # Listed on the scope at dispatch, before the await, so a
+                    # turn cancelled while the tool runs still records it.
+                    scope.tool_dispatched = True
+                    scope.tool_calls.append(
+                        {
+                            "name": tc.name,
+                            "args": tc.arguments,
+                            "kind": "knowledge" if owner is None else "capability",
+                        }
+                    )
+                    call_index = len(scope.tool_calls)
+
+                    # Each tool runs as its own task held by the scope and is
+                    # awaited through `asyncio.shield`: cancelling this stream
+                    # (a barge-in) must not abandon a tool that may already
+                    # have had effects. The controller waits for it with
+                    # `scope.wait_tools` and commits its real result.
+                    if host is None or owner is None:
+                        tool_task = asyncio.create_task(
+                            self._run_dispatched_tool(scope, tc, call_index=call_index)
+                        )
+                    else:
+                        tool_task = asyncio.create_task(
+                            self._run_capability_call(
+                                scope,
+                                host,
+                                tc,
+                                turn_id=turn_id,
+                                utterance=user_message,
+                                call_index=call_index,
+                                received_at=received_at,
+                            )
+                        )
+                    scope.tool_tasks.append(tool_task)
+                    tool_result = await asyncio.shield(tool_task)
+                    tool_results.append(tool_result)
+                    for payload in scope.drain_ws_events():
+                        if payload.get("type") == "tool_call_started":
                             tool_calls_used += 1
-                        yield stream_event
-                    result = actions.result
-                    if result is not None and result.records and not result.also_reply:
-                        # The calls answer the turn: their template is the reply,
-                        # and no main pass runs.
-                        for token in self._template_tokens(
-                            result.reply or "", session_id=session_id, state=state
-                        ):
-                            yield token
-                        pre.answered = True
+                        yield WSEvent(payload=payload)
 
-            if host is not None:
-                # Once per turn, so the router's stickiness ages by turns.
-                host.record_turn(session_id, pre.used)
+                    # Log the result (truncated if too long)
+                    result_preview = (
+                        tool_result[:200] + "..." if len(tool_result) > 200 else tool_result
+                    )
+                    logger.info("[TOOLS]   Result: %s", result_preview)
 
-            if pre.answered:
-                # A command answered from a template: `commit_turn` records it
-                # with no extraction scheduled, because the text is a command
-                # and the reply a template, not knowledge.
-                self._capability_answered_turns.add(scope.turn_index)
-            else:
-                # On a turn whose calls also need an answer, the passes read
-                # the actions block; with no calls the prompt is today's.
-                action_result = actions.result
-                layout = self._build_messages(
-                    session,
-                    max_history,
-                    retrieval_result=retrieval_result,
-                    mist_context=mist_context,
-                    max_output_tokens=self.config.llm.conversation_max_tokens,
-                    pending_user_message=user_message,
-                    interruption_note=scope.request.interruption_note,
-                    scope=scope,
-                    origin=scope.request.origin,
-                    channel=scope.request.channel,
-                    capability_block=(
-                        action_result.block
-                        if action_result is not None and action_result.records
-                        else None
-                    ),
-                )
-                messages = list(layout.messages)
-                scope.context_window = messages
-                scope.retrieval_result = retrieval_result
-                scope.prompt_stats = PromptStats(
-                    prefix_tokens_est=layout.prefix_tokens_est,
-                    history_tokens_est=layout.history_tokens_est,
-                    delta_tokens_est=layout.delta_tokens_est,
-                    prompt_tokens=None,
-                    cached_tokens=None,
-                    prefix_changed=self._note_prefix_change(session_id, layout.prefix_fingerprint),
-                    history_compacted=layout.history_compacted,
-                )
+                # Build assistant message with tool_calls for correlation
+                assistant_msg = {
+                    "role": "assistant",
+                    "content": pass1_response.content or "",
+                    "tool_calls": [tc.to_openai_dict() for tc in pass1_response.tool_calls],
+                }
+                messages.append(assistant_msg)
 
-                # LLM autonomously decides to use tools
-                logger.info(f"Processing message in session {session_id}")
+                for tc, tool_result in zip(pass1_response.tool_calls, tool_results, strict=True):
+                    messages.append({"role": "tool", "content": tool_result, "tool_call_id": tc.id})
 
-                request = self._build_request(
-                    call_site="chat.initial",
+                # Get final response with tool results
+                logger.info("[TOOLS] Generating final response with tool results...")
+                final_request = self._build_request(
+                    call_site="chat.final",
                     session_id=session_id,
                     messages=messages,
-                    tools=self._tool_schemas,
+                    tools=tools,
                     temperature=self.config.llm.conversation_temperature,
                     max_tokens=self.config.llm.conversation_max_tokens,
                     thinking=thinking,
                 )
+                current_pass = 2
                 async with aclosing(
                     self._stream_llm_pass(
-                        request,
+                        final_request,
                         session_id=session_id,
-                        call_site="chat.initial",
-                        pass_num=1,
+                        call_site="chat.final",
+                        pass_num=2,
                         state=state,
                         first_clause_min_chars=first_clause_min_chars,
                     )
-                ) as pass1_events:
-                    async for stream_event in pass1_events:
+                ) as pass2_events:
+                    async for stream_event in pass2_events:
                         yield stream_event
 
-                pass1_response = _pass_response(state, 1)
-                # Pass 1 is the request this layout was built for; pass 2 adds
-                # tool messages, so its counts describe a longer prompt.
-                pass1_usage = state.pass_usage.get(1)
-                if pass1_usage is not None:
-                    scope.prompt_stats = replace(
-                        scope.prompt_stats,
-                        prompt_tokens=pass1_usage.prompt_tokens,
-                        cached_tokens=pass1_usage.cached_prompt_tokens,
-                    )
+                logger.info(
+                    "[TOOLS] Final response: %s...",
+                    (state.pass_text.get(2) or "")[:100],
+                )
 
-                if pass1_response is not None and pass1_response.tool_calls:
-                    logger.info("[TOOLS] LLM made %d tool calls", len(pass1_response.tool_calls))
+            # else: no-tool path -- pass 1 declined to tool-call, its
+            # streamed content (already in state.emitted) is the final
+            # answer. Vault-only auto-inject was already provided in pass
+            # 1's context; graph access is reserved for the tool path that
+            # pass 1 declined to take. Single LLM call — no pass 2.
 
-                    # A held turn may still be cancelled without trace, so it
-                    # streams but dispatches nothing until the controller sets
-                    # the gate. A cancel here dispatches and records nothing.
-                    await scope.dispatch_gate.wait()
-
-                    # Execute tool calls
-                    for tc in pass1_response.tool_calls:
-                        logger.info("[TOOLS] Executing tool: %s", tc.name)
-                        logger.info("[TOOLS]   Args: %s", tc.arguments)
-
-                        # Listed on the scope at dispatch, before the await, so a
-                        # turn cancelled while the tool runs still records it.
-                        scope.tool_dispatched = True
-                        scope.tool_calls.append({"name": tc.name, "args": tc.arguments})
-
-                        # Each tool runs as its own task held by the scope and is
-                        # awaited through `asyncio.shield`: cancelling this stream
-                        # (a barge-in) must not abandon a tool that may already
-                        # have had effects. The controller waits for it with
-                        # `scope.wait_tools` and commits its real result.
-                        tool_task = asyncio.create_task(self._run_dispatched_tool(scope, tc))
-                        scope.tool_tasks.append(tool_task)
-                        tool_result = await asyncio.shield(tool_task)
-                        for payload in scope.drain_ws_events():
-                            if payload.get("type") == "tool_call_started":
-                                tool_calls_used += 1
-                            yield WSEvent(payload=payload)
-
-                        # Log the result (truncated if too long)
-                        result_preview = (
-                            tool_result[:200] + "..." if len(tool_result) > 200 else tool_result
-                        )
-                        logger.info("[TOOLS]   Result: %s", result_preview)
-
-                    # Build assistant message with tool_calls for correlation
-                    assistant_msg = {
-                        "role": "assistant",
-                        "content": pass1_response.content or "",
-                        "tool_calls": [tc.to_openai_dict() for tc in pass1_response.tool_calls],
-                    }
-                    messages.append(assistant_msg)
-
-                    for result in scope.tool_results:
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "content": result["result"],
-                                "tool_call_id": result["tool_call_id"],
-                            }
-                        )
-
-                    # Get final response with tool results
-                    logger.info("[TOOLS] Generating final response with tool results...")
-                    final_request = self._build_request(
-                        call_site="chat.final",
-                        session_id=session_id,
-                        messages=messages,
-                        temperature=self.config.llm.conversation_temperature,
-                        max_tokens=self.config.llm.conversation_max_tokens,
-                        thinking=thinking,
-                    )
-                    current_pass = 2
-                    async with aclosing(
-                        self._stream_llm_pass(
-                            final_request,
-                            session_id=session_id,
-                            call_site="chat.final",
-                            pass_num=2,
-                            state=state,
-                            first_clause_min_chars=first_clause_min_chars,
-                        )
-                    ) as pass2_events:
-                        async for stream_event in pass2_events:
-                            yield stream_event
-
-                    logger.info(
-                        "[TOOLS] Final response: %s...",
-                        (state.pass_text.get(2) or "")[:100],
-                    )
-
-                # else: no-tool path -- pass 1 declined to tool-call, its
-                # streamed content (already in state.emitted) is the final
-                # answer. Vault-only auto-inject was already provided in pass
-                # 1's context; graph access is reserved for the tool path that
-                # pass 1 declined to take. Single LLM call — no pass 2.
-
-                # T3/v2: slop filtering already happened inline, per gated
-                # sentence, inside _stream_llm_pass -- state.emitted IS the
-                # post-filter text. No separate post-filter call here (see the
-                # docstring above for why whole-response regeneration is no
-                # longer available once content has streamed). Recording is
-                # `commit_turn`'s job, after the caller knows what was delivered.
-                #
-                # Each capability notice follows the final text, so the user
-                # hears a pending, failed or undecoded action whatever the
-                # model wrote about it.
-                if action_result is not None:
-                    for notice in action_result.notices:
-                        for token in self._template_tokens(
-                            notice, session_id=session_id, state=state, pass_num=current_pass
-                        ):
-                            yield token
+            # T3/v2: slop filtering already happened inline, per gated
+            # sentence, inside _stream_llm_pass -- state.emitted IS the
+            # post-filter text. No separate post-filter call here (see the
+            # docstring above for why whole-response regeneration is no
+            # longer available once content has streamed). Recording is
+            # `commit_turn`'s job, after the caller knows what was delivered.
 
         except Exception as e:
             # HYDRATION ABORTS; live recovers. Recording an error turn is right
@@ -3104,10 +2998,10 @@ class ConversationHandler:
 
         An `error` outcome records as the error path always has: history,
         and a row without context window, retrieval or tool calls; no
-        extraction. A turn `stream_turn` marked as answered by a
-        capability's template records history, the vault path and a row with
-        `answered_by="capability"`, also without context window, retrieval
-        or tool calls (no model pass ran); no debug turn record and no
+        extraction. A turn whose every tool call was a capability call (at
+        least one), or that `handle_capability_only` marked, records history,
+        the vault path and a row with `answered_by="capability"`, without
+        context window, retrieval or tool calls; no debug turn record and no
         extraction. Every other outcome records as a completed turn does:
         the session's vault path is primed, the row carries the context
         window, retrieval context and tool calls, the debug turn record is
@@ -3137,6 +3031,8 @@ class ConversationHandler:
         # Removed whatever the outcome, so the mark never outlives its turn.
         answered_by_capability = scope.turn_index in self._capability_answered_turns
         self._capability_answered_turns.discard(scope.turn_index)
+        # A streamed turn carries no mark: its tool calls say who answered it.
+        answered_by_capability = answered_by_capability or _only_capability_calls(scope.tool_calls)
         request = scope.request
         session_id = request.session_id
         user_message = request.user_text
@@ -3569,10 +3465,9 @@ class ConversationHandler:
         the caller. Until a host is attached, every turn is today's turn.
 
         Args:
-            host: The capability port every turn asks first.
-            tiers: Serves the action decode from its `interaction` tier, read at each decode.
-                With None there is no decode tier, so only the pre-LLM pass runs and the turn
-                is never routed; a decode asked for anyway raises `CapabilityUnavailableError`.
+            host: The capability port whose tools every turn offers and whose calls it runs.
+            tiers: Kept as `_capability_tiers`; no turn step reads it, since capability
+                calls are tool calls of the main pass.
         """
         self._capability_host = host
         self._capability_tiers = tiers
@@ -3944,7 +3839,8 @@ class ConversationHandler:
                 (`text` when None).
             stt_model: Speech-to-text model for a voice turn.
             tts_model: Text-to-speech model for a spoken reply.
-            answered_by: `"capability"` only for a turn a capability's template
+            answered_by: `"capability"` only for a turn whose every tool call
+                was a capability call, or one `handle_capability_only`
                 answered with no model pass; such a turn stays out of
                 extraction, self-reflection and session notes
                 (`backend.extraction_backlog.eligibility`). The default
@@ -4331,6 +4227,15 @@ class ConversationHandler:
 
         return "\n".join(lines)
 
+    def _turn_tools(self, surface: ToolSurface | None) -> list[dict[str, Any]]:
+        """Return the tool array a turn sends on every pass: knowledge tools, then the surface's.
+
+        With no surface (no host attached) the knowledge tools are the whole array.
+        """
+        if surface is None:
+            return list(self._tool_schemas)
+        return [*self._tool_schemas, *surface.schemas]
+
     def _build_messages(
         self,
         session: ConversationSession,
@@ -4344,7 +4249,7 @@ class ConversationHandler:
         scope: TurnScope | None = None,
         origin: Literal["voice", "text", "system"] = "text",
         channel: Literal["tts", "text"] = "text",
-        capability_block: str | None = None,
+        surface: ToolSurface | None = None,
     ) -> PromptLayout:
         """Compose the turn's prompt in cache-stable order.
 
@@ -4355,14 +4260,12 @@ class ConversationHandler:
           1. Stable prefix: persona block (MistContext, when provided),
              register prompt (when the handler has one), static system
              template (with the capability host's action-honesty sentence
-             when a host is attached), MIST.md conventions, user profile.
+             and the surface's discovery index, when a host is attached),
+             MIST.md conventions, user profile.
           2. History: the window the history strategy selects from the
              session's full history (`stable_window` moves its start only
              in steps), raw user text as stored.
-          3. Capability actions block (when this turn's calls also need an
-             answer), as one system message: it varies per turn, so it opens
-             the tail, ahead of the delta.
-          4. Delta and user text: the interruption note, retrieval context,
+          3. Delta and user text: the interruption note, retrieval context,
              live-data advisory and, on a voice turn on `tts`, the
              spoken-reply register as labelled blocks in the final user
              message ahead of the user's words (`delta_placement`
@@ -4403,11 +4306,11 @@ class ConversationHandler:
                 register and is spoken in full.
             channel: Where the reply goes. A voice turn on `tts` carries the
                 `register` part; on `text` it carries none.
-            capability_block: The actions block of this turn's capability calls
-                (`ActionResult.block`). It is never pruned, so the planner
-                charges it as a fixed segment, and the layout counts it in
-                `delta_tokens_est`; None, the default, leaves the messages as
-                they are without capabilities.
+            surface: The capability tool surface the turn read, so the static
+                template, the planner and the fingerprint see the tools every
+                pass sends. None with a host attached reads the host's surface
+                now (a direct call outside a turn); with no host the tools are
+                the knowledge tools alone.
 
         Returns:
             The `PromptLayout`: the messages plus the prefix fingerprint and
@@ -4419,10 +4322,19 @@ class ConversationHandler:
             static_template = _STATIC_SYSTEM_TEMPLATE_BODY
         else:
             static_template = _STATIC_IDENTITY_HEADER + _STATIC_SYSTEM_TEMPLATE_BODY
-        if self._capability_host is not None:
+        host = self._capability_host
+        if host is not None:
+            if surface is None:
+                surface = host.tool_surface()
             # The action-honesty sentence is the same on every turn, so the
             # static template, and the cached prompt prefix, stay identical.
-            static_template = f"{static_template}\n{self._capability_host.static_sentence()}"
+            static_template = f"{static_template}\n{host.static_sentence()}"
+            # The discovery index changes only when the surface does, which
+            # changes the tool array too, so it sits in the prefix with it.
+            if surface.index:
+                static_template = f"{static_template}\n\n{surface.index}"
+        # The planner charges, and the fingerprint hashes, the array every pass sends.
+        tools = self._turn_tools(surface)
 
         # Always-inject the known user's curated profile (ADR-010). Resolved
         # once here so the same path drives BOTH the dedup below and the
@@ -4504,7 +4416,7 @@ class ConversationHandler:
                 static_text=static_template,
                 retrieval_result=retrieval_result,
                 history=full_history,
-                tools=self._tool_schemas,
+                tools=tools,
                 max_output_tokens=max_output_tokens,
                 # Always-injected blocks below MUST be charged as fixed cost
                 # or they silently eat the 8K quality envelope past the
@@ -4515,7 +4427,6 @@ class ConversationHandler:
                         self._register_prompt,
                         conventions_message,
                         profile_block,
-                        capability_block,
                     )
                     if t is not None
                 ],
@@ -4604,7 +4515,6 @@ class ConversationHandler:
         #   3. MIST.md             (stable across turns; mtime-cached)
         #   3b. User profile       (stable until the profile file changes)
         #   4. History             (append-only between stepped window moves)
-        #   4b. Capability block   (VARIES per turn: this turn's call outcomes)
         #   5. Delta + user text   (VARIES per turn: note, retrieval, advisory)
         # Before the cache-stable layout, retrieval and the advisory sat
         # between the prefix and the history, so a new retrieval block broke
@@ -4646,22 +4556,11 @@ class ConversationHandler:
         # 4. Conversation history (raw, as stored)
         messages.extend(history)
 
-        # 4b. Capability actions block: this turn's call outcomes, already
-        # decided, so the model describes them rather than deciding them. It
-        # varies per turn, so it opens the tail after the history, ahead of
-        # the delta.
-        if capability_block:
-            messages.append({"role": "system", "content": capability_block})
-
         # 5. The delta and the user's words, last.
         messages.extend(final_messages)
 
-        tools_json = json.dumps(self._tool_schemas, sort_keys=True)
+        tools_json = json.dumps(tools, sort_keys=True)
         counter = self._prompt_counter
-        # The actions block sits in the tail with the delta, so it counts there.
-        delta_tokens_est = counter.count(delta_text)
-        if capability_block:
-            delta_tokens_est += counter.count(capability_block)
         return PromptLayout(
             messages=messages,
             prefix_fingerprint=(
@@ -4674,7 +4573,7 @@ class ConversationHandler:
             ),
             prefix_tokens_est=counter.count_messages(prefix_messages) + counter.count(tools_json),
             history_tokens_est=counter.count_messages(history),
-            delta_tokens_est=delta_tokens_est,
+            delta_tokens_est=counter.count(delta_text),
             history_compacted=history_compacted,
         )
 
