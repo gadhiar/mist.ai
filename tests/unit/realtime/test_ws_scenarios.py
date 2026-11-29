@@ -21,8 +21,7 @@ import logging
 import pytest
 
 from backend import server
-from backend.chat.conversation_handler import CapabilityOnlyTurn
-from backend.chat.stream_events import Complete, Token
+from backend.chat.stream_events import Token
 from backend.gpu_yield import MARKER_NAME, YIELDED_MESSAGE, turn_refusal
 from backend.realtime.errors import SpeechEngineError
 from backend.realtime.protocol import Frame, MsgType
@@ -660,15 +659,6 @@ def test_endpoint_wakes_arbitrate_barge_in_and_bound_the_chain(voice_server, cap
             assert_protocol_rules(client)
 
 
-TIMER_REPLY = "Timer set for 10 minutes."
-
-
-def timer_handled() -> CapabilityOnlyTurn:
-    return CapabilityOnlyTurn(
-        handled=True, events=[Token(TIMER_REPLY), Complete(final_response=TIMER_REPLY)]
-    )
-
-
 def since(client: VoiceClient, mark: int, kind: str, **match: object) -> list[dict[str, object]]:
     """`client.of(kind, ...)` among the voice items after the first `mark`."""
     fresh = client.voice[mark:]
@@ -701,7 +691,6 @@ def test_gaming_mode_takes_the_level_off_and_back(voice_server, tmp_path, device
     if not on_cuda:
         stack.torch.cuda.reserved = 0
     responder = stack.responder
-    responder.capability_results.extend([timer_handled(), None] * 2)
     marker = tmp_path / MARKER_NAME
     with (
         voice_server(stack, ops_dir=tmp_path) as srv,
@@ -724,11 +713,11 @@ def test_gaming_mode_takes_the_level_off_and_back(voice_server, tmp_path, device
         else:
             assert (state["active"], state["refused"]) == (True, None)
 
-        # Typed: a command is handled with no model call, anything else gets the envelope.
+        # Typed: with no model a command is refused like anything else, and nothing is streamed.
         active.send({"type": "text", "text": "set a timer for 10 minutes"})
         active.send({"type": "text", "text": "tell me a story"})
-        assert active.of("stream_token")[-1]["token"] == TIMER_REPLY
-        assert active.of("error")[-1] == turn_refusal(YIELDED_MESSAGE)
+        assert active.of("error") == [turn_refusal(YIELDED_MESSAGE)] * 2
+        assert active.of("stream_token") == []
         assert responder.requests == []
 
         if on_cuda:
@@ -736,22 +725,20 @@ def test_gaming_mode_takes_the_level_off_and_back(voice_server, tmp_path, device
             answer = one(active, "voice_state", cause="answer", req=2)
             assert (answer["active"], answer["refused"]) == (False, "power_off")
         else:
-            # Spoken: the command is handled and spoken; the story gets the envelope, spoken.
-            active.say(NAMED, name_at_ms=NAME_AT_MS)
-            assert finish(active)["outcome"] == "completed"
-            assert active.of("stream_token")[-1]["token"] == TIMER_REPLY
-            timer_tag = assert_spoken(active)
-            active.say(NAMED, name_at_ms=NAME_AT_MS)
-            assert finish(active)["outcome"] == "completed"
-            assert active.of("error")[-1] == turn_refusal(YIELDED_MESSAGE)
-            assert active.of("stream_token")[-1]["token"] == YIELDED_MESSAGE
-            assert assert_spoken(active) != timer_tag
+            # Spoken: the command and the story each get the envelope, its text spoken. The
+            # refusal names MIST, so each next name waits out the echo guard.
+            turns = []
+            for _ in spoken:
+                active.say(NAMED, name_at_ms=NAME_AT_MS)
+                assert finish(active)["outcome"] == "completed"
+                assert active.of("error")[-1] == turn_refusal(YIELDED_MESSAGE)
+                assert active.of("stream_token")[-1]["token"] == YIELDED_MESSAGE
+                assert_spoken(active)
+                turns.append(active.of("stream_start")[-1]["turn_id"])
+                active.say([silence(2000)])
+            assert len(set(turns)) == len(spoken)
+            assert [t["token"] for t in active.of("stream_token")] == [YIELDED_MESSAGE] * 2
             assert responder.requests == []
-        assert [call[0] for call in responder.capability_calls] == [
-            "set a timer for 10 minutes",
-            "tell me a story",
-            *spoken,
-        ]
 
         marks = [len(active.voice), len(other.voice)]
         marker.unlink()
