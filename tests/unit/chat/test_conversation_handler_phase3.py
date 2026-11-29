@@ -232,13 +232,13 @@ GOLDEN_GUIDELINES_SECTION = (
     "you don't have, look it up or say plainly that you don't know. Never guess at it.\n"
 )
 
-# The tool rules are the capability goal's text, kept byte-identical to the base
-# (agent/mist-natural-replies/integration at 3d1b930e): `=== TOOL USAGE RULES ===` through the
-# blank line before `=== GUIDELINES ===`, 54 lines.
+# The tool rules govern `query_knowledge_graph` and `query_vault`. They are pinned byte-identical
+# to the text they had before the template was split into three sections: `=== TOOL USAGE
+# RULES ===` through the blank line before `=== GUIDELINES ===`, 54 lines.
 BASE_TOOL_RULES_SHA256 = "d942b7e2f47b3d9eeb07bbb426df186d639f043059ebea291c14a0cd3e9de9ce"
 BASE_TOOL_RULES_LENGTH = 2547
 
-# The phrases read-path T10 forbids: each describes the old push-and-tool-only memory.
+# Statements of the old push-and-tool-only memory, which the new memory section replaces.
 READ_PATH_T10_PHRASES = (
     "Auto-retrieval covers",
     "tool-only access",
