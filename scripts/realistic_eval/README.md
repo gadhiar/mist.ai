@@ -12,8 +12,7 @@ assembled.
 
 ## Layout
 
-Status column: **built** exists now; **planned** is a later task of the same goal; **deferred**
-is dispatched only if an API key is provided.
+Status column: **built** exists now; **deferred** is dispatched only if an API key is provided.
 
 | Path | Task | Status | Role |
 | --- | --- | --- | --- |

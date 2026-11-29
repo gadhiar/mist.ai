@@ -780,6 +780,78 @@ def test_after_an_unjudged_c5_pass_an_unjudged_arm_pass_is_not_credited(chat):
     assert result.gaps["arm_judgment_missing"] == 1
 
 
+def test_a_c0_miss_failing_both_ways_still_requires_the_condition_judgments(chat):
+    chat.grade("F8-g01.r1", E4B, "C0", False).judge("F8-g01.r1", E4B, "C0", ok=False)
+    chat.grade("F8-g01.r1", E4B, "C1", True)
+    result = chat.run()
+    assert "code_context" not in result.labels["F8-g01.r1"].matches
+    assert result.gaps["condition_judgment_missing"] == 1
+
+
+def test_a_c5_miss_failing_both_ways_still_requires_the_arm_judgments(chat):
+    chat.fail_all("F8-g01.r1", arms=False)
+    chat.judge("F8-g01.r1", E4B, "C5", ok=False)
+    chat.grade("F8-g01.r1", "A-12B", "C5", True)
+    result = chat.run()
+    assert _details(result.labels["F8-g01.r1"], "model") == {("no_arm_passed", None, None)}
+    assert result.gaps["arm_judgment_missing"] == 1
+
+
+@pytest.mark.parametrize("subset", [True, False])
+def test_the_subset_arms_need_their_judgment_on_the_subset_only(synthetic_cases, subset):
+    w = World(_cases(synthetic_cases[14:16], subset_groups=("F8-g01",) if subset else ()))
+    w.baseline("F8-g01.r2")
+    w.fail_all("F8-g01.r1", arms=False)
+    w.judge("F8-g01.r1", E4B, "C5", ok=False)
+    w.grade("F8-g01.r1", "A-12B", "C5", False).grade("F8-g01.r1", "A-31B", "C5", True)
+    result = w.run()
+    label = result.labels["F8-g01.r1"]
+    if subset:
+        assert _details(label, "model") == {("no_arm_passed", None, None)}
+        assert result.gaps["arm_judgment_missing"] == 1
+    else:
+        assert _details(label, "model") == {("passed", "A-31B", "C5")}
+        assert "arm_judgment_missing" not in result.gaps
+
+
+def _planner_admits(w: World, case: dict, arm: str, condition: str) -> bool:
+    """Whether the judge planner's judged-miss rules plan this greedy output."""
+    from scripts.realistic_eval import judge
+
+    evidence = judge.Evidence(judge._grade_index(w.grades), judge._judged_index(w.judged))
+    output = judge.Output(case["case_id"], arm, condition, 0, "greedy", "", ())
+    rules = [r for r in judge.TEST_RULES if r.gate == judge.GATE_JUDGED_MISS]
+    return any(judge._rule_admits(rule, output, case, evidence) for rule in rules)
+
+
+def test_the_attribution_requires_exactly_the_judgments_the_planner_plans(synthetic_cases):
+    rng = random.Random(5)
+    w = World(_cases(synthetic_cases, subset_groups=("F1-g01", "F8-g01", "F12-g01", "F14-g01")))
+    gated = [(E4B, c) for c in (*ORACLES, *NULL_CONDITIONS)] + list(attr.ARMS_JUDGED)
+    for case in w.cases:
+        cid = case["case_id"]
+        for arm, condition in [(E4B, "C0"), *gated]:
+            w.grade(cid, arm, condition, rng.random() < 0.5)
+            if JUDGE_DIMS.get(w.kind(cid)) and arm == E4B and condition in ("C0", "C5"):
+                w.judge(cid, arm, condition, ok=rng.random() < 0.5)
+    evidence = attr.Evidence.build(
+        attr._index_grades(w.grades, attr._case_index(w.cases), "graded"),
+        {},
+        attr._index_judged(w.judged)[0],
+    )
+    required = admitted = 0
+    for case in w.cases:
+        subject = attr.Case.of(case)
+        for arm, condition in gated:
+            reads = evidence.mode(subject, arm, condition) == attr.REQUIRED
+            plans = _planner_admits(w, case, arm, condition)
+            assert reads == plans, (case["case_id"], arm, condition)
+            required += reads
+            admitted += plans
+    assert required == admitted > 0
+    assert any(not attr.Case.of(c).subset for c in w.cases)
+
+
 def test_after_a_deterministic_c5_miss_an_unjudged_arm_pass_stands(chat):
     chat.fail_all("F8-g01.r1", arms=False)
     chat.grade("F8-g01.r1", "A-12B", "C5", True)
