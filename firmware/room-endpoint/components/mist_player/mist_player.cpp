@@ -56,6 +56,22 @@ static LedLook look_for(mist_core::LedPattern pattern) {
   return {nullptr, 0.0f, 0.0f, 0.0f, 0.0f};
 }
 
+static const char *state_name(mist_core::MistState state) {
+  switch (state) {
+    case mist_core::MistState::Idle:
+      return "idle";
+    case mist_core::MistState::Attend:
+      return "attend";
+    case mist_core::MistState::Listen:
+      return "listen";
+    case mist_core::MistState::Think:
+      return "think";
+    case mist_core::MistState::Speak:
+      return "speak";
+  }
+  return "unknown";
+}
+
 static const char *action_name(mist_core::ButtonAction action) {
   switch (action) {
     case mist_core::ButtonAction::None:
@@ -163,6 +179,14 @@ void MistPlayer::loop() {
     this->overflow_samples_ = 0;
   }
 
+  // The ring's own bound: a state MIST never ends falls back to idle (`UiState::expire`).
+  const mist_core::MistState shown = this->ui_.state();
+  if (this->ui_.expire(now, this->queue_.playing())) {
+    ESP_LOGW(TAG, "LED ring: %s expired %u ms after the last state_cycle; showing idle", state_name(shown),
+             (unsigned) (now - this->ui_.state_at_ms()));
+    this->refresh_ui_(false);
+  }
+
   this->send_report_(this->queue_.poll(now));
 }
 
@@ -171,9 +195,12 @@ void MistPlayer::dump_config() {
                 "MIST player:\n"
                 "  Volume: %.2f (speaker level %.3f), ring floor %.2f\n"
                 "  Reply FIFO: %u samples in PSRAM, lead %u ms\n"
+                "  LED ring bounds: listen %u ms, think %u ms, silent speak %u ms\n"
                 "  Mute switch: %s",
                 this->ui_.volume(), this->ui_.speaker_level(), this->ui_.ring_floor(), (unsigned) kFifoSamples,
-                (unsigned) kLeadMs, YESNO(this->mute_switch_ != nullptr));
+                (unsigned) kLeadMs, (unsigned) (this->uplink_cap_ms_ + mist_core::UiState::kClosedGraceMs),
+                (unsigned) mist_core::UiState::kThinkBoundMs, (unsigned) mist_core::UiState::kSpeakSilentBoundMs,
+                YESNO(this->mute_switch_ != nullptr));
 }
 
 // -- Level, models and LEDs --------------------------------------------------------------------
@@ -306,8 +333,21 @@ void MistPlayer::on_link_message(const mist_core::Inbound &message, const mist_c
       this->queue_.set_params(message.voice_state.playback);
       break;
     case mist_core::InboundType::StateCycle:
-      this->ui_.set_state(message.state_cycle.state);
+      this->ui_.set_state_at(message.state_cycle.state, millis());
       this->refresh_ui_(false);
+      break;
+    case mist_core::InboundType::VoiceDecision:
+      // The decisions on which the uplink closes (`Uplink::on_voice_decision`): after them the
+      // device streams nothing, so a `listen` they leave up ends after `kClosedGraceMs`.
+      switch (message.decision.kind) {
+        case mist_core::DecisionKind::Dropped:
+        case mist_core::DecisionKind::WakeRejected:
+        case mist_core::DecisionKind::WakeLost:
+          this->ui_.note_uplink_closed(millis());
+          break;
+        default:
+          break;
+      }
       break;
     case mist_core::InboundType::StreamStart:
       this->start_turn_(message.stream_start);

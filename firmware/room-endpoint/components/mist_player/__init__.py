@@ -6,7 +6,9 @@ The player is a `mist_link` listener: it plays the `0x01` audio of the turn `str
 through `speaker` (the reply resampler), ducks `ducking_speaker` (the reply's mixer input), and
 sets the output level only through `volume_speaker`'s `set_volume` (the I2S speaker, which hands
 it to the DAC). The name and stop models, the LED ring and the level follow `mist_core`'s
-`UiState`; `ring_volume_floor` is the quietest a ring plays. The inputs are wired in
+`UiState`; `ring_volume_floor` is the quietest a ring plays. `uplink_cap_ms` is the uplink's
+cap, the same setting `mist_prewake` takes: no listen is real past it, so the ring's `listen`
+and `attend` fall back to idle 2 s after it with no word from MIST. The inputs are wired in
 `packages/controls.yaml`, and the boot level in `packages/player.yaml`.
 """
 
@@ -30,6 +32,7 @@ CONF_STOP_MODEL = "stop_model"
 CONF_MUTE_SWITCH = "mute_switch"
 CONF_LEDS = "leds"
 CONF_RING_VOLUME_FLOOR = "ring_volume_floor"
+CONF_UPLINK_CAP_MS = "uplink_cap_ms"
 
 mist_player_ns = cg.esphome_ns.namespace("mist_player")
 MistPlayer = mist_player_ns.class_("MistPlayer", cg.Component)
@@ -46,6 +49,7 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_MUTE_SWITCH): cv.use_id(binary_sensor.BinarySensor),
         cv.Required(CONF_LEDS): cv.use_id(light.LightState),
         cv.Optional(CONF_RING_VOLUME_FLOOR, default=0.6): cv.float_range(min=0.0, max=1.0),
+        cv.Optional(CONF_UPLINK_CAP_MS, default=30000): cv.int_range(min=1000, max=600000),
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -65,3 +69,4 @@ async def to_code(config: dict) -> None:
         cg.add(var.set_mute_switch(await cg.get_variable(config[CONF_MUTE_SWITCH])))
     cg.add(var.set_leds(await cg.get_variable(config[CONF_LEDS])))
     cg.add(var.set_ring_floor(config[CONF_RING_VOLUME_FLOOR]))
+    cg.add(var.set_uplink_cap_ms(config[CONF_UPLINK_CAP_MS]))

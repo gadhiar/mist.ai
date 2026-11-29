@@ -574,6 +574,8 @@ def test_player_feeds_the_reply_resampler_and_ducks_its_mixer_input() -> None:
     assert config["mute_switch"] == "hardware_mute_switch"
     assert config["leds"] == "mist_leds"
     assert config["ring_volume_floor"] == "${ring_volume_floor}"
+    # The ring's listen bound is the uplink's cap plus a grace, so both read the same setting.
+    assert config["uplink_cap_ms"] == "${uplink_cap_ms}"
     speakers = {spk["id"]: spk for spk in load(PACKAGES / "device.yaml")["speaker"]}
     assert speakers["reply_resampling_speaker"]["output_speaker"] == "reply_mixing_input"
     assert speakers["i2s_audio_speaker"]["audio_dac"] == "aic3204_dac"

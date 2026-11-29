@@ -250,6 +250,22 @@ except a ring at 100%.
 | 7 | `Speak` | two light blue arms turn anticlockwise | she is speaking |
 | 8 | `Idle` | off | connected and idle |
 
+The ring falls back to idle on its own when MIST goes quiet, whatever the server or the link does
+(`UiState::expire`, called on every pass of the player's loop; constants in
+`components/mist_core/ui_state.h`):
+
+- `Attend` or `Listen`: `uplink_cap_ms` plus 2 s (32 s with `room.yaml`'s 30 s cap) after the
+  last `state_cycle`, since the device streams nothing past its uplink's cap; or 2 s after a
+  `voice_decision` `dropped`, `wake_rejected` or `wake_lost`, on which the uplink closes, unless
+  a `state_cycle` arrives first.
+- `Think`: 60 s after the last `state_cycle`.
+- `Speak`: 20 s with no `state_cycle` and no reply playing, so a reply that plays for minutes
+  keeps it and 20 s of silence after it ends it.
+
+The state under the mute switch or a ring falls back too, so turning mute off never brings back a
+stale state. Each fallback logs one warning (`LED ring: <state> expired <n> ms after the last
+state_cycle; showing idle`). A new `state_cycle` restarts the clock.
+
 ### The controls
 
 Wired in `packages/controls.yaml`; what each does is `UiState` (`components/mist_core/ui_state.h`
@@ -334,9 +350,9 @@ the container only when built from the private YAML with `--config`.
 The uplink closes on the first of these, checked against the realtime controller in this tree:
 
 - `state_cycle` `speak` or `idle` after the wake: the controller sends `state_cycle speak` before
-  a reply stretch's first `0x01` (`backend/realtime/turn.py:1384-1392`), and `state_cycle idle`
-  when a turn completes (`_complete`, `turn.py:3277`), when an interrupted or superseded turn
-  ends (`_cut`, `turn.py:3488`);
+  a reply stretch's first `0x01` (`backend/realtime/turn.py:1405-1409`), and `state_cycle idle`
+  when a turn completes (`_complete`, `turn.py:3392`), when an interrupted or superseded turn
+  ends (`_cut`, `turn.py:3632`);
 - `voice_decision` `dropped` (`backend/realtime/protocol.py:948-973`, which closes the utterance
   it names, reason `muted` included), `wake_lost` (`protocol.py:1021-1034`, the same) or
   `wake_rejected` (`protocol.py:1037-1051`);
