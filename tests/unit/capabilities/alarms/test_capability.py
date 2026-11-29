@@ -389,6 +389,18 @@ class TestContracts:
         set_args = _spec(rig.alarms, "alarms.set").args_model.model_validate({"time": "7"})
         assert rig.alarms.escalate("alarms.set", set_args) is False
 
+    @pytest.mark.parametrize("source", ["model", "fastpath"])
+    @pytest.mark.asyncio
+    async def test_the_policy_still_confirms_cancelling_every_alarm(self, rig, source):
+        spec = _spec(rig.alarms, "alarms.cancel")
+        policy = PolicyTable.from_specs(rig.alarms.tools(), None)
+        ctx = _ctx(rig.clock, source)
+
+        every = policy.decide(spec, spec.args_model.model_validate({"all": True}), ctx, rig.alarms)
+        one = policy.decide(spec, spec.args_model.model_validate({"time": "7"}), ctx, rig.alarms)
+
+        assert (every, one) == ("confirm", "allow")
+
 
 # -- Tool text ---------------------------------------------------------------------------------
 

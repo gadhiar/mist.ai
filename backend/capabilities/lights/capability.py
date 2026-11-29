@@ -252,8 +252,9 @@ class LightsProvider(Protocol):
 class LightsCapability(Capability):
     """Switches, dims and reports lights through a `LightsProvider`.
 
-    No `is_explicit` hook exists: under the default policy every lights call the model chooses
-    is confirmed, and only the anchored fast-path grammar runs one directly.
+    Power and adjust run without confirmation by default, whether the model or the fast path
+    chose them: a light change is cheap to undo, and asking first made every request take two
+    turns. A policy override can still set either tool to confirm.
     """
 
     name = "lights"
@@ -294,7 +295,7 @@ class LightsCapability(Capability):
                 description="Turn lights on or off.",
                 args_model=PowerArgs,
                 risk="physical",
-                default_policy="confirm_inferred",
+                default_policy="allow",
                 summarize=self._summarize_power,
                 ack="Switching the lights.",
                 view="lights",
@@ -304,7 +305,7 @@ class LightsCapability(Capability):
                 description="Change the brightness, color or color temperature of lights.",
                 args_model=AdjustArgs,
                 risk="physical",
-                default_policy="confirm_inferred",
+                default_policy="allow",
                 summarize=self._summarize_adjust,
                 ack="Adjusting the lights.",
                 view="lights",

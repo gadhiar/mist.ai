@@ -33,6 +33,7 @@ from backend.capabilities.lights.home_assistant import (
     live_context_reader,
 )
 from backend.capabilities.mcp.connection import BackoffPolicy, McpConnection
+from backend.capabilities.policy import PolicyTable
 from backend.capabilities.replies import is_brief_sentence, ok_summary, render_read
 from backend.capabilities.router import RouterConfig, ToolRouter, count_catalog_tokens
 from backend.capabilities.schema import (
@@ -215,12 +216,33 @@ class TestTools:
     def test_three_tools_with_their_risk_and_policy(self):
         specs = {spec.name: spec for spec in _capability().tools()}
         assert list(specs) == [POWER, ADJUST, STATUS]
-        assert (specs[POWER].risk, specs[POWER].default_policy) == ("physical", "confirm_inferred")
-        assert (specs[ADJUST].risk, specs[ADJUST].default_policy) == (
-            "physical",
-            "confirm_inferred",
-        )
+        assert (specs[POWER].risk, specs[POWER].default_policy) == ("physical", "allow")
+        assert (specs[ADJUST].risk, specs[ADJUST].default_policy) == ("physical", "allow")
         assert (specs[STATUS].risk, specs[STATUS].default_policy) == ("read", "allow")
+
+    @pytest.mark.parametrize(
+        ("tool", "args"),
+        [(POWER, {"target": "kitchen", "on": True}), (ADJUST, {"brightness_pct": 30})],
+    )
+    @pytest.mark.parametrize("source", ["model", "fastpath"])
+    def test_a_change_runs_without_confirmation_from_either_source(self, tool, args, source):
+        capability = _capability()
+        spec = _spec(capability, tool)
+        ctx = InvocationContext(
+            session_id="s1",
+            turn_id="t1",
+            utterance="",
+            tool_call_id="c1",
+            source=source,
+            now=DEFAULT_START,
+            endpoint=None,
+        )
+
+        decision = PolicyTable.from_specs(capability.tools(), None).decide(
+            spec, spec.args_model.model_validate(args), ctx, capability
+        )
+
+        assert decision == "allow"
 
     def test_every_tool_sets_a_short_ack_and_the_lights_view(self):
         for spec in _capability().tools():

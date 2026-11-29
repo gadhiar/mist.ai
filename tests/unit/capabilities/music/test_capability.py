@@ -38,6 +38,7 @@ from backend.capabilities.music.token_store import (
     SpotifyToken,
     SpotifyTokenStore,
 )
+from backend.capabilities.policy import PolicyTable
 from backend.capabilities.replies import is_brief_sentence
 from backend.capabilities.router import RouterConfig, ToolRouter, count_catalog_tokens
 from backend.capabilities.schema import to_args_schema, to_catalog_line, to_function_schema
@@ -232,10 +233,31 @@ class TestTools:
     def test_four_tools_with_the_contract_risk_and_policy(self, tmp_path: Path) -> None:
         specs = {spec.name: spec for spec in _rig(tmp_path).capability.tools()}
         assert list(specs) == [PLAY, CONTROL, VOLUME, NOW_PLAYING]
-        assert (specs[PLAY].risk, specs[PLAY].default_policy) == ("physical", "confirm_inferred")
+        assert (specs[PLAY].risk, specs[PLAY].default_policy) == ("physical", "allow")
         assert (specs[CONTROL].risk, specs[CONTROL].default_policy) == ("reversible", "allow")
         assert (specs[VOLUME].risk, specs[VOLUME].default_policy) == ("reversible", "allow")
         assert (specs[NOW_PLAYING].risk, specs[NOW_PLAYING].default_policy) == ("read", "allow")
+
+    @pytest.mark.parametrize("source", ["model", "fastpath"])
+    def test_play_runs_without_confirmation_from_either_source(
+        self, tmp_path: Path, source: str
+    ) -> None:
+        capability = _rig(tmp_path).capability
+        spec = _spec(capability, PLAY)
+        ctx = InvocationContext(
+            session_id="s1",
+            turn_id="t1",
+            utterance="",
+            tool_call_id="c1",
+            source=source,  # type: ignore[arg-type]
+            now=DEFAULT_START,
+        )
+
+        decision = PolicyTable.from_specs(capability.tools(), None).decide(
+            spec, spec.args_model.model_validate({"query": "jazz"}), ctx, capability
+        )
+
+        assert decision == "allow"
 
     def test_every_tool_sets_a_short_ack_and_the_music_view(self, tmp_path: Path) -> None:
         for spec in _rig(tmp_path).capability.tools():

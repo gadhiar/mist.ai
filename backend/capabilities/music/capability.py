@@ -171,8 +171,9 @@ class _NoFallbackDeviceError(SpotifyApiError):
 class MusicCapability(Capability):
     """Plays, controls and reports Spotify playback through `SpotifyApi`.
 
-    No `is_explicit` hook exists: under the default policy a model-chosen `music.play` is
-    confirmed, and only the anchored fast-path grammar runs one directly.
+    `music.play` runs without confirmation by default, whether the model or the fast path chose
+    it: starting playback is cheap to undo, and asking first made every request take two turns.
+    A policy override can still set it to confirm.
     """
 
     name = "music"
@@ -211,7 +212,7 @@ class MusicCapability(Capability):
                 ),
                 args_model=PlayArgs,
                 risk="physical",
-                default_policy="confirm_inferred",
+                default_policy="allow",
                 summarize=_summarize_play,
                 ack="Finding that on Spotify.",
                 view="music",
