@@ -69,6 +69,11 @@ services:
       - MIST_EXTRACTION_SERVICE_URL=http://mist-extraction:8090
       - MIST_HEALTH_BACKLOG_MAX_AGE_S=${MIST_HEALTH_BACKLOG_MAX_AGE_S:-86400}
       - MIST_EXTRACTION_REQUEST_TIMEOUT_S=1800
+      # The memory read path: its index sits with the other stores, and its reranker on the
+      # GPU, released while a game holds it. Interpolated, so a daily.env line can move the
+      # reranker to the CPU.
+      - MIST_MEMORY_INDEX_PATH=/app/data/memory_index.db
+      - MIST_MEMORY_RERANK_DEVICE=${MIST_MEMORY_RERANK_DEVICE:-cuda}
     volumes:
       - ${MIST_DAILY_ROOT}/state:/app/data
       - ${MIST_DAILY_ROOT}/logs:/app/logs

@@ -93,6 +93,8 @@ before anything starts.
 | `MIST_EXTRACTION_SERVICE_URL` | none: compose sets it on `mist-backend`, so a `daily.env` line is ignored | no | `http://mist-extraction:8090` |
 | `MIST_HEALTH_BACKLOG_MAX_AGE_S` | compose: the backend's overdue age for the extraction backlog | no | `86400` |
 | `MIST_TIMEZONE` | the backend through `env_file`; alarms, timers and the clock need it | no | UTC; alarms, timers and clock unavailable |
+| `MIST_MEMORY_ENABLED` | the backend through `env_file`: the memory read path; `false` is the rollback | no | `true` |
+| `MIST_MEMORY_RERANK_DEVICE` | compose: the memory reranker's device; `cpu` is the fallback | no | `cuda` |
 | `MIST_VOICE_STT_CHAIN` | the backend through `env_file`: speech-to-text engines in order | no | code default; `off` turns the slot off |
 | `MIST_VOICE_TTS_CHAIN` | the backend through `env_file`: spoken-reply engines in order | no | code default; `off` turns the slot off |
 | `MIST_VOICE_TTS_VOICE` | the backend through `env_file`: voice identity under `voices/` | no | none |
@@ -678,6 +680,28 @@ id, beside the wake model it was trained against. The backend checks both files'
 the installed wake model is the one the verifier's manifest names; any failed check leaves the
 verifier off, and then no wake is accepted. The verifier is for personal use only, as the wake
 model is: it is never committed, published or shared.
+
+---
+
+## Memory
+
+The memory read path (ADR-043) fetches what MIST remembers for each turn: graph facts from a
+memory index, and vault notes. Its parts:
+
+- The index lives at `/app/data/memory_index.db`, beside the other stores, by literal. The first
+  start builds it from the graph in the background, which takes a while on a large graph; until
+  it holds the graph's facts, turns are served from what it has, and later starts only refresh
+  it.
+- The reranker, a small cross-encoder (`ms-marco-MiniLM-L-6-v2`, baked into the image), runs on
+  the GPU: `MIST_MEMORY_RERANK_DEVICE` is `cuda` by default. It loads after startup on a
+  thread of its own, and gaming mode releases it with the speech engines and loads it again at
+  the resume. Until it is loaded, turns keep the fetch's pool order.
+- If its GPU load keeps failing (each failure logs one ERROR naming the variable), set
+  `MIST_MEMORY_RERANK_DEVICE=cpu` in `daily.env`: the CPU is the fallback, with a slower rerank.
+- `MIST_TIMEZONE` must be set: memory reads "yesterday" and "last night" in it, and UTC
+  otherwise.
+- `MIST_MEMORY_ENABLED=false` in `daily.env` is the rollback: the read path is not built, and
+  turns get the vault-only recall they had before it.
 
 ---
 
