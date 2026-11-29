@@ -8,6 +8,11 @@ confirmation is stored as a proposal, the turn ends, and a later utterance or an
 `action_decision` message resolves it. A spoken "yes" and a button press can race on the main
 loop, so `ProposalStore.pop` is synchronous: whichever runs first takes the proposal, and the
 other finds nothing to run.
+
+On the native tool-call path the model answers for the user: `ConfirmationCapability` offers
+`confirmation.decide`, and its turn context shows the waiting question in ACTIVE NOW. The host
+resolves that call over the same store, so a spoken yes, a button press and the tool call
+still take a proposal at most once between them.
 """
 
 from __future__ import annotations
@@ -19,14 +24,22 @@ from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Literal, Protocol
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 from backend.errors import CapabilityInvocationError
 
 from .clock import Clock
-from .contracts import RiskClass
+from .contracts import (
+    Capability,
+    CapabilityStatus,
+    InvocationContext,
+    RiskClass,
+    RoutingHints,
+    ToolOutcome,
+    ToolSpec,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -279,6 +292,19 @@ class ProposalStore:
             raise CapabilityInvocationError(f"proposal {proposal_id} has expired")
         return None
 
+    def live(self, session_id: str) -> Proposal | None:
+        """Return the session's live proposal without taking it.
+
+        A proposal past its deadline reads as None here but is left for the timer or the next
+        `pop` to expire, so reading never announces anything. None once the store is closed.
+        """
+        if self._closed:
+            return None
+        live = self._live.get(session_id)
+        if live is None or self._clock.now() >= live.expires_at:
+            return None
+        return live
+
     async def close(self) -> None:
         """Drop every live proposal and wait for every expiry timer to end.
 
@@ -339,3 +365,83 @@ class ProposalStore:
                 "proposal expiry callback failed",
                 exc_info=(type(error), error, error.__traceback__),
             )
+
+
+CONFIRMATION = "confirmation"
+CONFIRM_TOOL = "confirmation.decide"
+NOTHING_WAITING_SUMMARY = "Nothing is waiting for a yes or no, so nothing was done."
+DECLINED_SUMMARY = "The user said no, so nothing was done."
+
+
+class ConfirmArgs(BaseModel):
+    """The user's answer; strict, so "yes", 1 or a missing value cannot pass for a boolean."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    approve: bool = Field(
+        description="True when the user said yes to the waiting question, false when no."
+    )
+
+
+class _LiveProposals(Protocol):
+    def live(self, session_id: str) -> Proposal | None: ...
+
+
+class ConfirmationCapability(Capability):
+    """Offers `confirmation.decide` and shows the waiting question in ACTIVE NOW.
+
+    The host answers the call itself, over the proposal store, so `invoke` is never reached:
+    the store, not this class, is what makes a proposal run at most once. Being a capability
+    lets the catalog pin the tool and `lookup` name its owner like any other tool.
+    """
+
+    name = CONFIRMATION
+    description = "Records the user's yes or no to a question MIST asked."
+
+    def __init__(self, proposals: _LiveProposals, clock: Clock) -> None:
+        self._proposals = proposals
+        self._clock = clock
+        self._spec = ToolSpec(
+            name=CONFIRM_TOOL,
+            description=(
+                "Record the user's yes or no to the question MIST is waiting on, which ACTIVE "
+                "NOW shows. Only when ACTIVE NOW shows a waiting question."
+            ),
+            args_model=ConfirmArgs,
+            risk="read",
+            default_policy="allow",
+            summarize=_summarize_answer,
+            pinned=True,
+        )
+
+    def tools(self) -> Sequence[ToolSpec]:
+        return (self._spec,)
+
+    def routing_hints(self) -> RoutingHints:
+        # The old router path resolves a yes or no before routing, so it never routes here.
+        return RoutingHints(keywords=())
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+    def status(self) -> CapabilityStatus:
+        return CapabilityStatus(
+            name=CONFIRMATION, state="available", reason=None, checked_at=self._clock.now()
+        )
+
+    async def invoke(self, tool: str, args: BaseModel, ctx: InvocationContext) -> ToolOutcome:
+        raise CapabilityInvocationError(f"{CONFIRM_TOOL} is answered by the capability host")
+
+    def turn_context(self, session_id: str) -> tuple[str, ...]:
+        live = self._proposals.live(session_id)
+        if live is None:
+            return ()
+        return (f"MIST asked: {live.summary}. Waiting for the user's yes or no ({CONFIRM_TOOL}).",)
+
+
+def _summarize_answer(args: BaseModel) -> str:
+    approved = isinstance(args, ConfirmArgs) and args.approve
+    return "the user said yes" if approved else "the user said no"

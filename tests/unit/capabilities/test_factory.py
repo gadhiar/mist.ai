@@ -735,6 +735,22 @@ class TestAssembly:
         assert kwargs["secrets"] is rig.registry
         assert kwargs["alarm_control"] is None
 
+    def test_the_host_gets_the_resident_budget_and_the_embedder(
+        self, enabled, build, monkeypatch, tmp_path
+    ):
+        hosts = _recording(monkeypatch, "CapabilityHost")
+        env = {"MIST_CAPABILITIES": "clock", "MIST_CAPABILITY_RESIDENT_TOKEN_BUDGET": "3100"}
+
+        result, _ = build(env)
+
+        (_, kwargs, _) = hosts[0]
+        assert kwargs["settings"].resident_token_budget == 3100
+        assert kwargs["embedder"] is None
+        assert [schema["function"]["name"] for schema in result.host.tool_surface().schemas] == [
+            "clock.now",
+            "confirmation.decide",
+        ]
+
     def test_the_build_lists_the_hosts_capabilities_in_order(self, enabled, build, monkeypatch):
         hosts = _recording(monkeypatch, "CapabilityHost")
 

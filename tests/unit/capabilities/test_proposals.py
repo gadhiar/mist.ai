@@ -229,6 +229,44 @@ class TestPut:
         assert store.pop("s2", None) == second
 
 
+class TestLive:
+    @pytest.mark.asyncio
+    async def test_returns_the_live_proposal_without_taking_it(self):
+        store = _store(FakeClock())
+        proposal = store.put("s1", [LIGHTS_OFF])
+
+        assert store.live("s1") == proposal
+        assert store.live("s1") == proposal
+        assert store.pop("s1", None) == proposal
+
+    @pytest.mark.asyncio
+    async def test_none_for_a_session_with_nothing_live(self):
+        store = _store(FakeClock())
+        store.put("s1", [LIGHTS_OFF])
+
+        assert store.live("s2") is None
+
+    @pytest.mark.asyncio
+    async def test_none_past_the_deadline_with_no_expiry_announced(self):
+        clock = FakeClock()
+        expiries = _Expiries()
+        store = _store(clock, expiries)
+        store.put("s1", [LIGHTS_OFF])
+        # Move time without waking the timer task, as a busy loop might.
+        clock._now = clock.now() + timedelta(seconds=TTL_S)
+
+        assert store.live("s1") is None
+        assert expiries.proposals == []
+
+    @pytest.mark.asyncio
+    async def test_none_once_closed(self):
+        store = _store(FakeClock())
+        store.put("s1", [LIGHTS_OFF])
+        await store.close()
+
+        assert store.live("s1") is None
+
+
 class TestPop:
     @pytest.mark.asyncio
     async def test_pop_returns_the_proposal_once_then_none(self):

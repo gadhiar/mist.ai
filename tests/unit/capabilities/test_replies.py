@@ -231,7 +231,7 @@ class TestActionsBlock:
         lines = block.splitlines()[1:]
         assert [line.split(" ")[1] for line in lines] == ["clock.now", "lights.power", "music.play"]
         assert '"data":{"iso":"2026-01-08T19:42:00"}' in lines[0]
-        assert '"note":"not run' in lines[1]
+        assert '"note":"not done' in lines[1]
 
     def test_no_records_gives_an_empty_block(self):
         assert actions_block([]) == ""

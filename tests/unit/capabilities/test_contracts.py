@@ -21,11 +21,13 @@ from backend.capabilities.contracts import (
     ActionResult,
     Capability,
     CapabilityStatus,
+    DecisionResult,
     DecodeReply,
     FastIntent,
     InvocationContext,
     PreTurnResolution,
     RoutingHints,
+    ToolCallResult,
     ToolOutcome,
     ToolSpec,
 )
@@ -154,7 +156,9 @@ class TestToolOutcomeJson:
         payload = json.loads(outcome.to_llm_json())
 
         assert payload["proposal_id"] == "p1"
-        assert "not run" in payload["note"]
+        assert payload["note"] == (
+            "not done: nothing has changed; it runs only if the user says yes"
+        )
 
     def test_reason_and_data_are_included_when_set(self):
         outcome = ToolOutcome(
@@ -486,3 +490,41 @@ class TestToolSpecPinned:
 
     def test_pinned_can_be_set(self):
         assert dataclasses.replace(make_tool_spec("x.do"), pinned=True).pinned is True
+
+
+class TestToolCallPort:
+    """The types of the host's tool-call port, which the chat turn calls per tool call."""
+
+    def test_invocation_context_call_index_defaults_to_none(self):
+        assert _context().call_index is None
+
+    def test_invocation_context_carries_a_call_index(self):
+        assert dataclasses.replace(_context(), call_index=3).call_index == 3
+
+    def test_tool_call_result_is_frozen_and_slotted(self):
+        result = ToolCallResult(content="{}", records=(), events=())
+
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            result.content = "x"  # type: ignore[misc]
+        assert not hasattr(result, "__dict__")
+        assert [field.name for field in dataclasses.fields(result)] == [
+            "content",
+            "records",
+            "events",
+        ]
+
+    def test_decision_result_carries_the_four_fields_the_handler_reads(self):
+        result = DecisionResult(handled=True, records=(), reply="Okay.", events=())
+
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            result.handled = False  # type: ignore[misc]
+        assert not hasattr(result, "__dict__")
+        assert [field.name for field in dataclasses.fields(result)] == [
+            "handled",
+            "records",
+            "reply",
+            "events",
+        ]
+
+    def test_a_capability_has_no_turn_context_by_default(self):
+        assert FakeCapability("lights").turn_context("s1") == ()

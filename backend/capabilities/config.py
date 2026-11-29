@@ -29,6 +29,15 @@ _FALSE_WORDS = frozenset({"0", "false", "no", "off"})
 RING_TIMEOUT_MAX_S = 3600.0
 PROPOSAL_TTL_MAX_S = 600.0
 
+RESIDENT_TOKEN_BUDGET_DEFAULT = 2400
+"""Tokens of capability tool schemas the main pass carries before tools go behind discovery.
+
+Every production tool fits under it with room for longer descriptions, and it stays under the
+2732 tokens of the H1 probe's 40-tool arm, whose indirect selection and false calls were worse
+than the 13-tool arm's.
+`tests/unit/capabilities/test_resident_budget.py` fails when a tool no longer fits.
+"""
+
 
 @dataclass(frozen=True, slots=True)
 class RouterSettings:
@@ -88,6 +97,7 @@ class CapabilitiesConfig:
     tool_timeout_s: float
     proposal_ttl_s: float
     tool_token_budget: int
+    resident_token_budget: int
     fast_path: bool
     decode_timeout_s: float
     wake_words: tuple[str, ...]
@@ -140,6 +150,12 @@ def load_capabilities_config(env: Mapping[str, str]) -> CapabilitiesConfig:
             env, "MIST_CAPABILITY_PROPOSAL_TTL_S", default=60.0, high=PROPOSAL_TTL_MAX_S
         ),
         tool_token_budget=_int(env, "MIST_CAPABILITY_TOOL_TOKEN_BUDGET", default=1200, low=1),
+        resident_token_budget=_int(
+            env,
+            "MIST_CAPABILITY_RESIDENT_TOKEN_BUDGET",
+            default=RESIDENT_TOKEN_BUDGET_DEFAULT,
+            low=1,
+        ),
         fast_path=_bool(env, "MIST_CAPABILITY_FAST_PATH", default=True),
         decode_timeout_s=_seconds(env, "MIST_CAPABILITY_DECODE_TIMEOUT_S", default=10.0),
         wake_words=_list(
