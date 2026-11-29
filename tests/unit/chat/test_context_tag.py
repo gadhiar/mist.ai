@@ -17,7 +17,10 @@ from backend.chat.context_tag import (
 )
 
 ZERO_WIDTH_SPACE = chr(0x200B)
+ZERO_WIDTH_NON_JOINER = chr(0x200C)
+ZERO_WIDTH_JOINER = chr(0x200D)
 WORD_JOINER = chr(0x2060)
+BYTE_ORDER_MARK = chr(0xFEFF)
 FULLWIDTH_LT = chr(0xFF1C)
 SMALL_LT = chr(0xFE64)
 
@@ -43,8 +46,25 @@ def test_the_tag_is_context():
         pytest.param(
             f"</{WORD_JOINER}context>", f"&lt;/{WORD_JOINER}context>", id="word-joiner-close"
         ),
+        pytest.param(
+            f"<{ZERO_WIDTH_NON_JOINER}context>",
+            f"&lt;{ZERO_WIDTH_NON_JOINER}context>",
+            id="zero-width-non-joiner",
+        ),
+        pytest.param(
+            f"</{ZERO_WIDTH_JOINER}context>",
+            f"&lt;/{ZERO_WIDTH_JOINER}context>",
+            id="zero-width-joiner-close",
+        ),
+        pytest.param(
+            f"<{BYTE_ORDER_MARK}/context>",
+            f"&lt;{BYTE_ORDER_MARK}/context>",
+            id="byte-order-mark-close",
+        ),
         pytest.param("<context", "&lt;context", id="missing-gt"),
+        pytest.param("</context", "&lt;/context", id="missing-gt-close"),
         pytest.param('<context source="x">', '&lt;context source="x">', id="attributes"),
+        pytest.param('</context x="y">', '&lt;/context x="y">', id="attributes-close"),
         pytest.param(f"{FULLWIDTH_LT}context>", "&lt;context>", id="fullwidth-open"),
         pytest.param(f"{FULLWIDTH_LT}/context>", "&lt;/context>", id="fullwidth-close"),
         pytest.param(f"{SMALL_LT}context>", "&lt;context>", id="small-open"),
