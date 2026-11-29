@@ -24,7 +24,7 @@ from backend.request_context import current_request_id
 if TYPE_CHECKING:
     from backend.chat.conversation_handler import CapabilityOnlyTurn
 
-FALLBACK_SYSTEM_PROMPT = """You are M.I.S.T, a helpful voice assistant and friend to your creator, Raj Gadhia.
+FALLBACK_SYSTEM_PROMPT = """You are M.I.S.T, a helpful voice assistant and friend to your creator.
 
 Response Guidelines:
 - For simple questions or greetings: 1-3 sentences (brief and direct)
