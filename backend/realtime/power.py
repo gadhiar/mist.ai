@@ -1,14 +1,16 @@
 """The power level on the realtime path: the gate that turns and voice read.
 
 Turns gate on the model tier, never on the level (D2): capabilities' `PowerState.level()` is
-shown and logged only, and a turn that needs the model runs only while the `interaction` tier
-has a provider. While it has none, a turn goes to the capability-only path, and a message that
-path does not handle gets the daily build's refusal envelope. Voice takes spoken commands then
-only when `spoken_commands_at_off` is on and STT and TTS are both loaded on the CPU.
+shown and logged only, and a turn runs only while the `interaction` tier has a provider. While it
+has none, every turn, typed or spoken, gets the daily build's refusal envelope and nothing else:
+capability calls are the model's own tool calls, so without a model no command is taken. Voice
+stays open then, to speak the refusal, only when `spoken_commands_at_off` is on and STT and TTS
+are both loaded on the CPU. A manual stop of a ringing alarm or timer never needs a turn: it is
+the client's `alarm_action`, which the server hands to the capability host.
 
 `PowerGatedResponder` is how the session applies the gate without the controller knowing: it
-wraps the turn responder and decides at each `open_turn`, so a turn without a model streams the
-capability-only result through the controller as any other turn streams.
+wraps the turn responder and decides at each `open_turn`, so a refused turn streams through the
+controller as any other turn streams.
 """
 
 from __future__ import annotations
@@ -42,8 +44,6 @@ from .speech import (
 )
 
 if TYPE_CHECKING:
-    from backend.chat.conversation_handler import CapabilityOnlyTurn
-
     from .turn import TurnResponder
 
 logger = logging.getLogger(__name__)
@@ -54,9 +54,7 @@ _IDLE_POLL_S = 0.05
 LEVEL_RANK: dict[str, int] = {"off": 0, "low": 1, "full": 2}
 """The levels in order, so a change reads as a drop or a rise."""
 
-NO_MODEL_MESSAGE = (
-    "MIST's language model is not available right now, so she can only take commands."
-)
+NO_MODEL_MESSAGE = "MIST's language model is not available right now."
 
 
 def gpu_yield_refusal(gpu_state: Callable[[], str]) -> Callable[[], str]:
@@ -79,9 +77,11 @@ class PowerGate:
     Args:
         power: The level, shown in `voice_state` and `turn_metrics` and naming `power_off`.
         tiers: The provider of each model tier; a turn needs the `interaction` one.
-        refusal: The text an unhandled message is refused with, read at each refusal.
+        refusal: The text every turn is refused with while the tier has no provider, read at
+            each refusal.
         spoken_commands_at_off: `MIST_VOICE_SPOKEN_COMMANDS_AT_OFF`, on by Raj's ruling of
-            7 Nov (A23).
+            7 Nov (A23). It keeps voice open while the tier has no provider, so the refusal is
+            spoken; the name is kept from when voice took commands then.
     """
 
     def __init__(
@@ -99,7 +99,7 @@ class PowerGate:
 
     @property
     def spoken_commands_at_off(self) -> bool:
-        """Whether voice may take capability commands while the tier has no provider."""
+        """Whether voice stays open while the tier has no provider, to speak the refusal."""
         return self._spoken_commands_at_off
 
     def level(self) -> PowerLevel:
@@ -113,7 +113,8 @@ class PowerGate:
     def spoken_commands_allowed(self, stt_on_cpu: bool, tts_on_cpu: bool) -> bool:
         """The setting, and STT and TTS both loaded on the CPU; the tier is not consulted.
 
-        The setting has no effect when either engine needs the GPU, because a release never
+        Voice open at off hears each utterance only to speak the refusal back. The setting
+        has no effect when either engine needs the GPU, because a release never
         moves a CUDA engine to the CPU on its own: only the chain's next option does.
         """
         return self._spoken_commands_at_off and stt_on_cpu and tts_on_cpu
@@ -123,7 +124,7 @@ class PowerGate:
         return self._refusal()
 
 
-class _CapabilityScope(TurnScope):
+class _RefusedScope(TurnScope):
     """The scope of a turn opened while the tier had no provider; it never reaches the model."""
 
     __slots__ = ()
@@ -132,19 +133,14 @@ class _CapabilityScope(TurnScope):
 class PowerGatedResponder:
     """A `TurnResponder` that sends a turn to the model only while the tier has a provider.
 
-    Without one, the turn's stream is the capability-only result: a handled message streams the
-    events the handler produced and already committed; an unhandled one streams the payloads
-    the pre-LLM step drained, then the refusal envelope, and in a `tts` turn the refusal's text
-    as a token so it is spoken. A held turn waits for its release before the capability path
-    runs, because that path acts on the world. Such a turn records nothing at commit: the
-    handler committed a handled one, and an unhandled one is not recorded (its contract).
-
-    The capability-only path is the inner responder's port (T52): it never reaches the model,
-    so it is passed through at every level, and a stop word while an alarm rings reaches it
-    with or without a provider.
+    Without one, the turn's stream is the refusal envelope alone, then in a `tts` turn the
+    refusal's text as a token so it is spoken. Nothing else runs: no capability is reached,
+    since only the model calls capabilities, and the turn records nothing at commit, since a
+    refused turn is not recorded. An alarm stop word heard while an alarm rings opens a turn
+    like any other utterance, so without a model it is refused too.
 
     Args:
-        inner: The model path, and the capability-only path behind its port.
+        inner: The model path.
         gate: The power gate.
     """
 
@@ -153,34 +149,23 @@ class PowerGatedResponder:
         self._gate = gate
 
     def open_turn(self, request: TurnRequest) -> TurnScope:
-        """Open on the model path while the tier has a provider, else on the capability path."""
+        """Open on the model path while the tier has a provider, else a refused turn."""
         if self._gate.model_available():
             return self._inner.open_turn(request)
-        scope = _CapabilityScope(session_id=request.session_id, turn_index=-1, request=request)
+        scope = _RefusedScope(session_id=request.session_id, turn_index=-1, request=request)
         if not request.held:
             scope.dispatch_gate.set()
         return scope
 
     def stream_turn(self, scope: TurnScope) -> AsyncIterator[StreamEvent]:
-        """The model's stream, or the capability-only one for a scope opened without a model."""
-        if isinstance(scope, _CapabilityScope):
-            return self._capability_stream(scope)
+        """The model's stream, or the refusal for a scope opened without a model."""
+        if isinstance(scope, _RefusedScope):
+            return self._refusal_stream(scope)
         return self._inner.stream_turn(scope)
 
-    async def _capability_stream(self, scope: _CapabilityScope) -> AsyncIterator[StreamEvent]:
+    async def _refusal_stream(self, scope: _RefusedScope) -> AsyncIterator[StreamEvent]:
         request = scope.request
         assert request is not None  # noqa: S101 - `open_turn` sets it
-        await scope.dispatch_gate.wait()
-        result = await self._inner.handle_capability_only(request.user_text, request.session_id)
-        if result is not None and result.handled:
-            for event in result.events:
-                if isinstance(event, Token):
-                    scope.stream.emitted += event.text
-                yield event
-            return
-        if result is not None:
-            for event in result.events:
-                yield event
         message = self._gate.refusal_message()
         yield WSEvent(payload=turn_refusal(message))
         spoken = ""
@@ -191,8 +176,8 @@ class PowerGatedResponder:
         yield Complete(final_response=spoken)
 
     def commit_turn(self, scope: TurnScope, delivery: TurnDelivery) -> CommitResult:
-        """The model's commit; a capability-path turn records nothing here."""
-        if isinstance(scope, _CapabilityScope):
+        """The model's commit; a refused turn records nothing here."""
+        if isinstance(scope, _RefusedScope):
             return CommitResult(recorded=False, event_id=None, error=None)
         return self._inner.commit_turn(scope, delivery)
 
@@ -200,10 +185,6 @@ class PowerGatedResponder:
         """Forward the hint only while a model can use it."""
         if self._gate.model_available():
             self._inner.prefetch(session_id, partial_text)
-
-    async def handle_capability_only(self, text: str, session_id: str) -> CapabilityOnlyTurn | None:
-        """The inner responder's capability-only path, at any level; it never reaches the model."""
-        return await self._inner.handle_capability_only(text, session_id)
 
 
 # -- Engine slots --------------------------------------------------------------------------------

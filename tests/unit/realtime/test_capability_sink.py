@@ -9,8 +9,7 @@ import threading
 import pytest
 import pytest_asyncio
 
-from backend.chat.conversation_handler import CapabilityOnlyTurn
-from backend.chat.stream_events import Complete, Token
+from backend.chat.stream_events import Token
 from backend.realtime.budget import BargeInConfig
 from backend.realtime.capability_sink import CapabilitySink
 from backend.realtime.turn import PlaybackProgress
@@ -125,12 +124,13 @@ async def test_emit_from_another_thread_is_routed_on_the_loop_as_one_json_string
     assert registry.threads == [loop_thread]
 
 
-async def test_stop_during_a_reply_while_the_sink_relayed_a_ringing_alarm_reaches_capability_only():
-    """D8 wired to the sink: "stop" cuts MIST at once and goes to `capability_only`."""
+async def test_stop_during_a_reply_while_the_sink_relayed_a_ringing_alarm_opens_a_turn():
+    """D8 wired to the sink: "stop" cuts MIST at once, and its end opens a normal turn."""
     sink, _registry = attached()
     sink.emit(alarm_state("a1"))
     h = make_harness(
         [Token("One two three. Four five. "), Pause()],
+        [Token("The alarm is off.")],
         barge_in=BargeInConfig(),
         alarm_ringing=sink.ringing,
         aec="headset",
@@ -141,12 +141,6 @@ async def test_stop_during_a_reply_while_the_sink_relayed_a_ringing_alarm_reache
     await h.clock.advance(300)
     h.post(PlaybackProgress(turn_id=turn_id, played_ms=300))
     await h.settle()
-    h.responder.capability_results.append(
-        CapabilityOnlyTurn(
-            handled=True,
-            events=(Token("The alarm is off."), Complete(final_response="The alarm is off.")),
-        )
-    )
     other = h.ids()
 
     h.post(h.ingress.started(other), h.ingress.partial(other, "Stop", heard_at_ms=300))
@@ -154,5 +148,9 @@ async def test_stop_during_a_reply_while_the_sink_relayed_a_ringing_alarm_reache
     h.post(h.ingress.ended(other, "Stop."))
     await h.settle()
 
-    assert h.responder.capability_calls == [("Stop.", "session-1")]
+    assert [b.turn_id for b in h.outbound.of("voice_decision:barge_in")] == [turn_id]
+    assert [r.user_text for r in h.responder.requests] == ["hello", "Stop."]
     assert [c.outcome for c in h.responder.commits] == ["interrupted"]
+    answer = h.outbound.of("stream_start")[-1].turn_id
+    assert answer != turn_id
+    assert h.outbound.tokens(answer) == ["The alarm is off."]
