@@ -69,6 +69,7 @@ Python backend repository. Frontend is in a separate repo at `./mist-frontend/` 
     - `adjudicated.py` - Checks an adjudicated worksheet, prints the corrected figures, and checks the aligner's credits against the adjudicated classes
   - `naturalness/` - The naturalness eval: the authored set, forced-reply markers, blinded judge worksheets and their scorers (see its `README.md`)
     - `conversations.json` - The authored conversations, their references and the judge rubric (`naturalness-v1`)
+    - `runner.py` - Plays the set through the real conversation handler over copies of the vault and sidecar
     - `markers.py` - The forced-reply markers each reply is checked for
     - `worksheet.py`, `pairs.py`, `owner_sheet.py` - Blinded judge worksheets, forced-choice pair sheets and the owner sheet, each with a separate key
     - `score.py`, `score_pairs.py` - Sign tests, agreement and verdicts over the judged lines

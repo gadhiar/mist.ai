@@ -10,6 +10,7 @@ verdicts. Nothing here writes to a live graph, vault or sidecar.
 | File | What it does |
 |------|--------------|
 | `conversations.json` | The authored set (`naturalness-v1`): 80 voice turns and 41 typed turns, each turn's category, memory need, references and length band, and the judge rubric. Pinned by sha256 `b10aa65fe2ee8b66a2a7c1ec7bac4b155b392edf64c26ec03c6640d2add44d0d`. |
+| `runner.py` | Plays the set through `ConversationHandler.stream_turn` over copies of the vault and the sidecar, and writes `turns.jsonl`, `summary.json` and `meta.json`. |
 | `markers.py` | The forced-reply markers (narration, on-screen talk in voice, meta-AI talk, architecture words, markdown in voice, over-length, closing offer, stock opener, emoji, a tool call on a no-tool turn), plus the vocative and Irish-phrase counts, which are reported but are not forced. |
 | `worksheet.py` | Blinded rubric worksheets and their key. |
 | `pairs.py` | Forced-choice pair worksheets (X or Y, no tie) and their key. |
@@ -23,6 +24,17 @@ A variant is `<arm>#<seed>`, for example `voice-cand#0`. Arms start with `voice-
 The arms in `worksheet.TWO_SEED_JUDGED` have seeds 0 and 1 judged, and seed 1 against seed 0
 gives the seed spread that the verdict rules read. Every other arm has seed 0 judged.
 `score.COMPARISONS` lists each judged comparison, its reference arm and its rule.
+
+## Running
+
+`python -m scripts.eval_harness.naturalness.runner --label <label> --vault <dir> --sidecar <db> --source-root <path> --out-dir <dir>`
+plays every conversation on both channels; `--channel`, `--seeds` and `--conv` narrow it.
+The vault and the sidecar are copied to a temporary directory first, and the sidecar copy's
+absolute paths under `--source-root` are moved to the vault copy; a path outside it refuses the
+run. The event store is off, the graph is a null graph that drops writes, and MIST's identity
+comes from the vault copy's `seed/` documents. `--today YYYY-MM-DD` fixes the handler's clock;
+`--dry-run` builds every prompt without calling the model and prints their sizes. A record holds
+no text, path or heading of any vault note.
 
 ## Judging flow
 
