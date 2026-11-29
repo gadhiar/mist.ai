@@ -19,13 +19,90 @@ import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
+import httpx
+
 from backend.errors import MemoryRerankError
 
-from .rerank import Reranker
+from .config import MemoryConfig
+from .rerank import CrossEncoderFactory, CrossEncoderReranker, NullReranker, Reranker
+from .rerank_remote import HttpReranker
 
 logger = logging.getLogger(__name__)
 
 RERANK_LOAD_EXECUTOR = "memory-rerank-load"
+
+
+def build_reranker(
+    memory: MemoryConfig,
+    *,
+    load: bool,
+    cross_encoder_cls: CrossEncoderFactory | None = None,
+    http_client: httpx.Client | None = None,
+) -> Reranker:
+    """The reranker `memory.rerank_backend` names.
+
+    `local` builds `CrossEncoderReranker` on `rerank_device`, whose device is fixed at
+    construction. With `load`, a load that fails on `cuda` is retried once on a CPU instance with
+    one WARNING, and a failure on the CPU too gives `NullReranker` with one ERROR: an eval
+    runner keeps going on the pool order. Without `load` it is built unloaded with no retry, for
+    a `RerankerLoader` to load: a server whose GPU load fails tries the GPU again at the next
+    resume rather than moving to the CPU for good. `remote` builds `HttpReranker`; `off` gives
+    `NullReranker`.
+
+    Args:
+        memory: The memory settings.
+        load: Load and calibrate a local model now.
+        cross_encoder_cls: Loads a local cross-encoder; None is
+            `sentence_transformers.CrossEncoder`.
+        http_client: The remote reranker's client; required for `remote`, and closed by its
+            owner.
+
+    Raises:
+        MemoryRerankError: A local reranker cannot be built unloaded (a missing model
+            directory, a bad `tokenizer.json`), or the remote settings are refused.
+        ValueError: `remote` without an `http_client`.
+    """
+    if memory.rerank_backend == "off":
+        return NullReranker()
+    if memory.rerank_backend == "remote":
+        if http_client is None:
+            raise ValueError("a remote reranker needs an http_client")
+        return HttpReranker(
+            http_client,
+            base_url=memory.rerank_url or "",
+            model=memory.rerank_remote_model,
+            timeout_ms=memory.rerank_timeout_ms,
+            score_kind=memory.rerank_remote_scores,
+            max_pairs=memory.rerank_top_n,
+        )
+    if cross_encoder_cls is None:
+        # Imported here: sentence-transformers loads torch, which only a local reranker needs.
+        from sentence_transformers import CrossEncoder
+
+        cross_encoder_cls = CrossEncoder  # type: ignore[assignment]
+    if not load:
+        return CrossEncoderReranker(
+            memory.rerank_model,
+            device=memory.rerank_device,
+            cross_encoder_cls=cross_encoder_cls,
+            load=False,
+        )
+    try:
+        return CrossEncoderReranker(
+            memory.rerank_model, device=memory.rerank_device, cross_encoder_cls=cross_encoder_cls
+        )
+    except MemoryRerankError as exc:
+        failure = exc
+    if memory.rerank_device == "cuda":
+        logger.warning("Memory reranker did not load on cuda (%s); retrying on cpu", failure)
+        try:
+            return CrossEncoderReranker(
+                memory.rerank_model, device="cpu", cross_encoder_cls=cross_encoder_cls
+            )
+        except MemoryRerankError as exc:
+            failure = exc
+    logger.error("Memory reranker did not load (%s); the fetch keeps the fused pool order", failure)
+    return NullReranker()
 
 
 class RerankerLoader:
@@ -122,4 +199,4 @@ class RerankerLoader:
             # Superseded by a release, and wanted again since: load once more.
 
 
-__all__ = ["RERANK_LOAD_EXECUTOR", "RerankerLoader"]
+__all__ = ["RERANK_LOAD_EXECUTOR", "RerankerLoader", "build_reranker"]

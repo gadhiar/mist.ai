@@ -17,7 +17,11 @@ import logging
 import os
 import random
 import sqlite3
-from collections.abc import Callable, Sequence
+import threading
+import time
+import tomllib
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -98,6 +102,11 @@ from backend.user_timezone import USER_TIMEZONE_ENV, resolve_user_timezone
 
 if TYPE_CHECKING:
     from backend.chat.context_budget import TokenCounter
+    from backend.event_store.store import EventStore
+    from backend.memory.fetcher import MemoryFetcher
+    from backend.memory.rerank import CrossEncoderFactory, Reranker
+    from backend.memory.rerank_loader import RerankerLoader
+    from backend.memory.runtime import MemoryRuntime
     from backend.realtime.budget import VoiceSettings
     from backend.realtime.power import PowerGate
     from backend.realtime.protocol import PowerLevel
@@ -2036,3 +2045,328 @@ def build_mist_runtime(
         services=services,
         agent_available=handler is not None,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryReadPath:
+    """The memory read path's parts (ADR-043's fetch), built by `build_memory_read_path`.
+
+    Attributes:
+        fetcher: Serves each turn's memory block.
+        runtime: Starts and stops the index refresher; None with no graph executor, when
+            nothing refreshes the index (an eval runner serving an index copy).
+        reranker: The fetcher's reranker, the one `loader` loads and releases.
+        loader: Loads the reranker while the GPU is wanted (`RerankerLoader`).
+        executors: The `memory-index`, `memory-model` and `memory-gate` executors.
+    """
+
+    fetcher: "MemoryFetcher"
+    runtime: "MemoryRuntime | None"
+    reranker: "Reranker"
+    loader: "RerankerLoader"
+    executors: Mapping[str, ThreadPoolExecutor]
+    # Closed after the executors, when no read or refresh can still use them: the index's
+    # connections and the remote reranker's HTTP client.
+    resources: tuple[Callable[[], None], ...] = ()
+    _closed: threading.Event = field(
+        default_factory=threading.Event, init=False, repr=False, compare=False
+    )
+
+    async def aclose(self) -> None:
+        """Close the loader, then the runtime or the executors, then the resources; safe twice.
+
+        The loader closes off the loop, since it waits for a load in progress. With a runtime,
+        `MemoryRuntime.aclose` stops the refresher and shuts the executors down; without one
+        the executors are shut down here, as it would, so no thread outlives the read path.
+        """
+        if self._closed.is_set():
+            return
+        self._closed.set()
+        try:
+            await asyncio.to_thread(self.loader.close)
+        finally:
+            if self.runtime is not None:
+                await self.runtime.aclose()
+            else:
+                for executor in self.executors.values():
+                    await asyncio.to_thread(executor.shutdown, wait=True, cancel_futures=True)
+            for close in self.resources:
+                await asyncio.to_thread(close)
+
+
+def build_memory_read_path(
+    config: KnowledgeConfig,
+    *,
+    graph_executor: GraphExecutor | None,
+    embedding_generator: EmbeddingProvider,
+    event_store: "EventStore",
+    vault_sidecar: SidecarIndexProtocol | None,
+    counter: "TokenCounter",
+    placement: str,
+    profile_path: str | None,
+    note_path_for: Callable[[str, str, str], str | None] | None,
+    session_origin: str,
+    refresh_periodic: bool,
+    load_reranker: bool,
+    cross_encoder_cls: "CrossEncoderFactory | None" = None,
+    models_root: str | os.PathLike[str] | None = None,
+    need_model_path: Path | None = None,
+) -> MemoryReadPath:
+    """Build the memory read path over the process's own embedder and event store.
+
+    A plain builder: it starts nothing (no refresher task, no load, no executor thread) and
+    reads no module state. Parts are built in the order their constructors need them: the
+    index path, the executors and the index's connections; `FactIndex`; with a graph executor,
+    the fact source and the refresher; the index state probe; the reranker and its loader; the
+    note pool, the session window and the suppression set; the block builder; the need gate;
+    the fetcher; with a graph executor, the runtime.
+
+    Args:
+        config: The knowledge configuration; `config.memory` holds the read path's settings.
+        graph_executor: Reads the graph for the refresher; None builds no refresher and no
+            runtime, so nothing refreshes the index.
+        embedding_generator: The process's embedder, shared with the retriever; the index and
+            the fetch embed with it, and so does a `shared` need gate.
+        event_store: The correction log and the session log.
+        vault_sidecar: The vault's sidecar index; None builds no note pool and no window.
+        counter: The context planner's token counter, so the block is measured as charged.
+        placement: Where the turn's delta goes (`ContextBudgetConfig.delta_placement`).
+        profile_path: The always-injected user profile, kept out of the note pool.
+        note_path_for: The handler's `derive_session_note_path`; None builds no window.
+        session_origin: The process's session origin; suppression and the window read the
+            sessions of `real` and this origin.
+        refresh_periodic: Refresh on the refresher's timer, for a process with no extraction
+            dispatcher to mark the index dirty.
+        load_reranker: Load a local reranker now, retrying once on the CPU and falling back
+            to `NullReranker` (the eval runners). False builds it unloaded, for the loader.
+        cross_encoder_cls: Loads a local cross-encoder; None is
+            `sentence_transformers.CrossEncoder`. Tests pass a fake.
+        models_root: Where the image bakes its models and `models.lock`, which gives a need
+            gate embedder's revision; None is `/opt/models`.
+        need_model_path: The need gate's model file; None is the shipped one.
+
+    Raises:
+        MemoryConfigError: A setting the read path cannot run with: `on` with a shadow-only
+            need gate model, a need gate embedder missing from `models.lock` or the models
+            root, or no gate model for the gate's key.
+        MemoryIndexError: The index cannot be opened.
+        MemoryRerankError: A local reranker cannot be built unloaded, or the remote reranker's
+            settings are refused.
+    """
+    from backend.errors import MemoryConfigError
+    from backend.knowledge.embeddings.embedding_generator import DEFAULT_MODELS_ROOT
+    from backend.memory.block import MemoryBlockBuilder
+    from backend.memory.corrections import LoggedSuppression
+    from backend.memory.fact_index import FactIndex
+    from backend.memory.fact_source import FactIndexRefresher, GraphFactSource
+    from backend.memory.fetcher import (
+        DEFAULT_PREFETCH_DEADLINE_MS,
+        GATE_EXECUTOR,
+        INDEX_EXECUTOR,
+        MODEL_EXECUTOR,
+        FetcherExecutors,
+        MemoryFetcher,
+        SystemClock,
+    )
+    from backend.memory.index_db import MEMORY_PATH, IndexRebuild, open_index, open_reader
+    from backend.memory.need_embedders import NEED_EMBEDDERS, need_embedder_kwargs
+    from backend.memory.need_gate import (
+        SHADOW_ONLY,
+        NeedGate,
+        NeedKey,
+        load_bank,
+        load_models,
+        select_model,
+    )
+    from backend.memory.rerank_loader import RERANK_LOAD_EXECUTOR, RerankerLoader, build_reranker
+    from backend.memory.retrieval_view import FACT_VIEWS
+    from backend.memory.runtime import (
+        IndexStateProbe,
+        MemoryRuntime,
+        build_memory_executors,
+        memory_index_path,
+    )
+    from backend.memory.sources import DEFAULT_FACT_POOL_SIZE, SessionWindow, VaultCandidates
+
+    memory = config.memory
+    model_id = config.embedding.model_name
+    origins = ("real", session_origin)
+    # Closed in reverse on a failed build; on success the read path closes them at `aclose`.
+    resources: list[Callable[[], None]] = []
+    built = False
+
+    path = memory_index_path(memory, config.event_store)
+    executors = build_memory_executors()
+    loader_executor = ThreadPoolExecutor(1, thread_name_prefix=RERANK_LOAD_EXECUTOR)
+    try:
+        writer = open_index(path, embedding_model_id=model_id)
+        resources.append(writer.close)
+        if path == MEMORY_PATH:
+            # A private in-memory database has no second connection: FactIndex reads on its
+            # writer.
+            reader = writer
+        else:
+            reader = open_reader(path, embedding_model_id=model_id)
+            resources.append(reader.close)
+        index = FactIndex(
+            writer,
+            embedding_generator,
+            tz=memory.tz,
+            reader=reader,
+            view=FACT_VIEWS[memory.fact_view],
+        )
+
+        refresher = None
+        if graph_executor is not None:
+            refresher = FactIndexRefresher(
+                GraphFactSource(graph_executor),
+                index,
+                executors[INDEX_EXECUTOR],
+                clock=time,
+                debounce_s=memory.refresh_debounce_s,
+                rescan_interval_s=memory.rescan_interval_s,
+                periodic=refresh_periodic,
+                rebuild=(
+                    None if path == MEMORY_PATH else IndexRebuild(path, embedding_model_id=model_id)
+                ),
+            )
+
+        probe = IndexStateProbe.open(path, embedding_model_id=model_id)
+        resources.append(probe.close)
+
+        http_client = httpx.Client() if memory.rerank_backend == "remote" else None
+        if http_client is not None:
+            resources.append(http_client.close)
+        reranker = build_reranker(
+            memory,
+            load=load_reranker,
+            cross_encoder_cls=cross_encoder_cls,
+            http_client=http_client,
+        )
+        loader = RerankerLoader(
+            reranker,
+            loader_executor,
+            device=memory.rerank_device if memory.rerank_backend == "local" else None,
+        )
+
+        notes = None
+        session_window = None
+        if vault_sidecar is not None:
+            notes = VaultCandidates(vault_sidecar, vault_root=config.vault.root, tz=memory.tz)
+            if note_path_for is not None:
+                session_window = SessionWindow(
+                    event_store,
+                    vault_sidecar,
+                    note_path_for=note_path_for,
+                    origins=origins,
+                    executor=executors[INDEX_EXECUTOR],
+                )
+        suppression = (
+            LoggedSuppression(event_store, origins=origins) if memory.corrections_enabled else None
+        )
+        block_builder = MemoryBlockBuilder(
+            counter=counter,
+            config=memory,
+            placement=placement,  # type: ignore[arg-type]
+        )
+
+        need_gate = None
+        if memory.need_gate != "off":
+            # The gate's model is fit for one embedder at one revision, read from the lock the
+            # image bakes beside the models; a `shared` gate's embedder is the fact embedder.
+            spec = NEED_EMBEDDERS[memory.need_embedder]
+            shared = memory.need_embedder == "shared"
+            gate_name = model_id if shared else memory.need_embedder
+            root = Path(DEFAULT_MODELS_ROOT if models_root is None else models_root)
+            lock_path = root / "models.lock"
+            try:
+                lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+            except (OSError, tomllib.TOMLDecodeError) as exc:
+                raise MemoryConfigError(
+                    f"the need gate reads {gate_name}'s revision from {lock_path}: {exc}"
+                ) from exc
+            revisions = {
+                entry.get("name"): entry.get("revision")
+                for entry in lock.get("model", [])
+                if isinstance(entry, dict)
+            }
+            gate_revision = revisions.get(gate_name)
+            if not isinstance(gate_revision, str):
+                raise MemoryConfigError(
+                    f"{lock_path} has no revision for the need gate embedder {gate_name!r}"
+                )
+            bank = load_bank()
+            gate_model = select_model(
+                load_models(need_model_path),
+                NeedKey(bank.sha256, gate_name, gate_revision, spec.query_prefix),
+            )
+            if memory.need_gate == "on" and gate_model.source.startswith(SHADOW_ONLY):
+                raise MemoryConfigError(
+                    "MIST_MEMORY_NEED_GATE=on needs a gate model fit to act, and the selected "
+                    f"one was fit for shadow mode only: {gate_model.source}"
+                )
+            if shared:
+                gate_embedder: EmbeddingProvider = embedding_generator
+            else:
+                if not (root / gate_name).is_dir():
+                    raise MemoryConfigError(
+                        f"the need gate embedder {gate_name!r} is not baked under {root}; a "
+                        "load by name could fetch another revision"
+                    )
+                from backend.knowledge.embeddings import EmbeddingGenerator
+
+                gate_embedder = EmbeddingGenerator(
+                    gate_name, device="cpu", models_root=str(root), **need_embedder_kwargs(spec)
+                )
+            need_gate = NeedGate(
+                gate_embedder,
+                bank,
+                gate_model,
+                embedder_name=gate_name,
+                embedder_revision=gate_revision,
+                query_prefix=spec.query_prefix,
+                shares_query_vector=shared,
+            )
+
+        fetcher = MemoryFetcher(
+            index=index,
+            embedder=embedding_generator,
+            reranker=reranker,
+            block_builder=block_builder,
+            config=memory,
+            executors=FetcherExecutors(
+                index=executors[INDEX_EXECUTOR],
+                model=executors[MODEL_EXECUTOR],
+                gate=executors[GATE_EXECUTOR],
+            ),
+            need_gate=need_gate,
+            # Read only with a gate; `shadow` stands in while it is off.
+            need_mode="shadow" if memory.need_gate == "off" else memory.need_gate,
+            need_context=memory.need_context,
+            clock=SystemClock(),
+            index_state=probe,
+            notes=notes,
+            suppression=suppression,
+            profile_path=profile_path,
+            pool_size=DEFAULT_FACT_POOL_SIZE,
+            prefetch_deadline_ms=DEFAULT_PREFETCH_DEADLINE_MS,
+            session_window=session_window,
+        )
+        runtime = None if refresher is None else MemoryRuntime(refresher, executors)
+        read_path = MemoryReadPath(
+            fetcher=fetcher,
+            runtime=runtime,
+            reranker=reranker,
+            loader=loader,
+            executors=executors,
+            resources=tuple(reversed(resources)),
+        )
+        built = True
+        return read_path
+    finally:
+        if not built:
+            loader_executor.shutdown(wait=True, cancel_futures=True)
+            for executor in executors.values():
+                executor.shutdown(wait=True, cancel_futures=True)
+            for close in reversed(resources):
+                close()
