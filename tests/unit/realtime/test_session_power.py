@@ -340,7 +340,6 @@ class TestTypedTurns:
         await rig.send({"type": "text", "text": "what is a quasar"})
 
         assert [r.user_text for r in rig.responder.requests] == ["what is a quasar"]
-        assert rig.responder.capability_calls == []
         assert "stream_complete" in rig.names()
 
     async def test_at_full_with_no_provider_a_typed_question_gets_the_refusal(self):
@@ -610,7 +609,9 @@ async def say(rig: PowerRig, text: str) -> None:
 
 @pytest.mark.asyncio
 class TestAlarmStop:
-    async def test_stop_while_ringing_reaches_the_inner_port_with_the_tier_available(self, caplog):
+    async def test_stop_while_ringing_cuts_her_and_opens_a_turn_with_the_tier_available(
+        self, caplog
+    ):
         responder = FakeResponder([Token("Hello there. "), Pause()])
         rig = await PowerRig(
             power=FixedPower("full"),
@@ -625,12 +626,15 @@ class TestAlarmStop:
         with caplog.at_level(logging.ERROR, logger=TURN_LOGGER):
             await say(rig, "stop")
 
-        assert responder.capability_calls == [("stop", "s1")]
         assert [b["reason"] for b in rig.of("voice_decision:barge_in")] == ["keyword"]
-        assert "capability-only path failed" not in caplog.text
+        # The model gets the whole utterance, with the ringing item in its context.
+        opened = responder.requests[-1]
+        assert [r.user_text for r in responder.requests] == ["tell me a story", "stop"]
+        assert (opened.origin, opened.held) == ("voice", False)
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
         assert rig.task is not None and not rig.task.done()
 
-    async def test_stop_while_ringing_reaches_the_inner_port_with_the_tier_unavailable(
+    async def test_stop_while_ringing_with_the_tier_unavailable_opens_a_turn_that_is_refused(
         self, caplog
     ):
         responder = FailingResponder()
@@ -642,7 +646,11 @@ class TestAlarmStop:
         with caplog.at_level(logging.ERROR, logger=TURN_LOGGER):
             await say(rig, "stop")
 
-        assert responder.capability_calls == [("stop", "s1")]
         assert [b["reason"] for b in rig.of("voice_decision:barge_in")] == ["keyword"]
-        assert "capability-only path failed" not in caplog.text
+        assert responder.capability_calls == []
+        starts = rig.of("stream_start")
+        assert [(s["channel"], s["origin"]) for s in starts] == [("tts", "voice")] * 2
+        assert [e["message"] for e in rig.errors()] == [NO_MODEL_MESSAGE] * 2
+        assert rig.tokens() == [NO_MODEL_MESSAGE] * 2
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
         assert rig.task is not None and not rig.task.done()

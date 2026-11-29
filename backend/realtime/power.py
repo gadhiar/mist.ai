@@ -44,8 +44,6 @@ from .speech import (
 )
 
 if TYPE_CHECKING:
-    from backend.chat.conversation_handler import CapabilityOnlyTurn
-
     from .turn import TurnResponder
 
 logger = logging.getLogger(__name__)
@@ -138,13 +136,11 @@ class PowerGatedResponder:
     Without one, the turn's stream is the refusal envelope alone, then in a `tts` turn the
     refusal's text as a token so it is spoken. Nothing else runs: no capability is reached,
     since only the model calls capabilities, and the turn records nothing at commit, since a
-    refused turn is not recorded.
-
-    The inner responder's capability-only port is still passed through, at every level, for an
-    alarm stop word while an alarm rings (T52).
+    refused turn is not recorded. An alarm stop word heard while an alarm rings opens a turn
+    like any other utterance, so without a model it is refused too.
 
     Args:
-        inner: The model path, and the capability-only path behind its port.
+        inner: The model path.
         gate: The power gate.
     """
 
@@ -189,10 +185,6 @@ class PowerGatedResponder:
         """Forward the hint only while a model can use it."""
         if self._gate.model_available():
             self._inner.prefetch(session_id, partial_text)
-
-    async def handle_capability_only(self, text: str, session_id: str) -> CapabilityOnlyTurn | None:
-        """The inner responder's capability-only path, at any level; it never reaches the model."""
-        return await self._inner.handle_capability_only(text, session_id)
 
 
 # -- Engine slots --------------------------------------------------------------------------------
