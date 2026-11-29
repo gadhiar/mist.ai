@@ -600,6 +600,18 @@ def test_the_player_sets_the_level_only_through_the_speakers_set_volume() -> Non
     assert "this->volume_speaker_->set_volume(this->ui_.speaker_level());" in cpp
 
 
+def test_the_ring_counts_only_buffered_reply_audio_as_speak_playing() -> None:
+    # `TagQueue` stays playing until `0x02`, a stop, the next turn or a reset, so a reply whose
+    # `0x02` never arrives would keep `speak` up forever; only audio still in the FIFO or the
+    # speaker chain counts.
+    cpp = (PLAYER_DIR / "mist_player.cpp").read_text(encoding="utf-8")
+    # The call is the condition of an `if`: its arguments run to the `)) {` that closes both.
+    calls = re.findall(r"this->ui_\.expire\((.*)\)\) \{", cpp)
+    assert calls == [
+        "now, this->queue_.playing() && (this->used_ > 0 || this->in_speaker_ > 0)"
+    ], calls
+
+
 # -- Alarms on the device (plan T7) -----------------------------------------------------------
 
 

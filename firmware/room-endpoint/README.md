@@ -250,8 +250,8 @@ except a ring at 100%.
 | 7 | `Speak` | two light blue arms turn anticlockwise | she is speaking |
 | 8 | `Idle` | off | connected and idle |
 
-The ring falls back to idle on its own when MIST goes quiet, whatever the server or the link does
-(`UiState::expire`, called on every pass of the player's loop; constants in
+The ring falls back to idle on its own clock when MIST goes quiet, with no message needed from
+the server (`UiState::expire`, called on every pass of the player's loop; constants in
 `components/mist_core/ui_state.h`):
 
 - `Attend` or `Listen`: `uplink_cap_ms` plus 2 s (32 s with `room.yaml`'s 30 s cap) after the
@@ -259,8 +259,9 @@ The ring falls back to idle on its own when MIST goes quiet, whatever the server
   `voice_decision` `dropped`, `wake_rejected` or `wake_lost`, on which the uplink closes, unless
   a `state_cycle` arrives first.
 - `Think`: 60 s after the last `state_cycle`.
-- `Speak`: 20 s with no `state_cycle` and no reply playing, so a reply that plays for minutes
-  keeps it and 20 s of silence after it ends it.
+- `Speak`: 20 s with no `state_cycle` and no reply audio left in the player's buffer or the
+  speaker chain, so a reply that plays for minutes keeps it and 20 s of silence after it ends it,
+  even when the reply's end-of-audio frame never arrives.
 
 The state under the mute switch or a ring falls back too, so turning mute off never brings back a
 stale state. Each fallback logs one warning (`LED ring: <state> expired <n> ms after the last
