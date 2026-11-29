@@ -414,7 +414,10 @@ class TestCall:
         rig = _rig(_lights(), endpoint_of=lambda session: "kitchen-pi")
 
         result = await rig.host.call(
-            SESSION, "turn-1", "dim the lights", _call("lights.adjust", "c7", brightness=30),
+            SESSION,
+            "turn-1",
+            "dim the lights",
+            _call("lights.adjust", "c7", brightness=30),
             call_index=2,
         )
 
@@ -758,7 +761,11 @@ class TestConfirmationDecide:
         result = await rig.host.call(SESSION, "turn-2", "yes", _decide(True), call_index=0)
 
         ((tool, args, ctx),) = rig.caps["lights"].invocations
-        assert (tool, args, ctx.source) == ("lights.power", TargetArgs(target="bedroom"), "proposal")
+        assert (tool, args, ctx.source) == (
+            "lights.power",
+            TargetArgs(target="bedroom"),
+            "proposal",
+        )
         (record,) = result.records
         assert (record.tool, record.source, record.outcome.status) == (
             "lights.power",
@@ -768,7 +775,7 @@ class TestConfirmationDecide:
         content = _content(result)
         assert content["status"] == "ok"
         assert content["data"] == {"results": [json.loads(record.outcome.to_llm_json())]}
-        (resolved,) = [e for e in result.events if e["type"] == "action_resolved"]
+        (resolved,) = (e for e in result.events if e["type"] == "action_resolved")
         assert (resolved["proposal_id"], resolved["decision"]) == (proposal_id, "approved")
         assert rig.host.turn_context(SESSION) is None
 
@@ -794,7 +801,7 @@ class TestConfirmationDecide:
         assert result.records == ()
         assert rig.caps["lights"].invocations == []
         assert _content(result)["status"] == "ok"
-        (resolved,) = [e for e in result.events if e["type"] == "action_resolved"]
+        (resolved,) = (e for e in result.events if e["type"] == "action_resolved")
         assert (resolved["proposal_id"], resolved["decision"]) == (proposal_id, "rejected")
 
     @pytest.mark.asyncio

@@ -91,9 +91,7 @@ class TestDefaultResidentBudget:
         surface = every_capability.host.tool_surface()
 
         tools = [
-            spec.name
-            for capability in every_capability.capabilities
-            for spec in capability.tools()
+            spec.name for capability in every_capability.capabilities for spec in capability.tools()
         ]
         names = [schema["function"]["name"] for schema in surface.schemas]
         assert tools
@@ -106,5 +104,5 @@ class TestDefaultResidentBudget:
         surface = every_capability.host.tool_surface()
         names = [schema["function"]["name"] for schema in surface.schemas]
 
-        (capability,) = [c for c in every_capability.capabilities if c.name == name]
+        (capability,) = (c for c in every_capability.capabilities if c.name == name)
         assert {spec.name for spec in capability.tools()} <= set(names)
