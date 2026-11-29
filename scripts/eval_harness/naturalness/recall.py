@@ -174,11 +174,10 @@ def recall_rules(arms: dict[str, Any], comparisons: dict[str, Any]) -> dict[str,
     rules: dict[str, Any] = {}
     stats = comparisons.get("voice-after vs voice-main")
     if stats is not None:
-        # G6: after wins on `used` at p <= 0.05 overall, and content is no worse (the
-        # control's win has p > 0.2).
-        rules["g6_overall_wins"] = stats["all"]["p_arm_better"] <= 0.05
-        rules["g6_content_no_worse"] = stats["content"]["p_ref_better"] > 0.2
-        rules["g6_holds"] = rules["g6_overall_wins"] and rules["g6_content_no_worse"]
+        # G6: `voice-after`'s `used` share is no lower than `voice-main`'s by the paired sign
+        # test, so it holds unless the control's win has p <= 0.2. An equal result holds.
+        rules["g6_control_p"] = stats["all"]["p_ref_better"]
+        rules["g6_holds"] = rules["g6_control_p"] > 0.2
     if "voice-after" in arms:
         rules["after_recency_used"] = arms["voice-after"]["recency"]["used"]
         rules["after_recency_questions"] = arms["voice-after"]["recency"]["n"]

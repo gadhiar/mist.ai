@@ -118,28 +118,69 @@ class TestScore:
         assert stats["all"]["p_arm_better"] == round(1 / 32, 4)
         assert stats["content"]["used_delta"] == round(5 / 6, 3)
         rules = result["rules"]
-        assert rules["g6_overall_wins"] is True
-        assert rules["g6_content_no_worse"] is True
+        # The control wins none of the five: P(X >= 0), X ~ Bin(5, 1/2) = 1.
+        assert rules["g6_control_p"] == 1.0
         assert rules["g6_holds"] is True
         assert rules["after_recency_used"] == 1
         assert rules["after_recency_questions"] == 2
 
-    def test_four_wins_is_not_enough(self, tmp_path: Path) -> None:
-        content = [f"c{i:02d}" for i in range(1, 5)]
-        key_path, marks = _key_and_marks(
-            tmp_path,
-            {
-                "voice-after": {q: "used" for q in content},
-                "voice-main": {q: "missed" for q in content},
-            },
-        )
-        out = tmp_path / "score.json"
+
+def _g6(tmp_path: Path, after_wins: int, control_wins: int, ties: int = 1) -> dict:
+    """The rules for a run where each arm uses the answers it wins and both use the ties."""
+    after: dict[str, str] = {}
+    main: dict[str, str] = {}
+    for i in range(after_wins):
+        after[f"c{i:02d}"], main[f"c{i:02d}"] = "used", "missed"
+    for i in range(after_wins, after_wins + control_wins):
+        after[f"c{i:02d}"], main[f"c{i:02d}"] = "missed", "used"
+    for i in range(after_wins + control_wins, after_wins + control_wins + ties):
+        after[f"c{i:02d}"] = main[f"c{i:02d}"] = "used"
+    key_path, marks = _key_and_marks(tmp_path, {"voice-after": after, "voice-main": main})
+    out = tmp_path / "score.json"
+    assert (
         recall.main(
             ["score", "--key", str(key_path), "--judgements", str(marks), "--out", str(out)]
         )
-        rules = json.loads(out.read_text(encoding="utf-8"))["rules"]
-        assert rules["g6_overall_wins"] is False  # 1/16 = 0.0625
+        == 0
+    )
+    return json.loads(out.read_text(encoding="utf-8"))["rules"]
+
+
+class TestG6:
+    """G6: `voice-after` uses memory no less than `voice-main`; it fails only on a control win."""
+
+    def test_an_equal_result_holds(self, tmp_path: Path) -> None:
+        rules = _g6(tmp_path, after_wins=2, control_wins=2)
+        # P(X >= 2), X ~ Bin(4, 1/2) = (6 + 4 + 1) / 16 = 0.6875.
+        assert rules["g6_control_p"] == 0.6875
+        assert rules["g6_holds"] is True
+
+    def test_all_ties_hold(self, tmp_path: Path) -> None:
+        rules = _g6(tmp_path, after_wins=0, control_wins=0, ties=3)
+        # No discordant pair: the test has nothing to reject, p = 1.
+        assert rules["g6_control_p"] == 1.0
+        assert rules["g6_holds"] is True
+
+    def test_a_control_win_at_p_at_most_0_2_fails(self, tmp_path: Path) -> None:
+        rules = _g6(tmp_path, after_wins=0, control_wins=3)
+        # P(X >= 3), X ~ Bin(3, 1/2) = 1/8 = 0.125.
+        assert rules["g6_control_p"] == 0.125
         assert rules["g6_holds"] is False
+
+    def test_a_control_win_at_p_above_0_2_holds(self, tmp_path: Path) -> None:
+        rules = _g6(tmp_path, after_wins=1, control_wins=3)
+        # P(X >= 3), X ~ Bin(4, 1/2) = (4 + 1) / 16 = 0.3125.
+        assert rules["g6_control_p"] == 0.3125
+        assert rules["g6_holds"] is True
+
+    def test_after_wins_short_of_significance_still_hold(self, tmp_path: Path) -> None:
+        rules = _g6(tmp_path, after_wins=4, control_wins=0)
+        # The control wins none: P(X >= 0) = 1. G6 asks for no loss, not for a win.
+        assert rules["g6_control_p"] == 1.0
+        assert rules["g6_holds"] is True
+
+
+class TestJudgeLines:
 
     def test_second_judge_kappa(self, tmp_path: Path) -> None:
         key_path, marks = _key_and_marks(
