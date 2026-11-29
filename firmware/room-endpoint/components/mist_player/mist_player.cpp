@@ -179,10 +179,11 @@ void MistPlayer::loop() {
     this->overflow_samples_ = 0;
   }
 
-  // The ring's own bound: a state MIST never ends falls back to idle (`UiState::expire`). Only
-  // reply audio still in the FIFO or the speaker chain counts as playing: the queue stays playing
-  // until `0x02`, a stop, the next turn or a reset, so a reply whose `0x02` never arrives would
-  // otherwise keep `speak` up forever. Once both drain, the silence clock runs.
+  // The ring's own bound: a state MIST never ends falls back to idle (`UiState::expire`). Reply
+  // audio counts as playing only while the queue plays (its prebuffer queued) and samples are
+  // still in the FIFO or the speaker chain: without `0x02`, a stop, the next turn or a reset the
+  // queue never leaves playing, so a reply whose `0x02` never arrives would otherwise keep `speak`
+  // up forever. Once both drain, the silence clock runs.
   const mist_core::MistState shown = this->ui_.state();
   if (this->ui_.expire(now, this->queue_.playing() && (this->used_ > 0 || this->in_speaker_ > 0))) {
     ESP_LOGW(TAG, "LED ring: %s expired %u ms after the last state_cycle; showing idle", state_name(shown),

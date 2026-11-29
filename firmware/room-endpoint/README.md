@@ -259,9 +259,10 @@ the server (`UiState::expire`, called on every pass of the player's loop; consta
   `voice_decision` `dropped`, `wake_rejected` or `wake_lost`, on which the uplink closes, unless
   a `state_cycle` arrives first.
 - `Think`: 60 s after the last `state_cycle`.
-- `Speak`: 20 s with no `state_cycle` and no reply audio left in the player's buffer or the
-  speaker chain, so a reply that plays for minutes keeps it and 20 s of silence after it ends it,
-  even when the reply's end-of-audio frame never arrives.
+- `Speak`: 20 s with no `state_cycle` and no reply audio playing. Only reply audio past the
+  prebuffer, still in the player's buffer or the speaker chain, counts as playing, so a reply that
+  plays for minutes keeps it and 20 s of silence after it ends it, even when the reply's
+  end-of-audio frame never arrives.
 
 The state under the mute switch or a ring falls back too, so turning mute off never brings back a
 stale state. Each fallback logs one warning (`LED ring: <state> expired <n> ms after the last
