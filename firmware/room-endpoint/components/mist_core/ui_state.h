@@ -17,16 +17,18 @@
 // clips. `kDefaultVolume` is the `v` whose level writes byte 0: the loudest level at which no
 // PCM16 input clips in the DAC.
 //
-// The ring's own bound (mist-voice-pe v5, Design item 2). Her state changes only on an inbound
-// `state_cycle`, and the server does not always send `idle` when work ends, so every state but
-// idle carries a bound the device keeps whatever the server or the link does. `expire`, called on
-// every pass of the player's loop, sets idle once a bound has passed:
+// The ring's own bound (mist-voice-pe v5, Design item 2). Her state changes on an inbound
+// `state_cycle` and resets to idle on a disconnect; the server does not always send `idle` when
+// work ends, so every state but idle carries a bound the device keeps on its own clock, with no
+// message needed from the server. `expire`, called on every pass of the player's loop, sets idle
+// once a bound has passed:
 // - `listen` or `attend`: the listen bound (`uplink_cap_ms` plus `kClosedGraceMs`) after the last
 //   inbound state, or `kClosedGraceMs` after an uplink-closing `voice_decision` (`dropped`,
 //   `wake_rejected`, `wake_lost`) unless a state arrives first;
 // - `think`: `kThinkBoundMs` after the last inbound state;
 // - `speak`: `kSpeakSilentBoundMs` after the later of the last inbound state and the last
-//   `expire` call that saw audio playing, so a long reply never expires and silence after it does.
+//   `expire` call that saw audio playing (the player passes true only while reply audio is still
+//   buffered for the speaker), so a long reply never expires and silence after it does.
 // The state under a mute or a ring expires too, so neither brings back a stale state. Times are
 // `millis()` values compared by unsigned subtraction, so its 49.7-day wrap is harmless.
 //
