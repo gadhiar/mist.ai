@@ -381,10 +381,8 @@ class TurnTraceBuilder:
             kept_refs=frozenset(plan.kept_fact_refs),
             dropped_refs=frozenset(plan.dropped_fact_refs),
             rerendered=plan.retrieval_rerendered,
-            # Read with their defaults because a plan from before the memory part (T11)
-            # has neither field; such a plan charged no memory.
-            memory_used=getattr(plan, "memory_used", 0),
-            memory_fits=getattr(plan, "memory_fits", True),
+            memory_used=plan.memory_used,
+            memory_fits=plan.memory_fits,
         )
 
     def memory_ran(self, stage: MemoryStage) -> None:

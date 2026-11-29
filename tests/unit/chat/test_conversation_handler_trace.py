@@ -88,7 +88,7 @@ _FIXTURE_STRINGS = (
     _VECTOR_CHUNK_ID,
 )
 
-_TRACE_KEYS = {"v", "auto_inject", "tools", "budget", "truncated"}
+_TRACE_KEYS = {"v", "auto_inject", "tools", "budget", "truncated", "memory", "prompt"}
 _FOUR_KEYS = {"intent", "requires_mcp", "fact_count", "document_chunks_used"}
 _MAX_TRACE_BYTES = 16 * 1024
 
@@ -373,7 +373,7 @@ class TestTraceOnEveryTurn:
         assert context["document_chunks_used"] == 1
         trace = context["trace"]
         assert set(trace) == _TRACE_KEYS
-        assert trace["v"] == 1
+        assert trace["v"] == 2
         assert trace["truncated"] == 0
 
         auto = trace["auto_inject"]
@@ -396,6 +396,8 @@ class TestTraceOnEveryTurn:
             "history_kept": 1,
             "history_raw": 1,
             "fits": True,
+            "memory_used": 0,
+            "memory_fits": True,
         }
 
         vault_tool, graph_tool = trace["tools"]
@@ -590,6 +592,8 @@ class TestTraceOnEveryTurn:
             "history_kept": 0,
             "history_raw": 1,
             "fits": False,
+            "memory_used": 0,
+            "memory_fits": True,
         }
         assert [c["disposition"] for c in trace["auto_inject"]["candidates"]] == [
             "dropped_profile_dedup",

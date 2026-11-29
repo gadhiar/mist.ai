@@ -19,7 +19,6 @@ import json
 import math
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -182,17 +181,7 @@ def _plan(**memory: Any) -> BudgetPlan:
         "facts_kept": 0,
         "facts_dropped": 0,
     }
-    if not memory:
-        return BudgetPlan(**fields)
-    return _MemoryPlan(**fields, **memory)
-
-
-@dataclass(frozen=True)
-class _MemoryPlan(BudgetPlan):
-    """A plan carrying T11's two memory fields, which the base `BudgetPlan` may lack yet."""
-
-    memory_used: int = 0
-    memory_fits: bool = True
+    return BudgetPlan(**fields, **memory)
 
 
 def _stats(**overrides: Any) -> PromptStats:
