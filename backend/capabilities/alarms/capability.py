@@ -7,10 +7,10 @@ them in the user's zone (`MIST_TIMEZONE`) at the call, as the fast path does, so
 the same instant. Without a zone no alarm can be placed in time: alarms, timers and the clock are
 then `unavailable` with the reason, and no scheduler is built.
 
-`active()` is synchronous, while the store is not, so `RingingTracker` wraps the scheduler's
-notifier and keeps the ids of the occurrences ringing now in memory. The factory builds the
-scheduler with the tracker as its notifier, around the `RingRouter`, and passes the same tracker
-here.
+`active()` and `turn_context()` are synchronous, while the store is not, so `RingingTracker`
+wraps the scheduler's notifier and keeps the occurrences ringing now in memory. The factory
+builds the scheduler with the tracker as its notifier, around the `RingRouter`, and passes the
+same tracker here.
 
 `SchedulerAlarmControl` is the host's `AlarmControl`: the connect snapshot and a client's stop,
 snooze, dismiss and report reach the scheduler through it, never through a tool call.
@@ -19,6 +19,7 @@ snooze, dismiss and report reach the scheduler through it, never through a tool 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import re
@@ -45,6 +46,7 @@ from ..contracts import (
     ToolSpec,
 )
 from ..replies import is_brief_sentence, ok_summary, render_read
+from ..schema import quote_names
 from .intents import (
     SNOOZE_MINUTES_MAX,
     match_alarms,
@@ -87,6 +89,16 @@ TZ_UNSET_REASON = "MIST_TIMEZONE unset"
 
 MAX_RING_ON = 8
 """The most endpoint names one `ring_on` may list."""
+
+RING_ON_ALLOWANCE_TOKENS = 100
+"""The most tokens the endpoint names may add to the `ring_on` description of one tool."""
+
+HERE = "here"
+"""The `ring_on` name for the endpoint the call came from."""
+
+# The allowance in characters of the JSON-encoded description, at 3 characters a token: fewer
+# than the 3.6 `ApproximateTokenCounter` assumes, so a denser counter still fits.
+_RING_ON_ALLOWANCE_CHARS = RING_ON_ALLOWANCE_TOKENS * 3
 
 _WEEKDAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 _MONTH_NAMES = (
@@ -170,21 +182,21 @@ def scheduler_reason(health: SchedulerHealth) -> str:
 class RingingTracker:
     """The scheduler's notifier, wrapping another, that remembers which occurrences ring.
 
-    `Capability.active()` is synchronous and is asked on every turn, so it cannot read the
-    store. Each `state_changed` replaces the ringing set from the occurrences it carries, unless
-    its `rev` is older than one already seen; `ring` and `stopped` adjust it between states.
-    The wrapped notifier hears every call unchanged.
+    `Capability.active()` and `Capability.turn_context()` are synchronous and are asked on
+    every turn, so they cannot read the store. Each `state_changed` replaces the ringing set
+    from the occurrences it carries, unless its `rev` is older than one already seen; `ring`
+    and `stopped` adjust it between states. The wrapped notifier hears every call unchanged.
     """
 
     def __init__(self, inner: AlarmNotifier) -> None:
         """Wrap `inner`, normally the `RingRouter`."""
         self._inner = inner
-        self._ringing: dict[str, AlarmKind] = {}
+        self._ringing: dict[str, Occurrence] = {}
         self._rev = -1
 
     async def ring(self, occurrence: Occurrence, ring_timeout_s: float) -> RingDelivery:
         """Record `occurrence` as ringing, then ring it through the wrapped notifier."""
-        self._ringing[occurrence.occurrence_id] = occurrence.record.kind
+        self._ringing[occurrence.occurrence_id] = occurrence
         return await self._inner.ring(occurrence, ring_timeout_s)
 
     async def stopped(self, occurrence_id: str) -> None:
@@ -213,15 +225,21 @@ class RingingTracker:
 
     def ringing(self, kind: AlarmKind) -> tuple[str, ...]:
         """Return the sorted ids of the occurrences of `kind` ringing now."""
-        return tuple(sorted(i for i, k in self._ringing.items() if k == kind))
+        return tuple(occurrence.occurrence_id for occurrence in self.ringing_now(kind))
+
+    def ringing_now(self, kind: AlarmKind) -> tuple[Occurrence, ...]:
+        """Return the occurrences of `kind` ringing now, by id."""
+        return tuple(
+            occurrence
+            for _, occurrence in sorted(self._ringing.items())
+            if occurrence.record.kind == kind
+        )
 
     def _take(self, occurrences: Sequence[Occurrence], rev: int) -> None:
         if rev < self._rev:
             return
         self._rev = rev
-        self._ringing = {
-            o.occurrence_id: o.record.kind for o in occurrences if o.state == "ringing"
-        }
+        self._ringing = {o.occurrence_id: o for o in occurrences if o.state == "ringing"}
 
 
 # -- Arguments ---------------------------------------------------------------------------------
@@ -238,6 +256,31 @@ RING_ON_DESCRIPTION = (
     " out to ring on every device."
 )
 """The `ring_on` description before the endpoint names are known; `refine_schema` names them."""
+
+_RING_ON_HEAD = "Where it rings, by device name: "
+_RING_ON_TAIL = (
+    f"; or '{HERE}' for the device the user is speaking to. Leave out to ring on every device."
+)
+
+
+def ring_on_description(endpoints: Sequence[str]) -> str | None:
+    """Return the `ring_on` description naming as many of `endpoints` as the allowance holds.
+
+    The names come from devices, not from MIST, so they go through `quote_names`: one JSON
+    string each, without control characters or line breaks, capped at 64 characters. They are
+    sorted, so the schema is byte-stable while the set is. The names past the allowance are
+    counted ("and N more"). None when there are no endpoints, or not even one fits.
+    """
+    quoted = [quote_names([name]) for name in sorted(set(endpoints))]
+    static = len(json.dumps(RING_ON_DESCRIPTION))
+    for listed in range(len(quoted), 0, -1):
+        names = ", ".join(quoted[:listed])
+        if listed < len(quoted):
+            names += f", and {len(quoted) - listed} more"
+        description = f"{_RING_ON_HEAD}{names}{_RING_ON_TAIL}"
+        if len(json.dumps(description)) - static <= _RING_ON_ALLOWANCE_CHARS:
+            return description
+    return None
 
 
 class SetArgs(BaseModel):
@@ -450,8 +493,11 @@ def _check_ring_on(ring_on: list[str] | None) -> None:
 class _ScheduledCapability(Capability):
     """What alarms and timers share: the store, the scheduler, the zone and the ringing hook."""
 
+    refine_allowance_tokens = RING_ON_ALLOWANCE_TOKENS
     _kind: AlarmKind
     _noun: str
+    _article: str
+    _ring_on_tool: str
 
     def __init__(
         self,
@@ -561,6 +607,38 @@ class _ScheduledCapability(Capability):
         """Return True while an occurrence of this kind rings."""
         return self._ringing is not None and bool(self._ringing.ringing(self._kind))
 
+    def turn_context(self, session_id: str) -> tuple[str, ...]:
+        """Return one line for each occurrence of this kind ringing now: its label and where.
+
+        The tracker holds them in memory, so this does no I/O. A label is the user's words and
+        an endpoint name a device's, so both go through `quote_names`.
+        """
+        if self._ringing is None:
+            return ()
+        return tuple(
+            _ringing_line(self._article, occurrence)
+            for occurrence in self._ringing.ringing_now(self._kind)
+        )
+
+    def refine_schema(self, tool: str, schema: dict[str, object]) -> dict[str, object]:
+        """Name the ring endpoints, read now, in the `ring_on` description.
+
+        `ring_on` stays a list of free strings, never an enum: the endpoints change while the
+        backend runs, and the call checks each name against them.
+        """
+        if tool != self._ring_on_tool:
+            return schema
+        description = ring_on_description(self._endpoints())
+        properties = schema.get("properties")
+        if (
+            description is None
+            or not isinstance(properties, dict)
+            or not isinstance(properties.get("ring_on"), dict)
+        ):
+            return schema
+        ring_on = {**properties["ring_on"], "description": description}
+        return {**schema, "properties": {**properties, "ring_on": ring_on}}
+
     async def on_active_utterance(self, utterance: str, session_id: str) -> ToolOutcome | None:
         """Stop or snooze what rings on a stop or snooze phrase; None for anything else.
 
@@ -661,10 +739,22 @@ class _ScheduledCapability(Capability):
             summary = f"{done} {self._noun}s stopped."
         return ToolOutcome(status="ok", summary=summary, data={"count": done})
 
-    def _ring_on(self, names: list[str] | None) -> tuple[str, ...] | ToolOutcome | None:
-        """Return `names` as a ring target, or the outcome naming an endpoint that is unknown."""
+    def _ring_on(
+        self, names: list[str] | None, ctx: InvocationContext
+    ) -> tuple[str, ...] | ToolOutcome | None:
+        """Return `names` as a ring target, or the outcome naming an endpoint that is unknown.
+
+        `here` is the call's endpoint, else the session's, else the turn endpoint.
+        """
         if names is None:
             return None
+        if any(name.strip().casefold() == HERE for name in names):
+            here = ctx.endpoint
+            if here is None and self._endpoint_of is not None:
+                here = self._endpoint_of(ctx.session_id)
+            if here is None:
+                here = self._turn_endpoint
+            names = [here if name.strip().casefold() == HERE else name for name in names]
         known = tuple(self._endpoints())
         unknown = [name for name in names if name not in known]
         if unknown:
@@ -692,6 +782,8 @@ class AlarmsCapability(_ScheduledCapability):
     description = "Set, list, cancel and silence alarms"
     _kind: AlarmKind = "alarm"
     _noun = "alarm"
+    _article = "An alarm"
+    _ring_on_tool = ALARMS_SET
 
     def __init__(
         self,
@@ -766,6 +858,7 @@ class AlarmsCapability(_ScheduledCapability):
                 summarize=_summarize_ringing,
                 ack="Silencing the alarm.",
                 view="alarms",
+                pinned=True,
             ),
         )
 
@@ -812,7 +905,7 @@ class AlarmsCapability(_ScheduledCapability):
     async def _set(
         self, args: SetArgs, ctx: InvocationContext, scheduler: AlarmScheduler, tz: tzinfo
     ) -> ToolOutcome:
-        ring_on = self._ring_on(args.ring_on)
+        ring_on = self._ring_on(args.ring_on, ctx)
         if isinstance(ring_on, ToolOutcome):
             return ring_on
         request = _alarm_request(args, ctx.now, tz, ring_on)
@@ -950,6 +1043,8 @@ class TimersCapability(_ScheduledCapability):
     description = "Start, list, cancel and stop timers"
     _kind: AlarmKind = "timer"
     _noun = "timer"
+    _article = "A timer"
+    _ring_on_tool = TIMERS_START
 
     def __init__(
         self,
@@ -1021,6 +1116,7 @@ class TimersCapability(_ScheduledCapability):
                 summarize=lambda args: "stop the ringing timer",
                 ack="Stopping the timer.",
                 view="timers",
+                pinned=True,
             ),
         )
 
@@ -1067,7 +1163,7 @@ class TimersCapability(_ScheduledCapability):
     async def _start_timer(
         self, args: TimerStartArgs, ctx: InvocationContext, scheduler: AlarmScheduler
     ) -> ToolOutcome:
-        ring_on = self._ring_on(args.ring_on)
+        ring_on = self._ring_on(args.ring_on, ctx)
         if isinstance(ring_on, ToolOutcome):
             return ring_on
         total = args.total_s()
@@ -1497,6 +1593,14 @@ def _duration_phrase(seconds: int) -> str:
         if value
     ]
     return _join(parts) or "0 seconds"
+
+
+def _ringing_line(article: str, occurrence: Occurrence) -> str:
+    label = occurrence.record.label
+    named = f"{article} labelled {quote_names([label])}" if label else article
+    ring_on = occurrence.ring_on
+    where = "every device" if ring_on == "all" else quote_names(ring_on)
+    return f"{named} is ringing now, on {where}."
 
 
 def _labelled(label: str | None, phrase: str) -> str:
