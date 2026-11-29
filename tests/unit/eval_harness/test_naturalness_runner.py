@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -164,9 +165,28 @@ class TestRun:
         assert all(c.thinking.enabled is False for c in voice)
         assert len(provider.calls) == 5
 
-    def test_the_source_sidecar_is_never_opened_in_place(self, live: dict[str, Path]) -> None:
+    def test_the_source_sidecar_is_never_opened_in_place(
+        self, live: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A read leaves the file's bytes alone and SQLite removes its `-wal` and `-shm` on
+        # close, so only the connections themselves show an in-place open.
+        opened: set[Path] = set()
+        connect = sqlite3.connect
+
+        def recording_connect(database, *args, **kwargs):
+            name = str(database)
+            if name.startswith("file:"):
+                name = name[len("file:") :].split("?", 1)[0]
+            if name and name != ":memory:":
+                opened.add(Path(name).resolve())
+            return connect(database, *args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", recording_connect)
         before = _file_digest(live["db"])
         _run(live, "--label", "cand", "--conv", "S1", provider=FakeStreamingLLMProvider(_passes()))
+        assert opened, "the run opened no database, so the recorder saw nothing"
+        given = {live["db"].resolve(), Path(f"{live['db']}-wal").resolve()}
+        assert not opened & given
         assert _file_digest(live["db"]) == before
         assert not Path(f"{live['db']}-wal").exists()
         assert not Path(f"{live['db']}-shm").exists()
@@ -197,8 +217,6 @@ class TestRewrite:
         shutil.copyfile(live["db"], copy)
         counts = runner.rewrite_sidecar_paths(copy, str(live["root"]), "/run/vault")
         assert counts == {"paths_rewritten": 2, "paths_relative": 1, "paths_outside_root": 0}
-        import sqlite3
-
         with sqlite3.connect(copy) as conn:
             paths = {row[0] for row in conn.execute("SELECT DISTINCT path FROM vault_chunks")}
         assert paths == {
