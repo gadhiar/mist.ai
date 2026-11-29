@@ -9,6 +9,7 @@ import pytest
 
 from backend.knowledge.config import (
     LLM_ROLES,
+    PERSONA_STYLES,
     ContextBudgetConfig,
     FilewatcherConfig,
     KnowledgeConfig,
@@ -18,6 +19,7 @@ from backend.knowledge.config import (
     VaultConfig,
 )
 from backend.memory.config import MEMORY_ENV_VARS, MemoryConfig
+from tests.mocks.config import build_test_config
 
 
 @contextmanager
@@ -620,6 +622,52 @@ class TestRebuildDeterminismStamps:
 
         assert config.extraction_version == EXTRACTION_VERSION
         assert config.model_hash == "gemma-4-e4b-q5-k-m-carteakey-full-v1"
+
+
+class TestKnowledgeConfigPersonaStyle:
+    """`MIST_PERSONA_STYLE` picks the persona render; production stays the default.
+
+    The eval runners and the tests build from the defaults, so a default other than
+    `production` would measure a persona the daily instance does not run.
+    """
+
+    def test_the_two_styles(self):
+        assert PERSONA_STYLES == ("production", "voice_guide")
+
+    def test_a_test_config_has_the_production_style(self):
+        assert build_test_config().persona_style == "production"
+
+    def test_from_env_unset_is_production(self):
+        with _env(MIST_PERSONA_STYLE=None):
+            assert KnowledgeConfig.from_env().persona_style == "production"
+
+    def test_from_env_blank_is_production(self):
+        with _env(MIST_PERSONA_STYLE="  "):
+            assert KnowledgeConfig.from_env().persona_style == "production"
+
+    def test_from_env_reads_voice_guide(self):
+        with _env(MIST_PERSONA_STYLE="voice_guide"):
+            assert KnowledgeConfig.from_env().persona_style == "voice_guide"
+
+    def test_from_env_strips_the_value(self):
+        with _env(MIST_PERSONA_STYLE=" voice_guide\n"):
+            assert KnowledgeConfig.from_env().persona_style == "voice_guide"
+
+    def test_from_env_reads_production(self):
+        with _env(MIST_PERSONA_STYLE="production"):
+            assert KnowledgeConfig.from_env().persona_style == "production"
+
+    @pytest.mark.parametrize("value", ["voice-guide", "Voice_Guide", "guide"])
+    def test_from_env_refuses_an_unknown_value_naming_the_variable(self, value):
+        with (
+            _env(MIST_PERSONA_STYLE=value),
+            pytest.raises(ValueError, match="MIST_PERSONA_STYLE") as raised,
+        ):
+            KnowledgeConfig.from_env()
+        message = str(raised.value)
+        assert "production" in message
+        assert "voice_guide" in message
+        assert repr(value) in message
 
 
 class TestEmbeddingConfigDeviceDefault:

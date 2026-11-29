@@ -733,7 +733,7 @@ class ContextBudgetPlanner:
         left, capped also at `retrieval_budget_ratio` of the flex budget.
 
         Args:
-            persona_text: Serialized persona block (MistContext.as_system_prompt_block).
+            persona_text: Serialized persona block (MistContext.as_system_prompt_block or as_conversation_block).
             static_text: Static system-template body.
             retrieval_result: Auto-RAG result (or None if retrieval was skipped).
             history: Conversation history messages in chronological order.

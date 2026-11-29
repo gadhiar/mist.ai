@@ -81,6 +81,13 @@ class EmbeddingConfig:
 LLMRole = Literal["conversation"]
 LLM_ROLES: tuple[LLMRole, ...] = ("conversation",)
 
+# How the conversation prompt renders the persona. `production` is the seeded
+# identity with its rules and the casual-register line; `voice_guide` is the
+# identity without rules and the voice guide in `personality.yaml`. One value
+# drives both halves, so the identity block and the register line cannot mix.
+PersonaStyle = Literal["production", "voice_guide"]
+PERSONA_STYLES: tuple[PersonaStyle, ...] = ("production", "voice_guide")
+
 
 @dataclass(frozen=True, slots=True)
 class LLMEndpoint:
@@ -813,6 +820,11 @@ class KnowledgeConfig:
         0.4  # Similarity threshold for auto-injection (lowered for permissive matching)
     )
 
+    # The persona render (`MIST_PERSONA_STYLE`). The handler reads it for the
+    # identity block and the server passes it to `PersonaRegister.load` for the
+    # register line, so one value reaches both.
+    persona_style: PersonaStyle = "production"
+
     def __post_init__(self):
         """Ensure sub-configs are never None."""
         if self.event_store is None:
@@ -840,7 +852,19 @@ class KnowledgeConfig:
 
     @classmethod
     def from_env(cls) -> "KnowledgeConfig":
-        """Load complete configuration from environment."""
+        """Load complete configuration from environment.
+
+        Raises:
+            ValueError: `MIST_PERSONA_STYLE` is set to a value outside
+                `PERSONA_STYLES`, so a typo stops the backend at startup
+                rather than falling back to a persona nobody chose.
+        """
+        persona_style = os.getenv("MIST_PERSONA_STYLE", "").strip() or "production"
+        if persona_style not in PERSONA_STYLES:
+            raise ValueError(
+                f"MIST_PERSONA_STYLE must be one of {', '.join(PERSONA_STYLES)}, "
+                f"not {persona_style!r}"
+            )
         return cls(
             neo4j=Neo4jConfig.from_env(),
             llm=LLMConfig.from_env(),
@@ -869,6 +893,7 @@ class KnowledgeConfig:
             auto_inject_docs=os.getenv("AUTO_INJECT_DOCS", "true").lower() == "true",
             auto_inject_limit=int(os.getenv("AUTO_INJECT_LIMIT", "3")),
             auto_inject_threshold=float(os.getenv("AUTO_INJECT_THRESHOLD", "0.4")),
+            persona_style=persona_style,
         )
 
 

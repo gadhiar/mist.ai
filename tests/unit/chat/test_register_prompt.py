@@ -9,6 +9,7 @@ register.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from typing import Literal
 
@@ -73,9 +74,9 @@ class _PlanSpy:
 
 
 def _handler(
-    passes: int = 2, *, register_prompt: str | None = None
+    passes: int = 2, *, register_prompt: str | None = None, persona_style: str = "production"
 ) -> tuple[ConversationHandler, FakeStreamingLLMProvider, _PlanSpy]:
-    config = build_test_config()
+    config = dataclasses.replace(build_test_config(), persona_style=persona_style)
     config.context_budget = ContextBudgetConfig(context_window=32768)
     provider = FakeStreamingLLMProvider(
         [ScriptedPass(chunks=[f"Reply {n} is here."]) for n in range(1, passes + 1)]
@@ -144,6 +145,19 @@ class TestRegisterPromptInThePrefix:
         assert messages[0] == {"role": "system", "content": persona}
         assert messages[1] == {"role": "system", "content": REGISTER_LINE}
         assert sum(REGISTER_LINE in m["content"] for m in messages) == 1
+
+    @pytest.mark.asyncio
+    async def test_the_voice_guide_style_sits_after_the_conversation_block(self):
+        guide = "You are a test persona.\n\nHow you talk:\n- Answer first."
+        handler, provider, _ = _handler(1, register_prompt=guide, persona_style="voice_guide")
+        await _run_turn(handler, "what is on today", spoken=False)
+        messages = provider.calls[0].messages
+        persona = MistContext(
+            display_name="MIST", pronouns="she/her", self_concept=""
+        ).as_conversation_block()
+        assert messages[0] == {"role": "system", "content": persona}
+        assert messages[1] == {"role": "system", "content": guide}
+        assert sum(guide in m["content"] for m in messages) == 1
 
     @pytest.mark.asyncio
     async def test_absent_when_not_given(self):

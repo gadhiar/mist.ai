@@ -640,6 +640,12 @@ _STATIC_IDENTITY_HEADER = (
     "You are MIST, a conversational AI assistant with a personal knowledge graph.\n\n"
 )
 
+# The no-seed header of the `voice_guide` persona style: the identity line
+# `MistContext.as_conversation_block()` opens with for the fallback identity
+# (MIST, she/her), so the persona opens the same way seeded or not.
+# `_STATIC_IDENTITY_HEADER` stays the production style's header.
+_CONVERSATION_IDENTITY_HEADER = "You are MIST (she/her).\n\n"
+
 _STATIC_SYSTEM_TEMPLATE_BODY = """\
 === MEMORY ARCHITECTURE ===
 
@@ -4251,8 +4257,11 @@ class ConversationHandler:
             session: Conversation session.
             max_history: History message cap handed to the history strategy.
             retrieval_result: Optional hybrid retrieval result from auto-RAG.
-            mist_context: Optional MistContext to prepend as persona block.
-                When None, falls back to the legacy full static template.
+            mist_context: Optional MistContext to prepend as persona block:
+                `as_system_prompt_block()` in the `production` persona style,
+                `as_conversation_block()` in `voice_guide`
+                (`config.persona_style`). When None, falls back to the full
+                static template behind the style's identity header.
             max_output_tokens: Expected output budget for the coming LLM call.
                 Subtracted from the total budget so pruning leaves headroom.
             pending_user_message: The current turn's user message, not yet
@@ -4281,9 +4290,19 @@ class ConversationHandler:
             token estimates the turn reports.
         """
         # Compute persona + static text first so the planner can account for them.
-        persona_text = mist_context.as_system_prompt_block() if mist_context is not None else None
+        # The persona style picks the identity block and the no-seed header;
+        # production keeps the contract block and the static header.
+        voice_guide = self.config.persona_style == "voice_guide"
+        if mist_context is None:
+            persona_text = None
+        elif voice_guide:
+            persona_text = mist_context.as_conversation_block()
+        else:
+            persona_text = mist_context.as_system_prompt_block()
         if mist_context is not None:
             static_template = _STATIC_SYSTEM_TEMPLATE_BODY
+        elif voice_guide:
+            static_template = _CONVERSATION_IDENTITY_HEADER + _STATIC_SYSTEM_TEMPLATE_BODY
         else:
             static_template = _STATIC_IDENTITY_HEADER + _STATIC_SYSTEM_TEMPLATE_BODY
         if self._capability_host is not None:
