@@ -647,10 +647,9 @@ _STATIC_IDENTITY_HEADER = (
 # `_STATIC_IDENTITY_HEADER` stays the production style's header.
 _CONVERSATION_IDENTITY_HEADER = "You are MIST (she/her).\n\n"
 
-# The body is three sections. The memory and guidelines sections are this goal's texts, the
-# imperative wordings the H1 naturalness probe measured; the tool rules are the capability
-# goal's, kept byte-identical so either goal can change its own sections without touching the
-# other's.
+# The body is three sections. The memory and guidelines sections are the imperative wordings
+# the H1 naturalness probe measured. The tool rules are the capability layer's text, kept
+# byte-identical so either part can change without touching the other.
 
 # What MIST remembers and how it reaches her: the most relevant of it arrives each turn inside
 # the `<context>` block, which this section explains once for every part the block carries.
