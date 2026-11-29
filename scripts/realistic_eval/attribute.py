@@ -1387,7 +1387,7 @@ def _gate(evidence: Evidence, evaluated: Sequence[Case], labels: Mapping[str, Ca
     )
     return {
         "row7_cases": len(row7),
-        "test_cases": len(evaluated),
+        "evaluated_cases": len(evaluated),
         "share": _r(share),
         "share_threshold": GATE_SHARE,
         "a12b_c5": {s: counts[s] for s in STATUSES},

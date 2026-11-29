@@ -1071,7 +1071,8 @@ def test_the_31b_gate_reads_row7_labels_only(synthetic_cases):
     gate = w.run().doc["gate_31b"]
     assert gate["row7_cases"] == 2
     assert gate["model_unstable_cases"] == 2
-    assert gate["test_cases"] == 4
+    assert gate["evaluated_cases"] == 4
+    assert "test_cases" not in gate
     assert gate["a12b_c5"]["fail"] == 2
     assert gate["share"] == 0.5
     assert gate["holds"] is True
@@ -1085,7 +1086,7 @@ def test_the_31b_gate_fails_when_12b_mostly_passes(synthetic_cases):
         w.grade(cid, "A-12B", "C5", cid != S)
     gate = w.run().doc["gate_31b"]
     assert gate["row7_cases"] == 4
-    assert gate["test_cases"] == 6
+    assert gate["evaluated_cases"] == 6
     assert gate["a12b_c5"] == {"fail": 1, "pass": 3, "not_judged": 0, "not_run": 0}
     assert gate["holds"] is False
 

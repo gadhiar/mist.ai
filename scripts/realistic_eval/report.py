@@ -441,7 +441,7 @@ def _gate(doc: Mapping) -> list[str]:
         ("measure", "value"),
         (
             ("row 7 cases", gate["row7_cases"]),
-            ("evaluated test cases", gate["test_cases"]),
+            ("evaluated test cases", gate["evaluated_cases"]),
             ("row 7 share", _pct(gate["share"])),
             ("share threshold", _pct(gate["share_threshold"])),
             ("A-12B C5 fail / pass", f"{a12b['fail']} / {a12b['pass']}"),
