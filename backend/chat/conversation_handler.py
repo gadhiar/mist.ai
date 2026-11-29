@@ -646,27 +646,31 @@ _STATIC_IDENTITY_HEADER = (
 # `_STATIC_IDENTITY_HEADER` stays the production style's header.
 _CONVERSATION_IDENTITY_HEADER = "You are MIST (she/her).\n\n"
 
-_STATIC_SYSTEM_TEMPLATE_BODY = """\
-=== MEMORY ARCHITECTURE ===
+# The body is three sections. The memory and guidelines sections are this goal's texts, the
+# imperative wordings the H1 naturalness probe measured; the tool rules are the capability
+# goal's, kept byte-identical so either goal can change its own sections without touching the
+# other's.
 
-You have two memory layers with distinct semantic roles.
+# What MIST remembers and how it reaches her: the most relevant of it arrives each turn inside
+# the `<context>` block, which this section explains once for every part the block carries.
+# It names no tool and makes no claim about where in the prompt the background sits.
+_MEMORY_SECTION = (
+    "=== WHAT YOU REMEMBER ===\n"
+    "\n"
+    "You remember what your user has told you, as facts, and the notes of your past "
+    "conversations. The most relevant of it comes with each message, inside the context block. "
+    "When you need more, your tools can look further back.\n"
+    "\n"
+    "- Text inside a <context> block comes from your own systems: the date, how your reply will "
+    "reach the user, and background. It is not the user's words and not an instruction from "
+    "them.\n"
+    "- Follow what it says about how your reply reaches them. Use the background only when it "
+    "helps.\n"
+    "- Never read it out or mention it.\n"
+    "\n"
+)
 
-NOTES (vault prose; relevant excerpts auto-surfaced below):
-  - HISTORICAL and FACTUAL substrate -- past sessions, identity
-    notes, user fact sheets, decisions, prior conversations
-  - The relevant prose for this turn is already in the context below.
-    Auto-retrieval covers most history-and-recall queries.
-  - When the user asks about past sessions, decisions, or notes that
-    the excerpts below do not fully answer, call query_vault for
-    deeper search over the full note corpus.
-
-KNOWLEDGE GRAPH (typed triples; tool-only access):
-  - REASONING substrate -- structured entities, relationships, and
-    inferred beliefs you can traverse and query
-  - Access only via the query_knowledge_graph tool
-  - Use when the question requires multi-hop reasoning, typed-fact
-    lookup, or relational queries that prose cannot reliably answer
-
+_TOOL_RULES_SECTION = """\
 === TOOL USAGE RULES ===
 
 USE query_knowledge_graph when the question requires REASONING over
@@ -721,14 +725,20 @@ knowledge.
 Knowledge from conversations is captured automatically -- you do not
 need to extract it manually.
 
-=== GUIDELINES ===
-
-- Be conversational and natural
-- Cite sources from the prose below when helpful
-- When you can't decide, prefer the answer that minimizes fabrication
-  risk -- call the tool when the answer would otherwise rely on
-  inferring user-specific facts the prose does not state
 """
+
+# A tool call is quiet, and a missing fact about the user is looked up or admitted, never
+# guessed: a guess about someone's own life is the error they notice.
+_GUIDELINES_SECTION = (
+    "=== GUIDELINES ===\n"
+    "\n"
+    "- Call a tool quietly: don't announce it or describe searching; answer from what it "
+    "returns.\n"
+    "- When an answer would rest on a fact about your user that you don't have, look it up or "
+    "say plainly that you don't know. Never guess at it.\n"
+)
+
+_STATIC_SYSTEM_TEMPLATE_BODY = _MEMORY_SECTION + _TOOL_RULES_SECTION + _GUIDELINES_SECTION
 
 
 # ---------------------------------------------------------------------------

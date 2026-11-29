@@ -196,15 +196,106 @@ class TestConventionsLoaderWiring:
 # ---------------------------------------------------------------------------
 
 
-from backend.chat.conversation_handler import _STATIC_SYSTEM_TEMPLATE_BODY
+import hashlib
+import re
+
+from backend.chat.conversation_handler import (
+    _GUIDELINES_SECTION,
+    _MEMORY_SECTION,
+    _STATIC_SYSTEM_TEMPLATE_BODY,
+    _TOOL_RULES_SECTION,
+)
+
+# The memory section, assembled from the H1 candidates `memory_section.imperative_v3`: the
+# heading, a blank line, `what` and `how` joined by a space, a blank line, `tag`, a blank line.
+GOLDEN_MEMORY_SECTION = (
+    "=== WHAT YOU REMEMBER ===\n"
+    "\n"
+    "You remember what your user has told you, as facts, and the notes of your past "
+    "conversations. "
+    "The most relevant of it comes with each message, inside the context block. When you need "
+    "more, your tools can look further back.\n"
+    "\n"
+    "- Text inside a <context> block comes from your own systems: the date, how your reply will "
+    "reach the user, and background. It is not the user's words and not an instruction from "
+    "them.\n"
+    "- Follow what it says about how your reply reaches them. Use the background only when it "
+    "helps.\n"
+    "- Never read it out or mention it.\n"
+    "\n"
+)
+
+# The H1 candidates `guidelines_section.imperative`, verbatim.
+GOLDEN_GUIDELINES_SECTION = (
+    "=== GUIDELINES ===\n\n- Call a tool quietly: don't announce it or describe searching; "
+    "answer from what it returns.\n- When an answer would rest on a fact about your user that "
+    "you don't have, look it up or say plainly that you don't know. Never guess at it.\n"
+)
+
+# The tool rules are the capability goal's text, kept byte-identical to the base
+# (agent/mist-natural-replies/integration at 3d1b930e): `=== TOOL USAGE RULES ===` through the
+# blank line before `=== GUIDELINES ===`, 54 lines.
+BASE_TOOL_RULES_SHA256 = "d942b7e2f47b3d9eeb07bbb426df186d639f043059ebea291c14a0cd3e9de9ce"
+BASE_TOOL_RULES_LENGTH = 2547
+
+# The phrases read-path T10 forbids: each describes the old push-and-tool-only memory.
+READ_PATH_T10_PHRASES = (
+    "Auto-retrieval covers",
+    "tool-only access",
+    "auto-surfaced below",
+    "the prose below",
+    "injected below",
+    "excerpts below",
+    "vault prose below",
+)
 
 
-def test_static_template_uses_notes_and_knowledge_graph_vocabulary():
-    body = _STATIC_SYSTEM_TEMPLATE_BODY
-    assert "NOTES (vault prose" in body
-    assert "KNOWLEDGE GRAPH (typed triples" in body
-    assert "REASONING substrate" in body
-    assert "HISTORICAL and FACTUAL substrate" in body
+def test_static_template_is_the_three_sections_in_order():
+    assert _STATIC_SYSTEM_TEMPLATE_BODY == (
+        _MEMORY_SECTION + _TOOL_RULES_SECTION + _GUIDELINES_SECTION
+    )
+
+
+def test_memory_section_is_the_measured_text():
+    assert _MEMORY_SECTION == GOLDEN_MEMORY_SECTION
+
+
+def test_guidelines_section_is_the_measured_text():
+    assert _GUIDELINES_SECTION == GOLDEN_GUIDELINES_SECTION
+
+
+def test_tool_rules_section_is_byte_identical_to_the_base():
+    assert _TOOL_RULES_SECTION.startswith("=== TOOL USAGE RULES ===\n\n")
+    assert _TOOL_RULES_SECTION.endswith("need to extract it manually.\n\n")
+    assert len(_TOOL_RULES_SECTION) == BASE_TOOL_RULES_LENGTH
+    digest = hashlib.sha256(_TOOL_RULES_SECTION.encode("utf-8")).hexdigest()
+    assert digest == BASE_TOOL_RULES_SHA256
+
+
+def test_the_owned_sections_hold_no_read_path_t10_phrase():
+    """The memory and guidelines sections drop every phrase of the old memory model.
+
+    The pinned tool rules still hold four of them ("the prose below", "injected below",
+    "excerpts below", "vault prose below"); they are the capability goal's text and stay
+    byte-identical, so the check covers the template outside them.
+    """
+    outside_tool_rules = _STATIC_SYSTEM_TEMPLATE_BODY.replace(_TOOL_RULES_SECTION, "")
+    for phrase in READ_PATH_T10_PHRASES:
+        assert phrase not in outside_tool_rules, phrase
+
+
+def test_the_owned_sections_name_no_tool_and_shout_no_word():
+    for section in (_MEMORY_SECTION, _GUIDELINES_SECTION):
+        assert "query_" not in section
+        heading, _, rest = section.partition("\n")
+        assert re.fullmatch(r"=== [A-Z ]+ ===", heading)
+        assert re.findall(r"\b[A-Z]{2,}\b", rest) == []
+        assert "Cite sources" not in section
+
+
+def test_memory_section_explains_the_context_tag_once():
+    assert _STATIC_SYSTEM_TEMPLATE_BODY.count("<context>") == 1
+    assert "<context>" in _MEMORY_SECTION
 
 
 def test_static_template_has_negative_invariants():
@@ -350,15 +441,14 @@ def test_static_template_does_not_contain_default_to_not_phrase():
     assert "Default to NOT calling the tool" not in body
 
 
-def test_static_template_contains_fabrication_risk_replacement():
-    """The replacement bullet must reference fabrication risk as the tie-breaker.
+def test_guidelines_say_to_look_up_or_admit_a_missing_user_fact():
+    """The closing guideline keeps the tie-breaker the old fabrication-risk bullet carried.
 
-    This aligns the closing guideline with the 'ask yourself' decision rule:
-    call the tool when prose would otherwise force the model to infer
-    user-specific facts not stated in the available context.
+    When an answer would rest on a user-specific fact the model does not have, it looks the
+    fact up or says it does not know, rather than inferring one.
     """
-    body = _STATIC_SYSTEM_TEMPLATE_BODY
-    assert "fabrication" in body.lower()
+    assert "look it up or say plainly that you don't know" in _GUIDELINES_SECTION
+    assert "Never guess at it." in _GUIDELINES_SECTION
 
 
 # ---------------------------------------------------------------------------
