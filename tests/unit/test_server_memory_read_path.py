@@ -217,6 +217,17 @@ async def test_a_config_error_propagates(recorder, monkeypatch):
         await start(runtime_for(handler()))
 
 
+@pytest.mark.asyncio
+async def test_an_unknown_placement_raises_naming_it_before_any_build(recorder):
+    live = handler(_context_budget_config=SimpleNamespace(delta_placement="system_head"))
+
+    with pytest.raises(MemoryConfigError, match="'system_head'"):
+        await start(runtime_for(live))
+
+    assert recorder.calls == []
+    assert server._memory_read_path is None
+
+
 @pytest.mark.parametrize("error", [MemoryIndexError, MemoryRerankError])
 @pytest.mark.asyncio
 async def test_an_index_or_reranker_error_logs_one_error_and_returns_none(
