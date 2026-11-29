@@ -73,6 +73,7 @@ Python backend repository. Frontend is in a separate repo at `./mist-frontend/` 
     - `markers.py` - The forced-reply markers each reply is checked for
     - `worksheet.py`, `pairs.py`, `owner_sheet.py` - Blinded judge worksheets, forced-choice pair sheets and the owner sheet, each with a separate key
     - `score.py`, `score_pairs.py` - Sign tests, agreement and verdicts over the judged lines
+    - `recall.py` - The recall sub-eval: blinded recall sheets and the scorer of used, missed and wrong
 - `daily/` - The daily instance's host tools
   - `instance.py` - Host CLI for a daily instance root (init, release-build, up, status, gaming mode, night extraction, backups, restore drill, promote)
   - `volume_safety.py` - Refuses `down -v`, `rm -v` and `volume rm` before any `instance.py` command runs

@@ -16,6 +16,7 @@ verdicts. Nothing here writes to a live graph, vault or sidecar.
 | `pairs.py` | Forced-choice pair worksheets (X or Y, no tie) and their key. |
 | `owner_sheet.py` | A blinded sheet of key items for the owner to mark natural or not. |
 | `score.py` | Rubric scores: per-variant rates, seed spread, each comparison's sign test and verdict, judge agreement, owner validity, instrument parity. |
+| `recall.py` | The recall sub-eval: `sheet` writes blinded recall sheets and their key; `score` gives `used`, `missed` and `wrong` rates per arm and question kind, sign tests on `used`, and the recall rule inputs. |
 | `score_pairs.py` | Pair scores: the second variant's win rate and sign test, and the decision for the two comparisons a pair decides. |
 
 ## Variants and arms
@@ -52,6 +53,11 @@ no text, path or heading of any vault note.
    `score_pairs`.
 5. For the owner check, write `owner_sheet` from the score key and pass the owner's
    `<conv> <turn> r<k> yes|no` lines to `score --owner`.
+
+Recall: run `runner --recall <file.jsonl>` (rows `{qid, question, reference}`; a `d` qid is a
+recency question, any other content), write sheets with `recall sheet --recall <file> --run-dir
+<run> --out-dir <dir> --key-out <key.json>`, collect lines `<qid> r<k> used|missed|wrong`, and
+score them with `recall score --key <key.json> --judgements <lines> --out <score.json>`.
 
 A turn is natural when its `overall` is 4 or 5. Each comparison is a paired, one-sided sign test
 on `overall`, with ties dropped: `p_arm_better` is P(X >= arm wins) for X ~ Binomial(n, 1/2).
