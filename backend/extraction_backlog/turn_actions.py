@@ -82,10 +82,7 @@ def _turn_action(record: object) -> TurnAction | None:
     if not isinstance(tool, str) or not isinstance(status, str):
         return None
     args = record.get("args")
-    if status == _INVALID_ARGS or not isinstance(args, str):
-        arguments = ""
-    else:
-        arguments = _cut(args)
+    arguments = "" if status == _INVALID_ARGS or not isinstance(args, str) else _cut(args)
     return TurnAction(tool=tool, arguments=arguments, status=status)
 
 
