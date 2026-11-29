@@ -67,6 +67,11 @@ def test_the_report_is_ascii_and_holds_no_fixture_string(doc, synthetic_cases):
     assert sorted(s for s in strings if s in text) == []
 
 
+def test_the_31b_gate_renders_its_evaluated_cases(doc):
+    doc["gate_31b"]["evaluated_cases"] = 4321
+    assert "| evaluated test cases | 4321 |" in report.render(doc)
+
+
 def test_missing_values_render_as_a_dash(doc):
     doc["headline"]["greedy"]["rate"] = None
     doc["headline"]["greedy"]["ci"] = None

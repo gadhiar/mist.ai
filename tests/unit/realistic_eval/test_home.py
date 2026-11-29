@@ -319,7 +319,7 @@ def _fake_home_assistant() -> jinja2.Environment:
         "light.pantry_bulb": _State(
             "light.pantry_bulb", "on", {"friendly_name": "Pantry bulb", "brightness": 128}
         ),
-        # A Hue room group: Home Assistant holds its members as a set; the colour tuples are
+        # A light group: Home Assistant holds its members as a set; the colour tuples are
         # ordered values that must not be sorted.
         "light.pantry_room": _State(
             "light.pantry_room",

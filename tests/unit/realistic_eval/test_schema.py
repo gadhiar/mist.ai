@@ -335,7 +335,7 @@ INVALID = [
     ),
     pytest.param(
         schema.CC_RUN,
-        lambda r: r.update(prompt_file="D:/mist/realistic-eval/cc/prompt.txt"),
+        lambda r: r.update(prompt_file="Q:/example/evals/prompt.txt"),
         "prompt_file",
         id="cc-run-absolute",
     ),
