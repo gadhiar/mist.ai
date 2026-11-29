@@ -382,8 +382,9 @@ class TurnDeltaPart:
 
     The delta goes after the history, in the final user message (or one
     system message directly before it), so a change in it never invalidates
-    the cached prefix of the next prompt. `kind` orders and labels the block
-    when it is rendered. `prunable` marks a block the planner may shorten to
+    the cached prefix of the next prompt. `kind` orders the block inside the
+    one `<context>` tag it is rendered in; it adds no label, so `text` says
+    what the block is. `prunable` marks a block the planner may shorten to
     fit the delta budget (retrieval, memory); the others are charged whole.
     No producer of `clock` or `memory` parts exists yet. `register` asks a
     `tts` turn for a short spoken reply; it is in the delta rather than the
