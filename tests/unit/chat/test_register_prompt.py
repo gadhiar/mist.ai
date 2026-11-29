@@ -11,13 +11,21 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from pathlib import Path
 from typing import Literal
 
 import pytest
 
 from backend.chat.context_budget import TurnDeltaPart
-from backend.chat.conversation_handler import SPOKEN_REGISTER_TEXT, ConversationHandler
+from backend.chat.conversation_handler import (
+    _GUIDELINES_SECTION,
+    _MEMORY_SECTION,
+    _STATIC_SYSTEM_TEMPLATE_BODY,
+    SPOKEN_REGISTER_TEXT,
+    ConversationHandler,
+)
 from backend.chat.mist_context import MistContext
+from backend.chat.persona_register import PersonaRegister
 from backend.chat.turn_scope import TurnDelivery, TurnRequest, TurnScope
 from backend.knowledge.config import ContextBudgetConfig
 from backend.knowledge.models import RetrievalResult
@@ -29,6 +37,7 @@ from tests.mocks.streaming_llm import FakeStreamingLLMProvider, ScriptedPass
 from tests.unit.conftest import make_test_conventions_loader
 
 REGISTER_LINE = "Keep a casual but respectful register."
+VOICE_PROFILES_ROOT = Path(__file__).resolve().parents[3] / "voice_profiles"
 
 
 class _NoopExtractionPipeline:
@@ -126,11 +135,36 @@ async def _run_turn(
     return scope
 
 
-def test_spoken_register_text_is_the_fixed_sentence():
+def test_spoken_register_text_is_the_measured_text():
+    """The H1 candidates `spoken_register.imperative`, verbatim."""
     assert SPOKEN_REGISTER_TEXT == (
-        "This reply is spoken. Answer in one to three short sentences, and offer more on "
-        "screen or on request."
+        "This reply is spoken aloud. Answer first, in one or two short sentences, three at most "
+        "unless asked for more, and stop once it's answered. No lists, markdown or symbols."
     )
+
+
+def _voice_turn_texts() -> dict[str, str]:
+    """Every fixed text a voice turn on `tts` can receive from this goal's prompt."""
+    texts = {
+        "spoken register": SPOKEN_REGISTER_TEXT,
+        "memory section": _MEMORY_SECTION,
+        "guidelines section": _GUIDELINES_SECTION,
+        "static template": _STATIC_SYSTEM_TEMPLATE_BODY,
+    }
+    for style in ("voice_guide", "production"):
+        persona = PersonaRegister.load(VOICE_PROFILES_ROOT, "mist", style=style)
+        texts[f"{style} register line"] = persona.prompt_line()
+    guide = PersonaRegister.load(VOICE_PROFILES_ROOT, "mist", style="voice_guide")
+    assert guide.voice_guide, "the mist profile has no voice guide to check"
+    for index, line in enumerate(guide.voice_guide):
+        texts[f"voice guide line {index + 1}"] = line
+    return texts
+
+
+def test_no_voice_turn_text_offers_the_screen():
+    """A spoken reply has no screen to point at: on a voice turn there may be none."""
+    offenders = [name for name, text in _voice_turn_texts().items() if "screen" in text.lower()]
+    assert offenders == []
 
 
 class TestRegisterPromptInThePrefix:

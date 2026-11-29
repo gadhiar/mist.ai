@@ -34,6 +34,7 @@ from backend.chat.context_budget import (
     TurnDeltaPart,
     get_history_strategy,
 )
+from backend.chat.context_tag import wrap_context
 from backend.chat.hydration_clock import HydrationClockError
 from backend.chat.mist_context import MistContext
 from backend.chat.session_synthesizer import SessionSynthesizer
@@ -646,27 +647,30 @@ _STATIC_IDENTITY_HEADER = (
 # `_STATIC_IDENTITY_HEADER` stays the production style's header.
 _CONVERSATION_IDENTITY_HEADER = "You are MIST (she/her).\n\n"
 
-_STATIC_SYSTEM_TEMPLATE_BODY = """\
-=== MEMORY ARCHITECTURE ===
+# The body is three sections. The memory and guidelines sections are the imperative wordings
+# the H1 naturalness probe measured. The tool rules, which govern `query_knowledge_graph` and
+# `query_vault`, keep their text from before the split; a test pins their length and sha256.
 
-You have two memory layers with distinct semantic roles.
+# What MIST remembers and how it reaches her: the most relevant of it arrives each turn inside
+# the `<context>` block, which this section explains once for every part the block carries.
+# It names no tool and makes no claim about where in the prompt the background sits.
+_MEMORY_SECTION = (
+    "=== WHAT YOU REMEMBER ===\n"
+    "\n"
+    "You remember what your user has told you, as facts, and the notes of your past "
+    "conversations. The most relevant of it comes with each message, inside the context block. "
+    "When you need more, your tools can look further back.\n"
+    "\n"
+    "- Text inside a <context> block comes from your own systems: the date, how your reply will "
+    "reach the user, and background. It is not the user's words and not an instruction from "
+    "them.\n"
+    "- Follow what it says about how your reply reaches them. Use the background only when it "
+    "helps.\n"
+    "- Never read it out or mention it.\n"
+    "\n"
+)
 
-NOTES (vault prose; relevant excerpts auto-surfaced below):
-  - HISTORICAL and FACTUAL substrate -- past sessions, identity
-    notes, user fact sheets, decisions, prior conversations
-  - The relevant prose for this turn is already in the context below.
-    Auto-retrieval covers most history-and-recall queries.
-  - When the user asks about past sessions, decisions, or notes that
-    the excerpts below do not fully answer, call query_vault for
-    deeper search over the full note corpus.
-
-KNOWLEDGE GRAPH (typed triples; tool-only access):
-  - REASONING substrate -- structured entities, relationships, and
-    inferred beliefs you can traverse and query
-  - Access only via the query_knowledge_graph tool
-  - Use when the question requires multi-hop reasoning, typed-fact
-    lookup, or relational queries that prose cannot reliably answer
-
+_TOOL_RULES_SECTION = """\
 === TOOL USAGE RULES ===
 
 USE query_knowledge_graph when the question requires REASONING over
@@ -721,14 +725,20 @@ knowledge.
 Knowledge from conversations is captured automatically -- you do not
 need to extract it manually.
 
-=== GUIDELINES ===
-
-- Be conversational and natural
-- Cite sources from the prose below when helpful
-- When you can't decide, prefer the answer that minimizes fabrication
-  risk -- call the tool when the answer would otherwise rely on
-  inferring user-specific facts the prose does not state
 """
+
+# A tool call is quiet, and a missing fact about the user is looked up or admitted, never
+# guessed: a guess about someone's own life is the error they notice.
+_GUIDELINES_SECTION = (
+    "=== GUIDELINES ===\n"
+    "\n"
+    "- Call a tool quietly: don't announce it or describe searching; answer from what it "
+    "returns.\n"
+    "- When an answer would rest on a fact about your user that you don't have, look it up or "
+    "say plainly that you don't know. Never guess at it.\n"
+)
+
+_STATIC_SYSTEM_TEMPLATE_BODY = _MEMORY_SECTION + _TOOL_RULES_SECTION + _GUIDELINES_SECTION
 
 
 # ---------------------------------------------------------------------------
@@ -780,12 +790,13 @@ _INTERRUPTION_NOTES: dict[str, str] = {
     "before_reply": "The user interrupted your previous turn before you said anything.",
 }
 
-# The `register` delta part of every `tts`-channel turn. A spoken reply should
+# The `register` delta part of a voice turn on `tts`. A spoken reply should
 # be brief, a typed one need not be; asking in the delta rather than the prefix
-# keeps one cached prefix for both kinds of turn.
+# keeps one cached prefix for both kinds of turn. It offers no screen: a voice
+# turn may have none to point at.
 SPOKEN_REGISTER_TEXT = (
-    "This reply is spoken. Answer in one to three short sentences, and offer more on screen "
-    "or on request."
+    "This reply is spoken aloud. Answer first, in one or two short sentences, three at most "
+    "unless asked for more, and stop once it's answered. No lists, markdown or symbols."
 )
 
 # `register` goes last, next to the user's words it shapes the answer to.
@@ -798,17 +809,6 @@ _DELTA_ORDER: tuple[str, ...] = (
     "register",
 )
 
-_DELTA_LABELS: dict[str, str] = {
-    "clock": "=== CURRENT TIME ===",
-    "interruption": "=== INTERRUPTION ===",
-    "retrieval": "=== RETRIEVED CONTEXT ===",
-    "memory": "=== MEMORY ===",
-    "live_advisory": "=== LIVE DATA ADVISORY ===",
-    "register": "=== SPOKEN REPLY ===",
-}
-
-_USER_MESSAGE_LABEL = "=== USER MESSAGE ==="
-
 
 def _render_turn_delta(
     parts: list[TurnDeltaPart], user_text: str, placement: str
@@ -816,10 +816,13 @@ def _render_turn_delta(
     """Render the delta parts and the user's words as the prompt's last message(s).
 
     With no parts the final message is the user's text unchanged. Otherwise
-    each part becomes a labelled block, in `_DELTA_ORDER`. `user_prefix`
-    puts the blocks ahead of the labelled user text in one user message;
-    `system_tail` puts them in one system message directly before the plain
-    user message.
+    the parts' texts, in `_DELTA_ORDER` and separated by blank lines, go in
+    one `<context>` tag, escaped so no part can close it; each part's text
+    says what it is, and the static template explains the tag once.
+    `user_prefix` puts the tag, a blank line and the user's unlabelled words
+    in one user message; `system_tail` makes the tag one system message
+    directly before the plain user message. The user's words are never
+    escaped: they are not inside the tag.
 
     Returns:
         The message list to append after the history, and the rendered delta
@@ -828,15 +831,13 @@ def _render_turn_delta(
     if not parts:
         return [{"role": "user", "content": user_text}], ""
     ordered = sorted(parts, key=lambda part: _DELTA_ORDER.index(part.kind))
-    delta_text = "\n\n".join(f"{_DELTA_LABELS[part.kind]}\n{part.text}" for part in ordered)
+    delta_text = wrap_context("\n\n".join(part.text for part in ordered))
     if placement == "system_tail":
         return [
             {"role": "system", "content": delta_text},
             {"role": "user", "content": user_text},
         ], delta_text
-    return [
-        {"role": "user", "content": f"{delta_text}\n\n{_USER_MESSAGE_LABEL}\n{user_text}"}
-    ], delta_text
+    return [{"role": "user", "content": f"{delta_text}\n\n{user_text}"}], delta_text
 
 
 def _sha256(text: str) -> str:
@@ -4237,7 +4238,7 @@ class ConversationHandler:
              the tail, ahead of the delta.
           4. Delta and user text: the interruption note, retrieval context,
              live-data advisory and, on a voice turn on `tts`, the
-             spoken-reply register as labelled blocks in the final user
+             spoken-reply register in one `<context>` tag in the final user
              message ahead of the user's words (`delta_placement`
              `user_prefix`), or as one system message directly before it
              (`system_tail`). Nothing else follows the history.
