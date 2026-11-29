@@ -18,9 +18,12 @@ import pytest
 import pytest_asyncio
 
 from backend import factories
+from backend.capabilities.catalog import schema_tokens
 from backend.capabilities.config import KNOWN_CAPABILITIES, load_capabilities_config
 from backend.capabilities.host import HostSettings
+from backend.capabilities.proposals import CONFIRM_TOOL, ConfirmationCapability
 from backend.capabilities.replies import NoAddress
+from backend.capabilities.schema import to_function_schema
 from backend.capabilities.secrets import EnvSecretSource, SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
 from backend.factories import CapabilityBuild, build_capability_host
@@ -98,6 +101,35 @@ class TestDefaultResidentBudget:
         assert names[: len(tools)] == tools
         assert surface.index is None
         assert "find_tools" not in names and "use_tool" not in names
+
+    def test_the_charged_total_decides_whether_an_index_is_built(self, every_capability):
+        """Print each capability's resident charge and their total, in the catalog's unit.
+
+        A capability is charged its static schemas by `schema_tokens` plus its refine
+        allowance; the pinned confirmation tool is charged its schema on the surface. Run with
+        `-rP` to see the lines. The catalog builds no index exactly when the total fits.
+        """
+        counter = ApproximateTokenCounter()
+        surface = every_capability.host.tool_surface()
+
+        total = 0
+        for capability in every_capability.capabilities:
+            static = sum(
+                schema_tokens(to_function_schema(spec), counter) for spec in capability.tools()
+            )
+            allowance = capability.refine_allowance_tokens
+            print(f"charge {capability.name} {static} + {allowance} = {static + allowance}")
+            total += static + allowance
+        (confirm,) = (
+            schema for schema in surface.schemas if schema["function"]["name"] == CONFIRM_TOOL
+        )
+        static = schema_tokens(confirm, counter)
+        allowance = ConfirmationCapability.refine_allowance_tokens
+        print(f"charge {ConfirmationCapability.name} {static} + {allowance} = {static + allowance}")
+        total += static + allowance
+        print(f"charge total {total}")
+
+        assert (surface.index is None) == (total <= HostSettings().resident_token_budget)
 
     @pytest.mark.parametrize("name", KNOWN_CAPABILITIES)
     def test_each_known_capability_has_a_tool_on_the_surface(self, every_capability, name):
