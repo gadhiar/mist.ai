@@ -1,0 +1,52 @@
+# Naturalness eval
+
+Measures whether MIST's replies read as natural replies from MIST, voice and typed, across
+prompt and memory variants. A run drives the real conversation handler over an authored set;
+a judge model scores blinded worksheets; the scorers turn the judged lines into sign tests and
+verdicts. Nothing here writes to a live graph, vault or sidecar.
+
+## Files
+
+| File | What it does |
+|------|--------------|
+| `conversations.json` | The authored set (`naturalness-v1`): 80 voice turns and 41 typed turns, each turn's category, memory need, references and length band, and the judge rubric. Pinned by sha256 `b10aa65fe2ee8b66a2a7c1ec7bac4b155b392edf64c26ec03c6640d2add44d0d`. |
+| `markers.py` | The forced-reply markers (narration, on-screen talk in voice, meta-AI talk, architecture words, markdown in voice, over-length, closing offer, stock opener, emoji, a tool call on a no-tool turn), plus the vocative and Irish-phrase counts, which are reported but are not forced. |
+| `worksheet.py` | Blinded rubric worksheets and their key. |
+| `pairs.py` | Forced-choice pair worksheets (X or Y, no tie) and their key. |
+| `owner_sheet.py` | A blinded sheet of key items for the owner to mark natural or not. |
+| `score.py` | Rubric scores: per-variant rates, seed spread, each comparison's sign test and verdict, judge agreement, owner validity, instrument parity. |
+| `score_pairs.py` | Pair scores: the second variant's win rate and sign test, and the decision for the two comparisons a pair decides. |
+
+## Variants and arms
+
+A variant is `<arm>#<seed>`, for example `voice-cand#0`. Arms start with `voice-` or `typed-`.
+The arms in `worksheet.TWO_SEED_JUDGED` have seeds 0 and 1 judged, and seed 1 against seed 0
+gives the seed spread that the verdict rules read. Every other arm has seed 0 judged.
+`score.COMPARISONS` lists each judged comparison, its reference arm and its rule.
+
+## Judging flow
+
+1. Write the worksheets:
+   `python -m scripts.eval_harness.naturalness.worksheet --run-dir <run> [...] --out-dir <dir> --key-out <key.json>`.
+   Within each conversation the labels `r1, r2, ...` are shuffled by a fixed hash of the
+   conversation id, so a rerun gives the same key. The key is a separate file; the sheets
+   name no arm.
+2. The judge returns one line per item: `<conv> <turn> r<k>` and eight integers 1-5 in the
+   rubric's order, `overall` last.
+3. Score:
+   `python -m scripts.eval_harness.naturalness.score --key <key.json> --judgements <lines> [--judgements-b <lines>] [--owner <lines>] [--run-dir <run> ...] --out <score.json>`.
+4. For the two comparisons decided by a forced choice (`score.DECIDED_BY_PAIR`), write pair
+   sheets with `pairs`, collect lines `<conv> <turn> p<k> X|Y`, and score them with
+   `score_pairs`.
+5. For the owner check, write `owner_sheet` from the score key and pass the owner's
+   `<conv> <turn> r<k> yes|no` lines to `score --owner`.
+
+A turn is natural when its `overall` is 4 or 5. Each comparison is a paired, one-sided sign test
+on `overall`, with ties dropped: `p_arm_better` is P(X >= arm wins) for X ~ Binomial(n, 1/2).
+
+## Exit codes
+
+- 0: done.
+- 1: the scorers wrote their output, but some key items have no judgement.
+- 2: bad input: a line that does not parse, an item outside the key, a variant found in two
+  run directories, or an unreadable file.
