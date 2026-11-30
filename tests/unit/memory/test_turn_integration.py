@@ -24,7 +24,14 @@ from backend.capabilities.contracts import PreTurnResolution
 from backend.chat.context_tag import CONTEXT_CLOSE, CONTEXT_OPEN
 from backend.chat.conversation_handler import SPOKEN_REGISTER_TEXT, ConversationHandler
 from backend.chat.mist_context import MistContext
-from backend.chat.stream_events import Complete, StreamEvent, Token, WSEvent
+from backend.chat.stream_events import (
+    Complete,
+    MemoryContextEvent,
+    StandingSource,
+    StreamEvent,
+    Token,
+    WSEvent,
+)
 from backend.chat.turn_scope import TurnDelivery, TurnRequest, TurnScope
 from backend.knowledge.config import ContextBudgetConfig
 from backend.knowledge.models import RetrievalResult
@@ -35,6 +42,7 @@ from backend.memory.config import MemoryConfig
 from backend.memory.fetcher import FetchOutcome
 from backend.memory.models import (
     Candidate,
+    DegradedReason,
     ExchangeSource,
     FactSource,
     FetchTimings,
@@ -83,6 +91,7 @@ def _result(
     budget: int = 250,
     serving: ServingProfile = _FULL,
     counter_tokens: int | None = None,
+    degraded_reason: DegradedReason | None = None,
 ) -> MemoryResult:
     """A result carrying `text` as its block, one item when it has text."""
     items = (_item(1, "The user works at Tidewater Survey."),) if text is not None else ()
@@ -96,7 +105,7 @@ def _result(
         block_version=2,
         budget_tokens=budget,
         tokens=tokens,
-        degraded_reason=None,
+        degraded_reason=degraded_reason,
         prefetch_reuse="none",
         reranked=0,
         suppressed=0,
@@ -109,8 +118,8 @@ def _result(
         block_text=text,
         tokens=tokens,
         budget_tokens=budget,
-        degraded=False,
-        degraded_reason=None,
+        degraded=degraded_reason is not None,
+        degraded_reason=degraded_reason,
         timings=timings,
         reranked=0,
         suppressed=0,
@@ -125,7 +134,7 @@ class FakeFetcher:
     `fetch_outcome` records the request and returns `text` as the block, ignoring the request's
     budget, so a test can hand the turn a block that does not fit. With `hold` it waits on
     `release` first and records a cancellation. `repack` records the budget and returns
-    `repack_text` as the block.
+    `repack_text` as the block. `degraded_reason` marks the fetch's result degraded.
     """
 
     def __init__(
@@ -134,10 +143,12 @@ class FakeFetcher:
         *,
         hold: bool = False,
         repack_text: str | None = None,
+        degraded_reason: DegradedReason | None = None,
     ) -> None:
         self.text = text
         self.hold = hold
         self.repack_text = repack_text
+        self.degraded_reason = degraded_reason
         self.requests: list[MemoryRequest] = []
         self.repacks: list[int] = []
         self.started = asyncio.Event()
@@ -153,7 +164,9 @@ class FakeFetcher:
             except asyncio.CancelledError:
                 self.cancelled = True
                 raise
-        return FetchOutcome(result=_result(self.text, serving=request.serving))
+        return FetchOutcome(
+            result=_result(self.text, serving=request.serving, degraded_reason=self.degraded_reason)
+        )
 
     def repack(self, outcome: FetchOutcome, budget_tokens: int) -> MemoryResult:
         self.repacks.append(budget_tokens)
@@ -199,11 +212,13 @@ class _Port:
     def __init__(self, reply: str | None = None) -> None:
         self.reply = reply
         self.pre_llm_calls: list[str] = []
+        self.turn_ids: list[str] = []
 
     async def pre_llm(
         self, session_id: str, turn_id: str, utterance: str, *, received_at: float | None = None
     ) -> PreTurnResolution | None:
         self.pre_llm_calls.append(utterance)
+        self.turn_ids.append(turn_id)
         # A real port awaits its router; the fetch task runs meanwhile.
         await asyncio.sleep(0)
         if self.reply is None:
@@ -223,6 +238,24 @@ class _Port:
 
     def drain_events(self, session_id: str) -> list[dict[str, object]]:
         return []
+
+
+class _YesThenModel(_Port):
+    """A port that answers a leading "yes" and leaves the rest of the words to the model."""
+
+    async def pre_llm(
+        self, session_id: str, turn_id: str, utterance: str, *, received_at: float | None = None
+    ) -> PreTurnResolution | None:
+        await super().pre_llm(session_id, turn_id, utterance, received_at=received_at)
+        if len(self.pre_llm_calls) > 1:
+            return None
+        return PreTurnResolution(
+            handled=True,
+            reply="Done.",
+            remainder=utterance.removeprefix("yes and "),
+            records=(),
+            events=(),
+        )
 
 
 class _HydrationClock:
@@ -719,6 +752,171 @@ class TestCapabilityAnswered:
         memory = scope.trace.build()["memory"]
         assert (memory["ran"], memory["skip_reason"]) == (False, "capability_answered")
         assert (memory["level"], memory["tier"]) == ("full", "top")
+        # One empty event follows the template's reply, saying why the turn carried nothing.
+        [event] = _memory_events(events)
+        last_token = max(i for i, e in enumerate(events) if isinstance(e, Token))
+        assert last_token < events.index(event) < len(events) - 1
+        assert isinstance(events[-1], Complete)
+        assert event == MemoryContextEvent(
+            turn_id=event.turn_id,
+            level="full",
+            tier="top",
+            budget_tokens=0,
+            tokens=0,
+            degraded_reason="capability_answered",
+            items=(),
+            standing=(),
+        )
+
+
+# --- The client event -----------------------------------------------------------------------
+
+
+def _memory_events(events: list[StreamEvent]) -> list[MemoryContextEvent]:
+    return [event for event in events if isinstance(event, MemoryContextEvent)]
+
+
+def _first_token(events: list[StreamEvent]) -> int:
+    return next(i for i, event in enumerate(events) if isinstance(event, Token))
+
+
+_SELF_MODEL = StandingSource(kind="self_model", ref="mist-identity")
+
+
+class TestMemoryContextEvent:
+    @pytest.mark.asyncio
+    async def test_one_event_carries_the_fetch_before_the_first_token(self) -> None:
+        fetcher = FakeFetcher()
+        handler, _, _ = _handler(fetcher=fetcher)
+        port = _Port()
+        handler.attach_capability_host(port)  # type: ignore[arg-type]
+
+        _, events = await _turn(handler)
+
+        [event] = _memory_events(events)
+        assert events.index(event) < _first_token(events)
+        assert event == MemoryContextEvent(
+            turn_id=port.turn_ids[0],
+            level="full",
+            tier="top",
+            budget_tokens=250,
+            tokens=len(_BLOCK.split()),
+            degraded_reason=None,
+            items=(_item(1, "The user works at Tidewater Survey."),),
+            standing=(_SELF_MODEL,),
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_empty_block_still_yields_one_event(self) -> None:
+        handler, _, _ = _handler(fetcher=FakeFetcher(None))
+
+        _, events = await _turn(handler)
+
+        [event] = _memory_events(events)
+        assert events.index(event) < _first_token(events)
+        assert (event.items, event.tokens, event.degraded_reason) == ((), 0, None)
+        assert (event.level, event.tier, event.budget_tokens) == ("full", "top", 250)
+
+    @pytest.mark.asyncio
+    async def test_the_fetchs_degraded_reason_is_passed_on(self) -> None:
+        handler, _, _ = _handler(fetcher=FakeFetcher(degraded_reason="reranker_unavailable"))
+
+        _, events = await _turn(handler)
+
+        [event] = _memory_events(events)
+        assert event.degraded_reason == "reranker_unavailable"
+        assert len(event.items) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_repacked_block_is_the_one_the_event_names(self) -> None:
+        big = "<memory>\n" + "m1. " + "remembered " * 2000 + "\n</memory>"
+        short = "<memory>\nm1. A short memory.\n</memory>"
+        fetcher = FakeFetcher(big, repack_text=short)
+        handler, _, _ = _handler(fetcher=fetcher)
+
+        _, events = await _turn(handler)
+
+        [event] = _memory_events(events)
+        assert event.budget_tokens == fetcher.repacks[0]
+        assert event.tokens == len(short.split())
+        assert len(event.items) == 1
+        assert event.degraded_reason is None
+
+    @pytest.mark.asyncio
+    async def test_a_dropped_block_is_named_context_budget(self) -> None:
+        big = "<memory>\n" + "m1. " + "remembered " * 2000 + "\n</memory>"
+        handler, _, _ = _handler(fetcher=FakeFetcher(big, repack_text=big))
+
+        _, events = await _turn(handler)
+
+        [event] = _memory_events(events)
+        assert events.index(event) < _first_token(events)
+        assert (event.items, event.tokens) == ((), 0)
+        assert event.degraded_reason == "context_budget"
+
+    @pytest.mark.asyncio
+    async def test_standing_names_the_profile_mist_md_and_the_self_model_sent(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / "MIST.md").write_text("Conventions for the vault.\n", encoding="utf-8")
+        (tmp_path / "users").mkdir()
+        (tmp_path / "users" / "user.md").write_text(
+            "---\ntype: user\n---\nThe user surveys coastlines.\n", encoding="utf-8"
+        )
+        handler, provider, _ = _handler(fetcher=FakeFetcher(), vault_root=tmp_path)
+
+        _, events = await _turn(handler)
+
+        [event] = _memory_events(events)
+        assert event.standing == (
+            _SELF_MODEL,
+            StandingSource(kind="conventions", ref="MIST.md"),
+            StandingSource(kind="profile", ref="users/user.md"),
+        )
+        prefix = [m["content"] for m in provider.calls[0].messages]
+        assert any("Conventions for the vault." in content for content in prefix)
+        assert any("The user surveys coastlines." in content for content in prefix)
+
+    @pytest.mark.asyncio
+    async def test_at_power_off_the_event_says_off_and_carries_nothing(self) -> None:
+        handler, _, _ = _handler(fetcher=FakeFetcher(), serving=ServingProfile("off", "top"))
+
+        _, events = await _turn(handler)
+
+        [event] = _memory_events(events)
+        assert events.index(event) < _first_token(events)
+        assert (event.level, event.tier, event.budget_tokens) == ("off", "top", 0)
+        assert (event.items, event.tokens, event.degraded_reason) == ((), 0, None)
+        assert event.standing == (_SELF_MODEL,)
+
+    @pytest.mark.asyncio
+    async def test_after_a_yes_with_a_remainder_the_event_precedes_the_models_tokens(
+        self,
+    ) -> None:
+        handler, _, _ = _handler(fetcher=FakeFetcher())
+        port = _YesThenModel()
+        handler.attach_capability_host(port)  # type: ignore[arg-type]
+
+        _, events = await _turn(handler, "yes and where does the user work")
+
+        # The template's reply to the "yes" streams first; the model's tokens follow the event.
+        [event] = _memory_events(events)
+        at = events.index(event)
+        before = "".join(e.text for e in events[:at] if isinstance(e, Token))
+        after = "".join(e.text for e in events[at:] if isinstance(e, Token))
+        assert (before, after.strip()) == ("Done.", "Reply 1 is here.")
+        assert len(event.items) == 1
+
+    @pytest.mark.asyncio
+    async def test_each_turn_yields_its_own_event(self) -> None:
+        handler, _, _ = _handler(2, fetcher=FakeFetcher())
+
+        _, first = await _turn(handler, commit=True)
+        _, second = await _turn(handler, "and where did the user work before")
+
+        [one] = _memory_events(first)
+        [two] = _memory_events(second)
+        assert one.turn_id != two.turn_id
 
 
 # --- The legacy path ------------------------------------------------------------------------
@@ -779,3 +977,15 @@ class TestLegacyPath:
         trace = scope.trace.build()
         assert trace["memory"] is None
         assert trace["auto_inject"]["ran"] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("attached", [False, True], ids=["no-fetcher", "memory-disabled"])
+    async def test_the_legacy_path_yields_no_memory_event(self, attached: bool) -> None:
+        handler, _, _ = _handler(
+            fetcher=FakeFetcher() if attached else None, memory_enabled=not attached
+        )
+
+        _, events = await _turn(handler)
+
+        assert _memory_events(events) == []
+        assert isinstance(events[-1], Complete)

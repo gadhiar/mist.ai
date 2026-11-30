@@ -40,7 +40,14 @@ from backend.chat.hydration_clock import HydrationClockError
 from backend.chat.mist_context import MistContext
 from backend.chat.session_synthesizer import SessionSynthesizer
 from backend.chat.slop_detector import SlopDetector
-from backend.chat.stream_events import Complete, StreamEvent, Token, WSEvent
+from backend.chat.stream_events import (
+    Complete,
+    MemoryContextEvent,
+    StandingSource,
+    StreamEvent,
+    Token,
+    WSEvent,
+)
 from backend.errors import CapabilityUnavailableError
 from backend.event_store.models import AnsweredBy, ConversationTurnEvent
 from backend.event_store.models import ConversationSession as EventStoreSession
@@ -2608,7 +2615,9 @@ class ConversationHandler:
 
         Yields:
             WSEvent, Token and a terminal Complete, as
-            `handle_message_streaming` describes.
+            `handle_message_streaming` describes. On the memory read path, also
+            one `MemoryContextEvent`: before the model's first token, or after
+            the template's events when the capability step answers the turn.
 
         Raises:
             ValueError: `scope` was not created by `open_turn`.
@@ -2933,12 +2942,29 @@ class ConversationHandler:
                             "capability_answered", level=answered.level, tier=answered.tier
                         ),
                     )
+                if memory_profile is not None:
+                    # After the template's reply: the turn carried no memory, and says why.
+                    # At power off no fetch ran, and the level is the reason.
+                    yield MemoryContextEvent(
+                        turn_id=turn_id,
+                        level=memory_profile.level,
+                        tier=memory_profile.tier,
+                        budget_tokens=0,
+                        tokens=0,
+                        degraded_reason=(
+                            "capability_answered" if memory_task is not None else None
+                        ),
+                        items=(),
+                        standing=(),
+                    )
             else:
                 # On a turn whose calls also need an answer, the passes read
                 # the actions block; with no calls the prompt is today's.
                 action_result = actions.result
                 memory_result: MemoryResult | None = None
                 fit_memory: Callable[[int], MemoryResult | None] | None = None
+                # The standing documents `_build_messages` places, for the memory event.
+                standing: list[StandingSource] = []
                 if memory_task is not None and memory_fetcher is not None:
                     outcome = await memory_task
                     memory_result = outcome.result
@@ -2999,10 +3025,26 @@ class ConversationHandler:
                     memory_result=memory_result,
                     fit_memory=fit_memory,
                     fact_time=fact_time,
+                    standing=standing,
                 )
+                carried: MemoryResult | None = None
                 if memory_result is not None:
-                    final_stage = memory_served[-1].stage
+                    carried = memory_served[-1]
+                    final_stage = carried.stage
                     self._feed_trace(scope, lambda trace: trace.memory_ran(final_stage))
+                if memory_profile is not None:
+                    # Before the model's first token, even for an empty block: the result the
+                    # prompt was built with, or nothing at power off.
+                    yield MemoryContextEvent(
+                        turn_id=turn_id,
+                        level=memory_profile.level,
+                        tier=memory_profile.tier,
+                        budget_tokens=carried.budget_tokens if carried is not None else 0,
+                        tokens=carried.tokens if carried is not None else 0,
+                        degraded_reason=carried.degraded_reason if carried is not None else None,
+                        items=carried.items if carried is not None else (),
+                        standing=tuple(standing),
+                    )
                 messages = list(layout.messages)
                 scope.context_window = messages
                 scope.retrieval_result = retrieval_result
@@ -4514,6 +4556,7 @@ class ConversationHandler:
         memory_result: MemoryResult | None = None,
         fit_memory: Callable[[int], MemoryResult | None] | None = None,
         fact_time: datetime | None = None,
+        standing: list[StandingSource] | None = None,
     ) -> PromptLayout:
         """Compose the turn's prompt in cache-stable order.
 
@@ -4591,6 +4634,10 @@ class ConversationHandler:
                 the part. Without it, a part that does not fit is dropped.
             fact_time: The turn's fact-time, when the caller already read it,
                 for the date line; None reads it here.
+            standing: Receives, in prompt order, a `StandingSource` for each
+                standing document the prefix carries (the self-model, MIST.md,
+                the user profile), so the turn can name them to the client
+                without reading them a second time. None records nothing.
 
         Returns:
             The `PromptLayout`: the messages plus the prefix fingerprint and
@@ -4883,6 +4930,24 @@ class ConversationHandler:
         if profile_block is not None:
             logger.debug("[USER-PROFILE] Injecting curated profile from %s", profile_path)
             messages.append({"role": "user", "content": profile_block})
+
+        if standing is not None:
+            # The standing documents just placed, named by kind and ref, without text.
+            if mist_context is not None:
+                standing.append(
+                    StandingSource(
+                        kind="self_model", ref=mist_context.vault_note_path or "mist-identity"
+                    )
+                )
+            if conventions_message is not None:
+                standing.append(StandingSource(kind="conventions", ref="MIST.md"))
+            if profile_block is not None and profile_path is not None:
+                # `_resolve_user_profile_path` builds the path under the vault root.
+                try:
+                    profile_ref = profile_path.relative_to(Path(self.config.vault.root))
+                except ValueError:
+                    profile_ref = Path(profile_path.name)
+                standing.append(StandingSource(kind="profile", ref=profile_ref.as_posix()))
 
         prefix_messages = list(messages)
 
