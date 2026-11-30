@@ -795,6 +795,21 @@ _DELTA_LABELS: dict[str, str] = {
 
 _USER_MESSAGE_LABEL = "=== USER MESSAGE ==="
 
+# A turn runs at most this many tool rounds; the pass after the last round
+# answers. Its calls never run: each is recorded `not_run` with
+# `_ROUND_LIMIT_REASON`, and when that pass streamed no text the turn ends with
+# `_ROUND_LIMIT_REPLY`.
+_MAX_TOOL_ROUNDS = 3
+_ROUND_LIMIT_REASON = "tool round limit"
+_ROUND_LIMIT_REPLY = "I stopped before finishing that."
+_ROUND_LIMIT_RESULT = json.dumps(
+    {
+        "status": "not_run",
+        "summary": "Not run: the turn reached its tool round limit.",
+        "reason": _ROUND_LIMIT_REASON,
+    }
+)
+
 
 def _render_turn_delta(
     parts: list[TurnDeltaPart], user_text: str, placement: str
@@ -1832,6 +1847,101 @@ class ConversationHandler:
         )
         return result.content
 
+    async def _run_tool_round(
+        self,
+        scope: TurnScope,
+        host: CapabilityTurnPort | None,
+        tool_calls: Sequence[LLMToolCall],
+        *,
+        turn_id: str,
+        utterance: str,
+        received_at: float,
+        results: list[str],
+    ) -> AsyncIterator[WSEvent]:
+        """Run one pass's tool calls and stream their events.
+
+        A call whose `host.owner` is not None is a capability call and runs through
+        `_run_capability_call`; any other call goes to the knowledge dispatch, which answers an
+        unknown name with its not-found sentinel. `call_index` is the call's 1-based place among
+        the turn's calls, across rounds.
+
+        Appends each call's tool message content to `results`, in call order (an async generator
+        cannot return a value).
+        """
+        session_id = scope.session_id
+        for tc in tool_calls:
+            logger.info("[TOOLS] Executing tool: %s", tc.name)
+            logger.info("[TOOLS]   Args: %s", tc.arguments)
+            owner = host.owner(tc, session_id) if host is not None else None
+            # Listed on the scope at dispatch, before the await, so a turn
+            # cancelled while the tool runs still records it.
+            scope.tool_dispatched = True
+            scope.tool_calls.append(
+                {
+                    "name": tc.name,
+                    "args": tc.arguments,
+                    "kind": "knowledge" if owner is None else "capability",
+                }
+            )
+            call_index = len(scope.tool_calls)
+
+            # Each tool runs as its own task held by the scope and is awaited
+            # through `asyncio.shield`: cancelling this stream (a barge-in)
+            # must not abandon a tool that may already have had effects. The
+            # controller waits for it with `scope.wait_tools` and commits its
+            # real result.
+            if host is None or owner is None:
+                tool_task = asyncio.create_task(
+                    self._run_dispatched_tool(scope, tc, call_index=call_index)
+                )
+            else:
+                tool_task = asyncio.create_task(
+                    self._run_capability_call(
+                        scope,
+                        host,
+                        tc,
+                        turn_id=turn_id,
+                        utterance=utterance,
+                        call_index=call_index,
+                        received_at=received_at,
+                    )
+                )
+            scope.tool_tasks.append(tool_task)
+            tool_result = await asyncio.shield(tool_task)
+            results.append(tool_result)
+            for payload in scope.drain_ws_events():
+                yield WSEvent(payload=payload)
+
+            result_preview = tool_result[:200] + "..." if len(tool_result) > 200 else tool_result
+            logger.info("[TOOLS]   Result: %s", result_preview)
+
+    def _record_not_run(
+        self,
+        scope: TurnScope,
+        host: CapabilityTurnPort | None,
+        tool_calls: Sequence[LLMToolCall],
+        *,
+        session_id: str,
+    ) -> None:
+        """List the calls of a pass past the round limit, each with a `not_run` result.
+
+        Nothing runs and nothing is emitted, so the client sees no tool event for them; the
+        entries and results keep the row and history honest about what the model asked for.
+        """
+        for tc in tool_calls:
+            owner = host.owner(tc, session_id) if host is not None else None
+            logger.info("[TOOLS] Not run (%s): %s", _ROUND_LIMIT_REASON, tc.name)
+            scope.tool_calls.append(
+                {
+                    "name": tc.name,
+                    "args": tc.arguments,
+                    "kind": "knowledge" if owner is None else "capability",
+                }
+            )
+            scope.tool_results.append(
+                {"name": tc.name, "result": _ROUND_LIMIT_RESULT, "tool_call_id": tc.id}
+            )
+
     def get_or_create_session(self, session_id: str, user_id: str = "User") -> ConversationSession:
         """Get existing session or create new one."""
         if session_id not in self.sessions:
@@ -2440,7 +2550,11 @@ class ConversationHandler:
         `host.owner` is not None runs through `host.call` and streams its
         tool-event pair per record; any other call runs through the knowledge
         dispatch. Each result goes back as a tool message, and the next pass
-        answers from it. A turn whose every tool call was a capability call is
+        reads it and may call tools again: at most three tool rounds, so at
+        most four passes. Calls on the fourth pass never run; each is recorded
+        `not_run` with reason "tool round limit", and the turn ends with that
+        pass's text, or "I stopped before finishing that." when it streamed
+        none. A turn whose every tool call was a capability call is
         recorded with `answered_by="capability"`. Without a host every pass
         sends the knowledge tools alone. Either way `stream_turn`'s `try`
         covers prompt assembly too, so an exception from
@@ -2458,8 +2572,8 @@ class ConversationHandler:
 
         Yields:
             WSEvent events (tool_call_started/completed etc., as they
-            happen), Token events (one per gated sentence, pass_num 1 or
-            2, plus one error Token on the error path), and a single
+            happen), Token events (one per gated sentence, pass_num 1 to
+            4, plus one error Token on the error path), and a single
             terminal Complete event.
         """
         # MIS-127: `open_turn` + `stream_turn` + `commit_turn`. A text caller
@@ -2503,7 +2617,7 @@ class ConversationHandler:
     async def stream_turn(self, scope: TurnScope) -> AsyncIterator[StreamEvent]:
         """Run one opened turn's pipeline and stream its events; write nothing durable.
 
-        Retrieval, prompt assembly, both LLM passes and tool dispatch, as
+        Retrieval, prompt assembly, every LLM pass and tool dispatch, as
         `handle_message_streaming` describes. Session history and the event
         log are left untouched: the user's message is put into the prompt
         without being added to history, and everything the commit needs
@@ -2679,119 +2793,18 @@ class ConversationHandler:
             # LLM autonomously decides to use tools
             logger.info(f"Processing message in session {session_id}")
 
-            request = self._build_request(
-                call_site="chat.initial",
-                session_id=session_id,
-                messages=messages,
-                tools=tools,
-                temperature=self.config.llm.conversation_temperature,
-                max_tokens=self.config.llm.conversation_max_tokens,
-                thinking=thinking,
-            )
-            async with aclosing(
-                self._stream_llm_pass(
-                    request,
-                    session_id=session_id,
-                    call_site="chat.initial",
-                    pass_num=1,
-                    state=state,
-                    first_clause_min_chars=first_clause_min_chars,
-                )
-            ) as pass1_events:
-                async for stream_event in pass1_events:
-                    yield stream_event
-
-            pass1_response = _pass_response(state, 1)
-            # Pass 1 is the request this layout was built for; pass 2 adds
-            # tool messages, so its counts describe a longer prompt.
-            pass1_usage = state.pass_usage.get(1)
-            if pass1_usage is not None:
-                scope.prompt_stats = replace(
-                    scope.prompt_stats,
-                    prompt_tokens=pass1_usage.prompt_tokens,
-                    cached_tokens=pass1_usage.cached_prompt_tokens,
-                )
-
-            if pass1_response is not None and pass1_response.tool_calls:
-                logger.info("[TOOLS] LLM made %d tool calls", len(pass1_response.tool_calls))
-
-                # A held turn may still be cancelled without trace, so it
-                # streams but dispatches nothing until the controller sets
-                # the gate. A cancel here dispatches and records nothing.
-                await scope.dispatch_gate.wait()
-
-                # Execute tool calls
-                tool_results: list[str] = []
-                for tc in pass1_response.tool_calls:
-                    logger.info("[TOOLS] Executing tool: %s", tc.name)
-                    logger.info("[TOOLS]   Args: %s", tc.arguments)
-
-                    # A call the host owns is a capability call; any other
-                    # name goes to the knowledge dispatch, which answers an
-                    # unknown name with its not-found sentinel.
-                    owner = host.owner(tc, session_id) if host is not None else None
-                    # Listed on the scope at dispatch, before the await, so a
-                    # turn cancelled while the tool runs still records it.
-                    scope.tool_dispatched = True
-                    scope.tool_calls.append(
-                        {
-                            "name": tc.name,
-                            "args": tc.arguments,
-                            "kind": "knowledge" if owner is None else "capability",
-                        }
-                    )
-                    call_index = len(scope.tool_calls)
-
-                    # Each tool runs as its own task held by the scope and is
-                    # awaited through `asyncio.shield`: cancelling this stream
-                    # (a barge-in) must not abandon a tool that may already
-                    # have had effects. The controller waits for it with
-                    # `scope.wait_tools` and commits its real result.
-                    if host is None or owner is None:
-                        tool_task = asyncio.create_task(
-                            self._run_dispatched_tool(scope, tc, call_index=call_index)
-                        )
-                    else:
-                        tool_task = asyncio.create_task(
-                            self._run_capability_call(
-                                scope,
-                                host,
-                                tc,
-                                turn_id=turn_id,
-                                utterance=user_message,
-                                call_index=call_index,
-                                received_at=received_at,
-                            )
-                        )
-                    scope.tool_tasks.append(tool_task)
-                    tool_result = await asyncio.shield(tool_task)
-                    tool_results.append(tool_result)
-                    for payload in scope.drain_ws_events():
-                        if payload.get("type") == "tool_call_started":
-                            tool_calls_used += 1
-                        yield WSEvent(payload=payload)
-
-                    # Log the result (truncated if too long)
-                    result_preview = (
-                        tool_result[:200] + "..." if len(tool_result) > 200 else tool_result
-                    )
-                    logger.info("[TOOLS]   Result: %s", result_preview)
-
-                # Build assistant message with tool_calls for correlation
-                assistant_msg = {
-                    "role": "assistant",
-                    "content": pass1_response.content or "",
-                    "tool_calls": [tc.to_openai_dict() for tc in pass1_response.tool_calls],
-                }
-                messages.append(assistant_msg)
-
-                for tc, tool_result in zip(pass1_response.tool_calls, tool_results, strict=True):
-                    messages.append({"role": "tool", "content": tool_result, "tool_call_id": tc.id})
-
-                # Get final response with tool results
-                logger.info("[TOOLS] Generating final response with tool results...")
-                final_request = self._build_request(
-                    call_site="chat.final",
+            # One pass per request, every one with the same `tools`. A pass
+            # that calls tools is followed by a round that runs them and a
+            # pass that reads their results, for at most `_MAX_TOOL_ROUNDS`
+            # rounds. A pass with no call is the answer: its streamed content
+            # (already in state.emitted) ends the turn. Vault-only
+            # auto-inject was already in pass 1's context; graph access is
+            # the tool path's.
+            pass_num = 1
+            while True:
+                call_site = "chat.initial" if pass_num == 1 else "chat.final"
+                pass_request = self._build_request(
+                    call_site=call_site,
                     session_id=session_id,
                     messages=messages,
                     tools=tools,
@@ -2799,30 +2812,86 @@ class ConversationHandler:
                     max_tokens=self.config.llm.conversation_max_tokens,
                     thinking=thinking,
                 )
-                current_pass = 2
+                current_pass = pass_num
                 async with aclosing(
                     self._stream_llm_pass(
-                        final_request,
+                        pass_request,
                         session_id=session_id,
-                        call_site="chat.final",
-                        pass_num=2,
+                        call_site=call_site,
+                        pass_num=pass_num,
                         state=state,
                         first_clause_min_chars=first_clause_min_chars,
                     )
-                ) as pass2_events:
-                    async for stream_event in pass2_events:
+                ) as pass_events:
+                    async for stream_event in pass_events:
                         yield stream_event
 
-                logger.info(
-                    "[TOOLS] Final response: %s...",
-                    (state.pass_text.get(2) or "")[:100],
-                )
+                response = _pass_response(state, pass_num)
+                if pass_num == 1:
+                    # Pass 1 is the request this layout was built for; later
+                    # passes add tool messages, so their counts describe a
+                    # longer prompt.
+                    pass1_usage = state.pass_usage.get(1)
+                    if pass1_usage is not None:
+                        scope.prompt_stats = replace(
+                            scope.prompt_stats,
+                            prompt_tokens=pass1_usage.prompt_tokens,
+                            cached_tokens=pass1_usage.cached_prompt_tokens,
+                        )
+                if response is None or not response.tool_calls:
+                    break
 
-            # else: no-tool path -- pass 1 declined to tool-call, its
-            # streamed content (already in state.emitted) is the final
-            # answer. Vault-only auto-inject was already provided in pass
-            # 1's context; graph access is reserved for the tool path that
-            # pass 1 declined to take. Single LLM call — no pass 2.
+                if pass_num > _MAX_TOOL_ROUNDS:
+                    # The round limit: these calls never run, and the pass
+                    # that made them ends the turn.
+                    self._record_not_run(scope, host, response.tool_calls, session_id=session_id)
+                    if not (state.pass_text.get(pass_num) or "").strip():
+                        for token in self._template_tokens(
+                            _ROUND_LIMIT_REPLY,
+                            session_id=session_id,
+                            state=state,
+                            pass_num=pass_num,
+                        ):
+                            yield token
+                    break
+
+                logger.info(
+                    "[TOOLS] Pass %d made %d tool calls", pass_num, len(response.tool_calls)
+                )
+                # A held turn may still be cancelled without trace, so it
+                # streams but dispatches nothing until the controller sets
+                # the gate. A cancel here dispatches and records nothing.
+                await scope.dispatch_gate.wait()
+
+                round_results: list[str] = []
+                async with aclosing(
+                    self._run_tool_round(
+                        scope,
+                        host,
+                        response.tool_calls,
+                        turn_id=turn_id,
+                        utterance=user_message,
+                        received_at=received_at,
+                        results=round_results,
+                    )
+                ) as round_events:
+                    async for ws_event in round_events:
+                        if ws_event.payload.get("type") == "tool_call_started":
+                            tool_calls_used += 1
+                        yield ws_event
+
+                # The round's assistant message carries its calls for
+                # correlation; its tool messages follow in call order.
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": response.content or "",
+                        "tool_calls": [tc.to_openai_dict() for tc in response.tool_calls],
+                    }
+                )
+                for tc, tool_result in zip(response.tool_calls, round_results, strict=True):
+                    messages.append({"role": "tool", "content": tool_result, "tool_call_id": tc.id})
+                pass_num += 1
 
             # T3/v2: slop filtering already happened inline, per gated
             # sentence, inside _stream_llm_pass -- state.emitted IS the
@@ -3141,7 +3210,7 @@ class ConversationHandler:
             )
             if scope.retrieval_result is not None:
                 turn_record.record_retrieval(scope.retrieval_result)
-            for pass_num in (1, 2):
+            for pass_num in sorted(scope.stream.pass_text):
                 pass_response = _pass_response(scope.stream, pass_num)
                 if pass_response is not None:
                     turn_record.record_llm_response(
