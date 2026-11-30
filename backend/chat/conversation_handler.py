@@ -2290,6 +2290,8 @@ class ConversationHandler:
         # Text held for the first clause while no Token of the turn exists;
         # it reaches `gate` only once the clause is out.
         clause_buffer = ""
+        # Set once a leading opener is cut off the first clause (filler backstop only).
+        opener_cut = False
         tool_calls: list[LLMToolCall] | None = None
         finish_reason: str | None = None
         usage: UsageMetadata | None = None
@@ -2307,7 +2309,7 @@ class ConversationHandler:
             leaves the turn without a Token, so the next clause is cut early
             in its place.
             """
-            nonlocal clause_buffer
+            nonlocal clause_buffer, opener_cut
             tokens: list[Token] = []
             if first_clause_min_chars is not None and not state.emitted:
                 clause_buffer += content
@@ -2318,12 +2320,18 @@ class ConversationHandler:
                     if opener:
                         token = emitter.emit(clause_buffer[:opener])
                         clause_buffer = clause_buffer[opener:]
+                        opener_cut = True
                         if token is not None:
                             tokens.append(token)
                         continue
-                    cut = find_clause_boundary(clause_buffer, first_clause_min_chars)
+                    # After an opener cut, the whitespace that followed it may arrive in a
+                    # later chunk and start the buffer. TTS skips it before measuring, so the
+                    # clause is measured past it too.
+                    skip = len(clause_buffer) - len(clause_buffer.lstrip()) if opener_cut else 0
+                    cut = find_clause_boundary(clause_buffer[skip:], first_clause_min_chars)
                     if cut is None:
                         return tokens
+                    cut += skip
                     after = clause_buffer[cut:]
                     end = cut + len(after) - len(after.lstrip())
                     segment, clause_buffer = clause_buffer[:end], clause_buffer[end:]
