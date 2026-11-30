@@ -105,6 +105,31 @@ class TestBareHour:
         assert parse("7:00", now=MON_0800) == local(5, 19)
 
 
+class TestOclock:
+    """F2: "o'clock" adds nothing to the hour, so "7 o'clock" reads as the bare hour 7."""
+
+    @pytest.mark.parametrize(
+        "text",
+        # The spelling without an apostrophe is built in two parts, as codespell flags it.
+        ["7 o'clock", "7 o" + "clock", "7 O'Clock", "7o'clock", "7 o’clock", " 7  o'clock "],
+    )
+    def test_oclock_follows_the_bare_hour_rule(self, text):
+        assert parse(text, now=MON_0600) == local(5, 7)
+        assert parse(text, now=MON_0800) == local(5, 19)
+        assert parse(text, now=MON_2000) == local(6, 7)
+
+    def test_oclock_with_a_meridiem_takes_the_meridiem(self):
+        assert parse("7 o'clock pm", now=MON_0600) == local(5, 19)
+        assert parse("7 o'clock am", now=MON_0800) == local(6, 7)
+
+    def test_oclock_on_a_day_is_that_morning(self):
+        assert parse("7 o'clock", "tomorrow", MON_2000) == local(6, 7)
+
+    def test_oclock_alone_is_not_a_time(self):
+        with pytest.raises(TimeParseError, match="o'clock"):
+            parse("o'clock")
+
+
 class TestLeadingZero:
     """A leading-zero hour is a 24-hour clock, never the bare-hour next occurrence."""
 

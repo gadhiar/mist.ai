@@ -651,6 +651,87 @@ class TestPower:
         assert provider.misses == 0
 
 
+DESK = LightTarget(kind="name", value="Desk Lamp")
+TOOL_ARGS = [(POWER, {"on": True}), (ADJUST, {"brightness_pct": 30}), (STATUS, {})]
+
+
+class TestPartialName:
+    """F7: a target whose words are part of exactly one light's name resolves to that light."""
+
+    @pytest.mark.parametrize(("tool", "args"), TOOL_ARGS)
+    @pytest.mark.parametrize("target", ["desk", "DESK", "lamp"])
+    @pytest.mark.asyncio
+    async def test_a_unique_partial_name_resolves_to_the_light(self, tool, args, target):
+        provider = StubProvider(_catalog("Bedroom", "Kitchen", names=("Desk Lamp",)))
+
+        outcome = await _invoke(_capability(provider), tool, target=target, **args)
+
+        assert outcome.status == "ok"
+        assert provider.calls[0][1] == DESK
+        assert provider.misses == 0
+
+    @pytest.mark.asyncio
+    async def test_the_summary_names_the_resolved_light(self):
+        provider = StubProvider(_catalog("Bedroom", names=("Desk Lamp",)))
+
+        outcome = await _invoke(_capability(provider), POWER, target="desk", on=True)
+
+        assert outcome.summary == "Desk Lamp on."
+        assert outcome.data == {"target": "Desk Lamp", "on": True}
+
+    @pytest.mark.asyncio
+    async def test_aliases_of_one_light_are_one_light(self):
+        lamp = HomeEntity(names=("Desk Lamp", "Study Lamp"), domain="light", areas=(), state="on")
+        provider = StubProvider(LightCatalog(lights=(lamp, _light("Bedroom Light"))))
+
+        outcome = await _invoke(_capability(provider), POWER, target="lamp", on=False)
+
+        assert outcome.status == "ok"
+        assert provider.calls == [("power", DESK, False)]
+
+    @pytest.mark.parametrize(("tool", "args"), TOOL_ARGS)
+    @pytest.mark.parametrize(
+        ("names", "target"),
+        [
+            # Two lights hold the words: which one is meant is the user's to say.
+            (("Desk Lamp", "Floor Lamp"), "lamp"),
+            (("Desk Lamp", "Floor Lamp"), "lamps"),
+            # One word is shared with a real light, the other with none.
+            ((), "kitchen fan"),
+            (("Desk Lamp",), "desk fan"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_two_lights_or_none_keep_the_unknown_target_answer(
+        self, tool, args, names, target
+    ):
+        catalog = _catalog("Bedroom", "Kitchen", names=names)
+        provider = StubProvider(catalog)
+
+        outcome = await _invoke(_capability(provider), tool, target=target, **args)
+
+        assert (outcome.status, outcome.reason) == ("invalid_args", "unknown target")
+        assert outcome.summary == (
+            f"There is no light or room called {target}; known ones are"
+            f" {', '.join(catalog.targets())}."
+        )
+        assert outcome.data == {"known_targets": list(catalog.targets())}
+        assert provider.misses == 1
+        assert provider.calls == []
+
+    @pytest.mark.asyncio
+    async def test_a_device_area_is_not_matched_to_part_of_a_light_name(self):
+        # Only a target the call names is the user's word for a light; the device's area is
+        # Home Assistant's, and a light elsewhere sharing its words is not in that room.
+        provider = StubProvider(_catalog("Bedroom", names=("Desk Lamp",)))
+        capability = _capability(provider, area_of=lambda endpoint: "Desk")
+
+        outcome = await _invoke(capability, POWER, endpoint="bedside", on=True)
+
+        assert (outcome.status, outcome.reason) == ("invalid_args", "unknown target")
+        assert provider.calls == []
+
+
 class TestDeviceArea:
     """An untargeted power or adjust call from a room device acts on the device's area."""
 
