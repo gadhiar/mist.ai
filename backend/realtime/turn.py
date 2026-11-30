@@ -859,24 +859,38 @@ class _KeptTurn:
 # -- Metrics ----------------------------------------------------------------------------
 
 
+def stage_durations(timings: Mapping[str, int]) -> dict[str, int]:
+    """Each budget stage's duration in ms, keyed by its stage name, in `STAGE_TIMESTAMPS` order.
+
+    A stage whose timestamp is present lasts from the nearest earlier stage timestamp present
+    (0 when there is none) to its own, floored at 0; an absent stage has no entry. The raw
+    earlier timestamp is subtracted, not the largest so far. The budget judgement, the
+    `[TURN-METRICS]` line and the latency bench all read this one rule.
+    """
+    durations: dict[str, int] = {}
+    previous = 0
+    for stage, key in STAGE_TIMESTAMPS:
+        if key in timings:
+            durations[stage] = max(timings[key] - previous, 0)
+            previous = timings[key]
+    return durations
+
+
 def judge_over_budget(
     timings: Mapping[str, int], budget: VoiceLatencyBudget, *, tool: bool
 ) -> list[str]:
     """The budget rows a turn's timings exceed (v2 Design changes, `turn_metrics.timings`).
 
-    Each stage is its timestamp less the nearest earlier stage timestamp present, floored at 0;
-    a stage whose timestamp is absent is not judged. `total_p50_ms` is judged against
+    Each stage is judged by its duration from `stage_durations`; a stage whose timestamp is
+    absent is not judged. `total_p50_ms` is judged against
     `first_played`, `tool_call_ms` only for a tool turn, and `barge_in_reaction_ms` only when a
     keyword cut the turn, which is when both of its timestamps are present.
     """
-    over: list[str] = []
-    previous = 0
-    for stage, key in STAGE_TIMESTAMPS:
-        if key not in timings:
-            continue
-        if max(timings[key] - previous, 0) > getattr(budget, stage):
-            over.append(stage)
-        previous = timings[key]
+    over = [
+        stage
+        for stage, duration in stage_durations(timings).items()
+        if duration > getattr(budget, stage)
+    ]
     if "first_played" in timings and timings["first_played"] > budget.total_p50_ms:
         over.append("total_p50_ms")
     if (
@@ -3829,12 +3843,16 @@ class TurnController:
         )
 
     def _log_metrics(self, turn: _Turn) -> None:
-        """One INFO line per finished turn: ids, enums and its `turn_metrics` timings in ms.
+        """One INFO line per finished turn: ids, enums, its timings and stage durations in ms.
 
         A room session withholds `turn_metrics` and a disconnect-cut turn sends none, so this
-        line is where those turns' timings are kept. It carries no user or reply text.
+        line is where those turns' timings are kept. After the raw `turn_metrics` timings come
+        each present stage's duration under its stage name (`context_build_ms=`, ...), from
+        `stage_durations`, the rule `over_budget` is judged by. It carries no user or reply text.
         """
-        timings = " ".join(f"{key}={value}" for key, value in self._timings(turn).items())
+        raw = self._timings(turn)
+        measured = [*raw.items(), *stage_durations(raw).items()]
+        timings = " ".join(f"{key}={value}" for key, value in measured)
         logger.info(
             "[TURN-METRICS] session=%s turn=%s origin=%s channel=%s kind=%s outcome=%s%s",
             self._session_id,

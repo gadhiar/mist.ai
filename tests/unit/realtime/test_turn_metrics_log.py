@@ -27,7 +27,14 @@ from backend.knowledge.retrieval.knowledge_retriever import KnowledgeRetriever
 from backend.knowledge.storage.graph_store import GraphStore
 from backend.llm.models import ToolCall as LLMToolCall
 from backend.realtime.budget import BUDGET_PRESETS
-from backend.realtime.turn import Close, PlaybackDone, Text, judge_over_budget
+from backend.realtime.turn import (
+    STAGE_TIMESTAMPS,
+    Close,
+    PlaybackDone,
+    Text,
+    judge_over_budget,
+    stage_durations,
+)
 from tests.mocks.config import build_test_config
 from tests.mocks.embeddings import FakeEmbeddingGenerator
 from tests.mocks.neo4j import FakeNeo4jConnection
@@ -54,6 +61,7 @@ pytestmark = pytest.mark.asyncio
 TURN_LOGGER = "backend.realtime.turn"
 SERVER_LOGGER = "backend.server"
 LOGGED_IDS = {"session", "turn", "origin", "channel", "kind", "outcome"}
+STAGES = {stage for stage, _key in STAGE_TIMESTAMPS}
 LINE = re.compile(
     r"^\[TURN-METRICS\] session=\S+ turn=\S+ origin=(voice|text|system) channel=(tts|text)"
     r" kind=(plain|tool) outcome=(completed|interrupted|superseded|error)( [a-z_]+=-?\d+)*$"
@@ -88,7 +96,7 @@ async def test_a_scope_has_no_context_built_callback_by_default():
     assert scope.context_built is None
 
 
-async def test_context_built_is_marked_on_the_controllers_clock_and_judged_by_the_budget():
+async def test_context_built_is_marked_on_the_controllers_clock_and_judged_by_the_budget(caplog):
     h = make_harness()
 
     def build_context(scope: TurnScope) -> None:
@@ -98,16 +106,41 @@ async def test_context_built_is_marked_on_the_controllers_clock_and_judged_by_th
 
     h.responder.add(Call(build_context), Token("Hello there."))
     h.start_voice()
-    await h.speak("hello", heard_at_ms=0)
-    turn_id = h.last_turn()
-    h.post(PlaybackDone(turn_id=turn_id, played_ms=1))
-    await h.settle()
+    with caplog.at_level(logging.INFO, logger=TURN_LOGGER):
+        await h.speak("hello", heard_at_ms=0)
+        turn_id = h.last_turn()
+        h.post(PlaybackDone(turn_id=turn_id, played_ms=1))
+        await h.settle()
 
     (m,) = h.outbound.of("turn_metrics")
     assert m.timings["context_built"] - m.timings["stt_final"] == 300
     assert m.budget.model_extra["context_build_ms"] == 0
     assert m.over_budget == judge_over_budget(m.timings, BUDGET_PRESETS["floor"], tool=False)
     assert "context_build_ms" in m.over_budget
+    (record,) = metric_lines(caplog)
+    assert fields(record)["context_build_ms"] == "300"
+
+
+# -- The stage durations ----------------------------------------------------------------------
+
+
+async def test_each_stage_is_measured_from_the_nearest_earlier_raw_timestamp_floored_at_zero():
+    # From the largest timestamp so far, the last stage would read 100, not 150.
+    durations = stage_durations({"stt_final": 300, "context_built": 250, "first_segment": 400})
+
+    assert durations == {"stt_final_ms": 300, "context_build_ms": 0, "first_segment_ms": 150}
+
+
+async def test_an_absent_stage_has_no_duration_and_the_order_is_the_stage_order():
+    durations = stage_durations(
+        {"first_played": 1530, "first_token": 780, "eot_decided": 240, "request_sent": 535}
+    )
+
+    assert list(durations.items()) == [
+        ("end_of_turn_ms", 240),
+        ("llm_first_token_ms", 540),
+        ("transport_playback_ms", 750),
+    ]
 
 
 # -- The handler's call -----------------------------------------------------------------------
@@ -206,8 +239,11 @@ async def test_a_completed_voice_turn_logs_one_line_matching_its_turn_metrics(ca
         "tts",
     )
     assert (got["kind"], got["outcome"]) == ("plain", "completed")
-    timings = {k: int(v) for k, v in got.items() if k not in LOGGED_IDS}
-    assert timings == m.timings
+    measured = [(k, int(v)) for k, v in got.items() if k not in LOGGED_IDS]
+    durations = stage_durations(m.timings)
+    # The raw timings first, then each present stage's duration under its stage name.
+    assert measured == [*m.timings.items(), *durations.items()]
+    assert durations and set(durations) <= STAGES
 
 
 async def test_a_disconnect_cut_turn_sends_no_turn_metrics_but_logs_its_line(caplog):
