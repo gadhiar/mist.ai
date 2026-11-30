@@ -40,6 +40,9 @@ from backend.realtime.protocol import (
     Direction,
     Frame,
     GpuYieldMessage,
+    MemoryContextItem,
+    MemoryContextMessage,
+    MemoryStandingSource,
     MsgType,
     MuteMessage,
     PlaybackStopMessage,
@@ -47,6 +50,7 @@ from backend.realtime.protocol import (
     StateCycleMessage,
     StreamCancelledMessage,
     StreamStartMessage,
+    SubscribeMemoryMessage,
     TextMessage,
     TranscriptionMessage,
     TtsVoice,
@@ -124,9 +128,9 @@ def test_protocol_error_names_the_field():
 
 
 def test_vectors_declare_the_contract():
-    assert VECTORS["contract"] == "MIST realtime protocol 2.1.0"
+    assert VECTORS["contract"] == "MIST realtime protocol 2.2.0"
     assert VECTORS["contract"] == CONTRACT
-    assert PROTOCOL_VERSION == "2.1.0"
+    assert PROTOCOL_VERSION == "2.2.0"
     assert VECTORS["protocol_version"] == PROTOCOL_VERSION
 
 
@@ -421,6 +425,7 @@ def test_client_message_set_matches_design_doc():
         "interrupt",
         "log_config",
         "subscribe_logs",
+        "subscribe_memory",
         "action_decision",
         "alarm_action",
         "alarm_report",
@@ -487,6 +492,7 @@ def test_server_message_set_matches_design_doc():
         "state_cycle",
         "error",
         "session_started",
+        "memory_context",
     } == SERVER_MESSAGE_TYPES
     assert {
         "endpoint",
@@ -1847,15 +1853,106 @@ def test_an_unknown_type_beside_mains_control_messages_still_names_type():
     assert excinfo.value.field == "type"
 
 
-def test_module_docstring_states_what_2_0_0_and_2_1_0_carry():
-    """The module names its version; `TextMessage` says what 2.1.0 adds to 2.0.0."""
+def test_module_docstring_states_what_2_0_0_2_1_0_and_2_2_0_carry():
+    """The module names its version; each message a minor adds says which minor added it."""
     doc = protocol.__doc__ or ""
     terms = ("2.0.0", "1.x control messages", "protocol 2's own", "server messages", "not modelled")
 
     assert [term for term in terms if term not in doc] == []
-    assert doc.startswith("MIST realtime protocol 2.1.0:")
+    assert doc.startswith("MIST realtime protocol 2.2.0:")
     assert "2.1.0 adds `playback`" in (TextMessage.__doc__ or "")
-    assert PROTOCOL_VERSION == "2.1.0"
+    assert "2.2.0" in (MemoryContextMessage.__doc__ or "")
+    assert "2.2.0" in (SubscribeMemoryMessage.__doc__ or "")
+    assert PROTOCOL_VERSION == "2.2.0"
+
+
+# -- memory_context and subscribe_memory (2.2.0) --------------------------------------------------
+
+
+def test_the_subscribe_memory_vector_parses_as_the_connections_opt_in():
+    message = parse_client_message(json.dumps(_vector_message(CLIENT_VECTORS, "subscribe_memory")))
+
+    assert isinstance(message, SubscribeMemoryMessage)
+    assert message.enabled is True
+
+
+def test_subscribe_memory_enabled_is_a_json_boolean_and_required():
+    with pytest.raises(ProtocolError) as excinfo:
+        parse_client_message(json.dumps({"type": "subscribe_memory", "enabled": "yes"}))
+    assert excinfo.value.field == "enabled"
+
+    with pytest.raises(ProtocolError) as excinfo:
+        parse_client_message(json.dumps({"type": "subscribe_memory"}))
+    assert excinfo.value.field == "enabled"
+
+
+def test_a_subscribe_memory_is_not_a_room_message():
+    """The Droplet never subscribes, so a room session refuses the type and gets no memory."""
+    assert "subscribe_memory" not in ROOM_CLIENT_MESSAGE_TYPES
+    assert "memory_context" not in ROOM_SERVER_MESSAGE_TYPES
+
+
+def test_the_memory_context_vector_carries_item_text_and_names_standing_without_text():
+    message = parse_server_message(json.dumps(_vector_message(SERVER_VECTORS, "memory_context")))
+
+    assert isinstance(message, MemoryContextMessage)
+    assert [item.text for item in message.items] == [
+        "The user works at Tidewater Survey.",
+        "The user said the Harbor Bakery opens at seven.",
+    ]
+    assert [(item.ref, item.kind) for item in message.items] == [("m1", "fact"), ("m2", "note")]
+    assert message.items[0].when == datetime(2026, 11, 20, 14, 5, tzinfo=UTC)
+    assert [(s.kind, s.ref) for s in message.standing] == [
+        ("self_model", "mist-identity"),
+        ("conventions", "MIST.md"),
+        ("profile", "users/user/profile.md"),
+    ]
+
+
+def test_a_standing_source_has_a_kind_and_a_ref_and_no_text():
+    vector = _vector_message(SERVER_VECTORS, "memory_context")
+
+    assert set(MemoryStandingSource.model_fields) == {"kind", "ref"}
+    assert all(set(source) == {"kind", "ref"} for source in vector["standing"])
+    assert set(MemoryContextItem.model_fields) == {
+        "ref",
+        "kind",
+        "id",
+        "trace_ref",
+        "text",
+        "when",
+        "score",
+    }
+
+
+def test_the_capability_answered_vector_carries_no_items_and_says_why():
+    message = parse_server_message(
+        json.dumps(_vector_message(SERVER_VECTORS, "memory_context_capability_answered"))
+    )
+
+    assert isinstance(message, MemoryContextMessage)
+    assert (message.items, message.standing, message.tokens) == ([], [], 0)
+    assert message.degraded_reason == "capability_answered"
+
+
+def test_a_memory_item_without_text_names_its_text():
+    message = _vector_message(SERVER_VECTORS, "memory_context")
+    del message["items"][1]["text"]
+
+    with pytest.raises(ProtocolError) as excinfo:
+        parse_server_message(json.dumps(message))
+
+    assert excinfo.value.field == "items.1.text"
+
+
+def test_a_standing_source_of_an_unknown_kind_names_its_kind():
+    message = _vector_message(SERVER_VECTORS, "memory_context")
+    message["standing"][0]["kind"] = "diary"
+
+    with pytest.raises(ProtocolError) as excinfo:
+        parse_server_message(json.dumps(message))
+
+    assert excinfo.value.field == "standing.0.kind"
 
 
 # -- text.playback (2.1.0) ------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 {
-  "contract": "MIST realtime protocol 2.1.0",
-  "protocol_version": "2.1.0",
+  "contract": "MIST realtime protocol 2.2.0",
+  "protocol_version": "2.2.0",
   "binary": [
     {
       "name": "audio_chunk",
@@ -265,6 +265,10 @@
       {
         "name": "subscribe_logs",
         "message": {"type": "subscribe_logs", "enabled": true, "levels": ["INFO", "WARNING"]}
+      },
+      {
+        "name": "subscribe_memory",
+        "message": {"type": "subscribe_memory", "enabled": true}
       },
       {
         "name": "action_decision",
@@ -1014,6 +1018,57 @@
           "message": "magic: expected 0x4D495354",
           "retriable": false,
           "context": null
+        }
+      },
+      {
+        "name": "memory_context",
+        "message": {
+          "type": "memory_context",
+          "turn_id": "turn-1",
+          "level": "full",
+          "tier": "top",
+          "budget_tokens": 250,
+          "tokens": 31,
+          "degraded_reason": null,
+          "items": [
+            {
+              "ref": "m1",
+              "kind": "fact",
+              "id": "3f1c2a9b7d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8",
+              "trace_ref": null,
+              "text": "The user works at Tidewater Survey.",
+              "when": "2026-11-20T14:05:00Z",
+              "score": 0.0325
+            },
+            {
+              "ref": "m2",
+              "kind": "note",
+              "id": "notes/harbor-bakery.md#Hours",
+              "trace_ref": null,
+              "text": "The user said the Harbor Bakery opens at seven.",
+              "when": null,
+              "score": 0.0161
+            }
+          ],
+          "standing": [
+            {"kind": "self_model", "ref": "mist-identity"},
+            {"kind": "conventions", "ref": "MIST.md"},
+            {"kind": "profile", "ref": "users/user/profile.md"}
+          ]
+        }
+      },
+      {
+        "name": "memory_context_capability_answered",
+        "message": {
+          "type": "memory_context",
+          "turn_id": "turn-2",
+          "level": "full",
+          "tier": "top",
+          "budget_tokens": 0,
+          "tokens": 0,
+          "degraded_reason": "capability_answered",
+          "items": [],
+          "standing": []
         }
       },
       {

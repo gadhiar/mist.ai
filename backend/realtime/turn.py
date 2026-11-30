@@ -73,7 +73,15 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
 
-from backend.chat.stream_events import Complete, HandOff, StateHint, StreamEvent, Token, WSEvent
+from backend.chat.stream_events import (
+    Complete,
+    HandOff,
+    MemoryContextEvent,
+    StateHint,
+    StreamEvent,
+    Token,
+    WSEvent,
+)
 from backend.chat.turn_scope import CommitResult, TurnDelivery, TurnRequest, TurnScope
 
 from .addressee import AddresseeGate
@@ -116,6 +124,9 @@ from .protocol import (
     EnginePlacement,
     Frame,
     LatencyBudget,
+    MemoryContextItem,
+    MemoryContextMessage,
+    MemoryStandingSource,
     MsgType,
     OverloadDetail,
     PlaybackDuckMessage,
@@ -1199,6 +1210,7 @@ class TurnController:
         self._silent_closes = 0
         self._spoken_ledger: PlaybackLedger | None = None
         self._answering: dict[str, asyncio.Task[None]] = {}
+        self._memory_subscribed = False
         self._handlers: dict[type, Callable[[object], Awaitable[None]]] = {
             SpeechStarted: self._on_speech_started,
             SpeechResumed: self._on_speech_resumed,
@@ -1270,6 +1282,21 @@ class TurnController:
         if ledger is None:
             return ""
         return ledger.recent_tts_text(window_ms)
+
+    @property
+    def memory_subscribed(self) -> bool:
+        """Whether this connection asked for each turn's `memory_context` (protocol 2.2.0)."""
+        return self._memory_subscribed
+
+    def subscribe_memory(self, enabled: bool) -> None:
+        """The connection's `subscribe_memory`: send `memory_context` from now on, or stop.
+
+        A plain flag rather than a mailbox message: the session sets it as it dispatches the
+        message, before any later `text` it received is posted, and the mailbox task reads it
+        only when a turn yields its memory event, so a turn already streaming follows the
+        flag from its next event on.
+        """
+        self._memory_subscribed = enabled
 
     def start(self) -> None:
         """Start the mailbox task on the running loop; a second call does nothing."""
@@ -3121,6 +3148,8 @@ class TurnController:
                 self._on_state_hint(turn, event)
             elif isinstance(event, WSEvent):
                 self._on_ws_event(turn, event)
+            elif isinstance(event, MemoryContextEvent):
+                self._on_memory_context(turn, event)
             elif isinstance(event, Complete):
                 self._send_complete(turn, event)
         finally:
@@ -3184,6 +3213,42 @@ class TurnController:
                 turn.turn_id,
             )
         turn.state = NEUTRAL_STATE
+
+    def _on_memory_context(self, turn: _Turn, event: MemoryContextEvent) -> None:
+        """Send the turn's `memory_context` on its own lane, to a subscribed connection only.
+
+        The handler yields the event before the model's first token, so it goes out in that
+        place; a capability template's tokens the handler yielded first stay ahead of it. On
+        the turn lane a purge drops it with the turn, and a held turn keeps it back with the
+        rest. The wire `turn_id` is the controller's, the id the client knows from
+        `stream_start`, not the handler's own.
+        """
+        if not self._memory_subscribed:
+            return
+        message = MemoryContextMessage(
+            turn_id=turn.turn_id,
+            level=event.level,  # type: ignore[arg-type]
+            tier=event.tier,  # type: ignore[arg-type]
+            budget_tokens=event.budget_tokens,
+            tokens=event.tokens,
+            degraded_reason=event.degraded_reason,
+            items=[
+                MemoryContextItem(
+                    ref=item.ref,
+                    kind=item.kind,
+                    id=item.item_id,
+                    trace_ref=None,
+                    text=item.text,
+                    when=item.when,
+                    score=item.score,
+                )
+                for item in event.items
+            ],
+            standing=[
+                MemoryStandingSource(kind=source.kind, ref=source.ref) for source in event.standing
+            ],
+        )
+        self._send_turn(turn, message)
 
     def _on_ws_event(self, turn: _Turn, event: WSEvent) -> None:
         payload = event.payload
