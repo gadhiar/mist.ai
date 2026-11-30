@@ -249,6 +249,68 @@ research (see Section 6 of the research note):
 
 llama.cpp build pin: **>= b8670** (required for Gemma 4 MoE).
 
+## Memory runners
+
+These runners measure the memory read path (ADR-043) rather than a model backend. Each module's
+docstring is the full contract; this section says what each one is for and how to start it.
+
+### The answer probes, memory on and off (`memory_answer_run.py`)
+
+Asks `tests/fixtures/memory_recall/answer_probes.jsonl` through the real conversation handler
+on a noisy eval graph, once with the memory read path attached and once with
+`MIST_MEMORY_ENABLED=false`, three runs per arm at temperature 0, each probe a new voice
+conversation that is never committed. Before the turns it wipes the target, writes
+`facts.jsonl` and `noise_facts.jsonl` as entities and typed edges through `GraphStore`, builds
+the memory index from that graph (`mist_admin.rebuild_fact_index`) and the vault sidecar from
+`vault_notes.jsonl` and the injection probes' seed notes.
+
+The target must be a disposable eval endpoint: the run refuses it otherwise, with the
+extraction retrieval runner's refusal, before it connects. It needs the eval Neo4j and the
+conversation model's llama-server, so it runs on the GPU host:
+
+```bash
+MIST_EVAL_ISOLATION=1 python -m scripts.eval_harness.memory_answer_run \
+    --target bolt://mist-neo4j-eval:7687 --out runs/memory-answers
+```
+
+The output is one run file per arm and run, `memory_answers-<arm>-run<n>.jsonl`, in the shape
+`memory_answers.py --run` scores (`probe_id`, `answer`, `tool_calls`, plus `memory`: the fetch's
+timings and degraded reason from the turn's trace), and `memory_answer_run.json` with the counts.
+Score each run file separately:
+
+```bash
+python scripts/eval_harness/memory_answers.py --run runs/memory-answers/memory_answers-on-run1.jsonl
+```
+
+### The fetch alone, timed over a copy (`memory_latency_run.py`)
+
+Times the memory fetch by itself, with no turn around it, over copies of the memory index, the
+vault sidecar and the event store. It copies the three files (and their `-wal`) into a temporary
+directory and opens only the copies, so the live backend's stores are never opened. A file and
+its `-wal` copied while the backend writes can disagree, so each copy must pass
+`PRAGMA quick_check` or the run stops: copy from a stopped backend, or at a quiet moment. The read
+path is built through `build_memory_read_path` as the server builds it, with the reranker loaded
+before the first fetch. Each fetch is a new session at full power with the config's default
+budget, and every fetch's `now` is the copy's latest turn time, so dated words such as "today"
+resolve against the day the copy was taken.
+
+```bash
+python -m scripts.eval_harness.memory_latency_run \
+    --memory-index <index.db> --sidecar <sidecar.db> --event-store <events.db> \
+    --queries queries.jsonl \
+    --deadline-ms 50 --rerank-device cuda --warmup 5 --repeat 3 --out runs/memory-latency.json
+```
+
+The event store is the file `EVENT_STORE_DB_PATH` names. The index is the one
+`MIST_MEMORY_INDEX_PATH` names, else `memory_index.db` beside the event store. The sidecar is
+the one `MIST_SIDECAR_DB_PATH` names.
+
+`--queries` is JSONL with one `query` per row. The report holds counts and milliseconds only, no
+query or item text: P50, P95 and maximum per fetch stage, the degraded share by reason, the
+reranked pairs per fetch, the session-window pool's hits, and the device the reranker loaded on.
+A reranker asked for `cuda` that fell back to the CPU is marked `cpu_fallback` and warned about
+on stderr, because its timings are not GPU timings.
+
 ## Not in scope for V1
 
 - Batch inference (one request at a time).
