@@ -4,8 +4,9 @@ The knowledge tools read the graph the way the server does, so a run against a r
 to be unable to change it. Two layers refuse a write: every session opens with
 `default_access_mode=READ_ACCESS`, so the server rejects a write Cypher statement, and the
 write entry points (`execute_write` on the connection, `execute_query` on the driver, which opens
-its own session, and `execute_write` and `write_transaction` on a session) raise `GraphWriteRefusedError` before anything reaches the driver. The eval isolation
-check of `Neo4jConnection.connect` still runs first.
+its own session, and `execute_write` and `write_transaction` on a session) raise
+`GraphWriteRefusedError` before anything reaches the driver. The eval isolation check of
+`Neo4jConnection.connect` still runs first.
 """
 
 from __future__ import annotations
