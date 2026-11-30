@@ -55,6 +55,7 @@ import logging
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from backend.errors import MistError
 from backend.knowledge.curation.pipeline import CurationResult
@@ -66,6 +67,10 @@ from backend.knowledge.regeneration.rebuild_gate import (
     assert_seed_embeddings_present,
 )
 from backend.knowledge.regeneration.rebuild_journal import RebuildJournal
+
+if TYPE_CHECKING:
+    from backend.knowledge.curation.capability_skills import CapabilitySkillFold
+    from backend.knowledge.storage.graph_executor import GraphExecutor
 
 logger = logging.getLogger(__name__)
 
@@ -128,7 +133,9 @@ class LogRegenerator:
     extraction cache, a curation pipeline already wired to the STAGING graph
     store, and the journal its own progress rows are written TO. The last one is
     required precisely because the first must be the live store -- see
-    rebuild_journal.py.
+    rebuild_journal.py. The capability skill fold and the staging executor it
+    runs on are required too: the live graph's `mist-skill-*` skills are a fold
+    of the same event store, and a rebuild must write them to be promotable.
     """
 
     # No self-model edge-type tuples live here any more (MIS-130 step A). They drove
@@ -151,6 +158,8 @@ class LogRegenerator:
         temporal_resolver,
         normalizer,
         validator,
+        staging_skill_fold: CapabilitySkillFold,
+        staging_executor: GraphExecutor,
     ) -> None:
         self._events = event_store
         self._cache = extraction_cache
@@ -194,6 +203,18 @@ class LogRegenerator:
         self._temporal_resolver = temporal_resolver
         self._normalizer = normalizer
         self._validator = validator
+        # REQUIRED for the reason `staging_seeder` is. The live curation job
+        # `capability_skills` writes MIST's `mist-skill-*` skills from the event
+        # store, and a cutover swaps this graph in for live; a rebuild built
+        # without the fold would promote a graph with no skills, and nothing
+        # downstream would say so, because the gate leaves fold-owned ids out of
+        # live-versus-rebuilt (rebuild_gate.py, `_without_fold_owned_ids`).
+        #
+        # The executor is the STAGING graph's, a dependency of its own because
+        # `CapabilitySkillFold.run` takes the graph per call: the live job and
+        # this regenerator share one fold class and pass their own graph.
+        self._skill_fold = staging_skill_fold
+        self._staging_executor = staging_executor
 
     def _assert_cache_coverage(self, turns: list[dict], epoch: dict) -> None:
         namespace = epoch.get("identity_namespace")
@@ -272,6 +293,9 @@ class LogRegenerator:
             SeedTargetNotSeedOnlyError: Via the seeder's `apply_seed_documents`,
                 when staging already holds data the seed guard counts -- on a
                 resume, the first run's replayed writes.
+            MistError: Whatever the capability skill fold raised (a
+                `CurationError` when staging has no `mist-identity`), after the
+                job is finalized as failed with it.
         """
         assert_rebuild_target_not_live(staging_uri, live_uri)
 
@@ -396,10 +420,11 @@ class LogRegenerator:
         # from identical inputs. `display_name` and `description` are in no exclusion
         # frozenset, so the gate sees it -- as a RED it will read as non-determinism.
         #
-        # The now-empty post-loop position is the trap: it is the natural place to add
-        # "one more" step, and it is the wrong side of the loop for this one. The
-        # retired copy-forward sat there, so "put the replacement where the old thing
-        # was" is precisely the wrong instinct here.
+        # The post-loop position is the trap: it is the natural place to add "one
+        # more" step, and it is the wrong side of the loop for this one. The retired
+        # copy-forward sat there, so "put the replacement where the old thing was" is
+        # precisely the wrong instinct here. The one step that does sit there, the
+        # capability skill fold, says at its call why it may.
         #
         # `now_iso` is the EPOCH's activated_at, never the wall clock: the applier
         # takes it explicitly so application is byte-reproducible, and two rebuilds of
@@ -478,6 +503,57 @@ class LogRegenerator:
             last_ts = turn["timestamp"]
             self._journal.checkpoint(job_id, turn["event_id"], processed, last_ts)
 
+        # ONLY THE CAPABILITY SKILL FOLD GOES HERE. The self-model copy-forward that
+        # used to occupy this position is retired (MIS-130 step A), and the seed-apply
+        # that replaced it does not belong on this side of the loop: it must run
+        # BEFORE the replay, because seed's `ON MATCH SET n += $properties`
+        # (seed/applier.py `_MERGE_NODE`) and extraction's longest-wins
+        # `display_name` CASE (graph_writer.py `_upsert_entity`) do not commute. The
+        # ordering rationale in full sits above the replay loop, deliberately at the
+        # position the step must take rather than at the position the retired one
+        # had. A post-loop step is the natural place to add "one more thing", and
+        # for anything that writes what the seed or extraction writes it is the
+        # wrong side of the loop.
+        #
+        # The fold may sit here because it writes nothing the seed or the replay
+        # writes, so it commutes with both; each reason with the command that shows
+        # it:
+        #   - the rebuild runs no Stage 9, which writes `:__SelfModel__` nodes on
+        #     the live path only (its docstring:
+        #     `grep -n 'def resolve_internal_derivation' backend/factories.py`), and
+        #     this module imports nothing from the extraction package but the result
+        #     type (`grep -n '^from backend.knowledge.extraction\.'
+        #     backend/knowledge/regeneration/log_regenerator.py`);
+        #   - the replay applies only extraction's cached entities and relationships,
+        #     through `curate_and_store`, which merges `:__Entity__` nodes
+        #     (`grep -n 'cached\["' backend/knowledge/regeneration/log_regenerator.py`,
+        #     `grep -n 'MERGE (e:__Entity__' backend/knowledge/curation/graph_writer.py`);
+        #   - the fold writes only `mist-skill-*` ids in `:__SelfModel__`, and their
+        #     `HAS_CAPABILITY` edges from `mist-identity`, and deletes only such ids
+        #     (`grep -nE 'SELF_MODEL_LABEL\}|STARTS WITH|MIST_SKILL_ID_PREFIX \+'
+        #     backend/knowledge/curation/capability_skills.py`);
+        #   - the seed holds no `mist-skill-*` id, pinned by
+        #     tests/unit/knowledge/regeneration/test_rebuild_skill_fold.py
+        #     (`TestTheSeedHoldsNoFoldOwnedId`).
+        # It reads `mist-identity`, which the seed writes, so it must follow the
+        # seed; after the loop it also follows every replayed turn.
+        #
+        # It runs on a resumed job too: the fold is a total recompute over the whole
+        # log, not over the turns this run replayed. And it runs before `finalize`,
+        # so a failed fold is recorded as a failed job rather than a completed one.
+        try:
+            await self._skill_fold.run(self._staging_executor)
+        except MistError as exc:
+            collected_errors.append(f"capability skill fold: {exc}")
+            self._journal.finalize(
+                job_id=job_id,
+                status="failed",
+                failed=turns_failed,
+                errors=json.dumps(collected_errors),
+                updated_at=last_ts,
+            )
+            raise
+
         final_status = "failed" if turns_failed else "completed"
         self._journal.finalize(
             job_id=job_id,
@@ -486,19 +562,6 @@ class LogRegenerator:
             errors=json.dumps(collected_errors) if collected_errors else None,
             updated_at=last_ts,
         )
-
-        # NOTHING GOES HERE. The self-model copy-forward that used to occupy this
-        # position is retired (MIS-130 step A), and its replacement does not belong
-        # on this side of the loop: a seed-apply must run BEFORE the replay, because
-        # seed's `ON MATCH SET n += $properties` (seed/applier.py `_MERGE_NODE`) and
-        # extraction's longest-wins `display_name` CASE (graph_writer.py `_upsert_entity`) do
-        # not commute. The ordering rationale in full sits above the replay loop,
-        # deliberately at the position the step must take rather than at the position
-        # the retired one had.
-        #
-        # This comment exists because the empty slot is the hazard: a post-loop
-        # composition step is the natural place to add "one more thing", and it is
-        # the wrong side of the loop for the one thing still owed here.
 
         return RebuildReport(
             job_id=job_id,

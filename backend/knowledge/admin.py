@@ -739,11 +739,13 @@ def _extraction_stamped(var: str) -> str:
 #     one between the guard's read and the seed's writes (they share no
 #     transaction).
 # Against the list above `SEED_ONLY_PROBE_CYPHER` in
-# backend/extraction_backlog/cutover.py, entry by entry, the one difference is
-# `InternalKnowledgeDeriver._apply_operation`: that list has it, this one does
-# not, because it writes only `:__SelfModel__` nodes and MistIdentity edges
-# into that partition (`grep -n 'SELF_MODEL_LABEL}'
-# backend/knowledge/extraction/internal_derivation.py`; MistIdentity is a
+# backend/extraction_backlog/cutover.py, entry by entry, the differences are
+# `InternalKnowledgeDeriver._apply_operation` and the capability skill fold
+# (`CapabilitySkillFold.run`, run by the `capability_skills` job and by every
+# rebuild): that list has them, this one does not, because each writes only
+# `:__SelfModel__` nodes and MistIdentity edges into that partition (`grep -n
+# 'SELF_MODEL_LABEL}' backend/knowledge/extraction/internal_derivation.py
+# backend/knowledge/curation/capability_skills.py`; MistIdentity is a
 # SELF_MODEL_TYPES member in storage/partitions.py), which reset_graph never
 # deletes.
 #

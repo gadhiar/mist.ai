@@ -32,6 +32,7 @@ from tests.unit.knowledge.regeneration.conftest import (
     _RecordingTemporalResolver,
     _RecordingValidator,
 )
+from tests.unit.knowledge.regeneration.test_rebuild_skill_fold import FakeSkillFold, SkillGraph
 
 ONTOLOGY_VERSION = "1.4.0"
 EXTRACTION_VERSION = "2026-06-14-r5"
@@ -120,6 +121,8 @@ def _regenerator(cache: ExtractionCache) -> tuple[LogRegenerator, _EntityRecordi
         temporal_resolver=_RecordingTemporalResolver(sink),
         normalizer=_RecordingNormalizer(sink),
         validator=_RecordingValidator(sink),
+        staging_skill_fold=FakeSkillFold(),
+        staging_executor=SkillGraph(),
     )
     return regenerator, curation
 

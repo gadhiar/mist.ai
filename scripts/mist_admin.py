@@ -1051,6 +1051,8 @@ def _build_log_regenerator(
     config paths (defaulting to ~/.mist/ siblings when the config carries no
     explicit override) and are READ-ONLY replay sources: the regenerator's own
     job/checkpoint rows go to a `NullRebuildJournal`, never to the live ledger.
+    The capability skill fold reads the same event store and writes to staging
+    through the pipeline's executor.
 
     Returns (LogRegenerator, epoch_dict). The epoch dict is the ledger row plus
     `identity_namespace`, the cache namespace of the epoch's binding (None: the
@@ -1061,6 +1063,7 @@ def _build_log_regenerator(
 
     from backend.event_store.store import EventStore
     from backend.factories import build_curation_pipeline, production_cache_path
+    from backend.knowledge.curation.capability_skills import CapabilitySkillFold
     from backend.knowledge.embeddings.embedding_generator import EmbeddingGenerator
     from backend.knowledge.extraction.confidence import ConfidenceScorer
     from backend.knowledge.extraction.normalizer import EntityNormalizer
@@ -1165,6 +1168,41 @@ def _build_log_regenerator(
     executor = GraphExecutor(staging_conn)
     pipeline = build_curation_pipeline(config, executor, embedding_provider=embedding_provider)
 
+    # Resolve epoch -- raise ColdCacheError so the handler's REFUSED branch fires.
+    # Before the regenerator is built, because its skill fold reads under the
+    # epoch's ontology version.
+    if epoch_id is None:
+        epoch = event_store.get_current_epoch()
+        if epoch is None:
+            raise ColdCacheError(
+                "No epochs found in the event store. "
+                "Run at least one conversation turn to register an epoch before rebuilding."
+            )
+    else:
+        epochs = event_store.list_epochs()
+        epoch = next((e for e in epochs if e["epoch_id"] == epoch_id), None)
+        if epoch is None:
+            raise ColdCacheError(
+                f"Epoch {epoch_id} not found in the event store. "
+                f"Available epoch IDs: {[e['epoch_id'] for e in epochs]}"
+            )
+
+    # The namespace the epoch's rows are read from is its binding's: a keyed
+    # epoch's rows are only under its key, and an unbound epoch reads the 3-part
+    # rows it always has. A store with no `epoch_identity` table (one no backend
+    # with bindings has initialized) has bound nothing, so every epoch in it is
+    # unbound. A plain SELECT, so this stays read-only.
+    try:
+        binding = event_store.get_epoch_identity(int(epoch["epoch_id"]))
+    except sqlite3.OperationalError as exc:
+        if "no such table: epoch_identity" not in str(exc):
+            raise
+        binding = None
+    epoch = {
+        **epoch,
+        "identity_namespace": None if binding is None else binding["identity_namespace"],
+    }
+
     regen = LogRegenerator(
         event_store=event_store,
         extraction_cache=extraction_cache,
@@ -1206,40 +1244,17 @@ def _build_log_regenerator(
             embedding_generator=embedding_provider,
             expected_dimension=config.embedding.dimension,
         ),
+        # The live `capability_skills` job folds this same event store into
+        # MIST's skills, so the rebuild folds it too, onto staging. It writes no
+        # row to the store (`list_capability_actions` reads through
+        # `get_all_turns_for_reextraction`, as the replay does; pinned by
+        # test_rebuild_cli_is_read_only.py), and reads under the epoch's
+        # ontology version, as the replay selects its turns.
+        staging_skill_fold=CapabilitySkillFold(
+            event_store, ontology_version=epoch["ontology_version"]
+        ),
+        staging_executor=executor,
     )
-
-    # Resolve epoch -- raise ColdCacheError so the handler's REFUSED branch fires.
-    if epoch_id is None:
-        epoch = event_store.get_current_epoch()
-        if epoch is None:
-            raise ColdCacheError(
-                "No epochs found in the event store. "
-                "Run at least one conversation turn to register an epoch before rebuilding."
-            )
-    else:
-        epochs = event_store.list_epochs()
-        epoch = next((e for e in epochs if e["epoch_id"] == epoch_id), None)
-        if epoch is None:
-            raise ColdCacheError(
-                f"Epoch {epoch_id} not found in the event store. "
-                f"Available epoch IDs: {[e['epoch_id'] for e in epochs]}"
-            )
-
-    # The namespace the epoch's rows are read from is its binding's: a keyed
-    # epoch's rows are only under its key, and an unbound epoch reads the 3-part
-    # rows it always has. A store with no `epoch_identity` table (one no backend
-    # with bindings has initialized) has bound nothing, so every epoch in it is
-    # unbound. A plain SELECT, so this stays read-only.
-    try:
-        binding = event_store.get_epoch_identity(int(epoch["epoch_id"]))
-    except sqlite3.OperationalError as exc:
-        if "no such table: epoch_identity" not in str(exc):
-            raise
-        binding = None
-    epoch = {
-        **epoch,
-        "identity_namespace": None if binding is None else binding["identity_namespace"],
-    }
 
     return regen, epoch
 

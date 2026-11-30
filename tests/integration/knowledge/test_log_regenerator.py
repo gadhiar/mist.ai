@@ -145,6 +145,29 @@ def _build_staging_pipeline(staging_conn: Neo4jConnection):
     return build_curation_pipeline(config, executor, embedding_provider=FakeEmbeddingGenerator())
 
 
+class ReplayOnlySkillFold:
+    """Stands in for `CapabilitySkillFold` in this file's rebuilds.
+
+    These rebuilds seed with `FakeStagingSeeder`, which writes no
+    `mist-identity`, and the real fold refuses a graph without one. What they
+    check is the replay; the fold's place in `rebuild()` is pinned in
+    tests/unit/knowledge/regeneration/test_rebuild_skill_fold.py.
+    """
+
+    def __init__(self) -> None:
+        self.runs = 0
+
+    async def run(self, executor) -> tuple:
+        self.runs += 1
+        return ()
+
+
+def _staging_executor(staging_conn: Neo4jConnection):
+    from backend.knowledge.storage.graph_executor import GraphExecutor
+
+    return GraphExecutor(staging_conn)
+
+
 def _build_regenerator_with_one_turn(
     tmp_path: Path, staging_conn: Neo4jConnection
 ) -> tuple[LogRegenerator, EventStore, ExtractionCache, dict]:
@@ -171,6 +194,8 @@ def _build_regenerator_with_one_turn(
         staging_curation_pipeline=pipeline,
         journal=EventStoreRebuildJournal(event_store),
         staging_seeder=FakeStagingSeeder(),
+        staging_skill_fold=ReplayOnlySkillFold(),
+        staging_executor=_staging_executor(staging_conn),
         **_stage_components(),
     )
     return regen, event_store, cache, _TEST_EPOCH
@@ -193,6 +218,8 @@ def _build_regenerator_with_uncached_turn(
         staging_curation_pipeline=pipeline,
         journal=EventStoreRebuildJournal(event_store),
         staging_seeder=FakeStagingSeeder(),
+        staging_skill_fold=ReplayOnlySkillFold(),
+        staging_executor=_staging_executor(staging_conn),
         **_stage_components(),
     )
     return regen, event_store, cache, _TEST_EPOCH
@@ -370,6 +397,8 @@ class TestLogRegeneratorReplay:
             staging_curation_pipeline=pipeline,
             journal=EventStoreRebuildJournal(event_store),
             staging_seeder=FakeStagingSeeder(),
+            staging_skill_fold=ReplayOnlySkillFold(),
+            staging_executor=_staging_executor(staging_conn),
             **_stage_components(),
         )
 
