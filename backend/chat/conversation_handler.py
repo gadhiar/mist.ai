@@ -2855,6 +2855,11 @@ class ConversationHandler:
                 if voice_budget > 0
                 else ThinkingConfig(enabled=False)
             )
+        # One output limit for the turn: every model pass sends it, the planner
+        # reserves it and the memory allowance is planned against it, so the
+        # memory block and the prompt are sized to the same reply room. A typed
+        # turn's limit includes the thinking budget (`LLMConfig.output_limit`).
+        output_limit = self.config.llm.output_limit(scope.request.origin)
         first_clause_min_chars = (
             self.config.llm.voice_first_segment_min_chars
             if scope.request.channel == "tts"
@@ -2939,7 +2944,7 @@ class ConversationHandler:
                 static_text=static_text,
                 history=[],
                 tools=self._tool_schemas,
-                max_output_tokens=self.config.llm.conversation_max_tokens,
+                max_output_tokens=output_limit,
                 extra_fixed_texts=[
                     t
                     for t in (self._register_prompt, conventions_message, profile_block)
@@ -3185,7 +3190,7 @@ class ConversationHandler:
                     max_history,
                     retrieval_result=retrieval_result,
                     mist_context=mist_context,
-                    max_output_tokens=self.config.llm.conversation_max_tokens,
+                    max_output_tokens=output_limit,
                     pending_user_message=user_message,
                     interruption_note=scope.request.interruption_note,
                     scope=scope,
@@ -3263,7 +3268,7 @@ class ConversationHandler:
                     messages=messages,
                     tools=self._tool_schemas,
                     temperature=self.config.llm.conversation_temperature,
-                    max_tokens=self.config.llm.conversation_max_tokens,
+                    max_tokens=output_limit,
                     thinking=thinking,
                 )
                 async with aclosing(
@@ -3358,7 +3363,7 @@ class ConversationHandler:
                         session_id=session_id,
                         messages=messages,
                         temperature=self.config.llm.conversation_temperature,
-                        max_tokens=self.config.llm.conversation_max_tokens,
+                        max_tokens=output_limit,
                         thinking=thinking,
                     )
                     current_pass = 2

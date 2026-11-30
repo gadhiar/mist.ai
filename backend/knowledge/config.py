@@ -136,6 +136,11 @@ class LLMConfig:
     # ever sent when the caller left `LLMRequest.thinking` unset; it never
     # overrides an explicit thinking config.
     tool_thinking_budget_tokens: int | None = 1024
+    # A typed turn's output limit. A typed turn leaves thinking unset, so its
+    # reasoning comes out of the same `max_tokens` as its reply; `None` derives
+    # the limit at each turn in `output_limit`, so it follows a later change to
+    # `conversation_max_tokens` or the thinking budget.
+    typed_max_tokens: int | None = None
     # A spoken reply cannot start before its first words exist, so a voice
     # turn sends its voice thinking setting on both passes: a positive value
     # is sent as the reasoning budget, and 0 turns thinking off
@@ -166,6 +171,25 @@ class LLMConfig:
             return self.roles[role]
         return LLMEndpoint(base_url=self.base_url, model=self.model)
 
+    def output_limit(self, origin: str) -> int:
+        """The `max_tokens` a turn of `origin` sends and the planner reserves.
+
+        A voice turn sends its thinking setting itself, so it keeps
+        `conversation_max_tokens`. Any other turn leaves thinking to
+        `AdaptiveThinkingProvider`, which may spend `tool_thinking_budget_tokens`
+        before the reply starts, so its limit is the voice reply's room plus
+        that budget unless `typed_max_tokens` sets it; a typed reply sharing
+        the voice limit with its thinking could end at `finish_reason=length`.
+        Derived here, at each
+        call, rather than when the config is built, so the limit follows a
+        later change to either field.
+        """
+        if origin == "voice":
+            return self.conversation_max_tokens
+        if self.typed_max_tokens is not None:
+            return self.typed_max_tokens
+        return self.conversation_max_tokens + (self.tool_thinking_budget_tokens or 0)
+
     @classmethod
     def from_env(cls) -> "LLMConfig":
         """Load configuration from environment variables.
@@ -193,6 +217,7 @@ class LLMConfig:
             conversation_max_tokens=int(os.getenv("LLM_CONVERSATION_MAX_TOKENS", "1024")),
             backend=backend,
             tool_thinking_budget_tokens=tool_thinking_budget_tokens,
+            typed_max_tokens=cls._typed_max_tokens_from_env(),
             voice_thinking_budget_tokens=cls._non_negative_int_from_env(
                 "MIST_VOICE_THINKING_BUDGET_TOKENS", 0
             ),
@@ -220,6 +245,25 @@ class LLMConfig:
             raise ValueError(f"{name} must be a whole number, got {raw!r}") from None
         if value < 0:
             raise ValueError(f"{name} must be zero or more, got {value}")
+        return value
+
+    @staticmethod
+    def _typed_max_tokens_from_env() -> int | None:
+        """Read `LLM_TYPED_MAX_TOKENS`; unset or blank leaves the limit derived.
+
+        A limit below 1 would fail every typed turn at the model server, far
+        from the setting, so it fails at startup with the variable named.
+        """
+        name = "LLM_TYPED_MAX_TOKENS"
+        raw = os.getenv(name, "").strip()
+        if not raw:
+            return None
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ValueError(f"{name} must be a whole number, got {raw!r}") from None
+        if value < 1:
+            raise ValueError(f"{name} must be 1 or more, got {value}")
         return value
 
     @staticmethod

@@ -7,8 +7,11 @@ a FakeLLM. Two flows:
 - Long-history path: 50-turn synthetic session with a tight context window.
   Planner must prune so the LLMRequest stays within budget and the handler
   does not crash.
-- Max-tokens wiring: LLMRequest.max_tokens comes from config.llm.conversation
-  _max_tokens, not the historical hardcoded 400.
+- Max-tokens wiring: LLMRequest.max_tokens comes from config.llm.output_limit,
+  not the historical hardcoded 400. These turns are typed, so the request and
+  the planner's reserve are the typed limit: conversation_max_tokens plus
+  tool_thinking_budget_tokens (2048 with the defaults) unless typed_max_tokens
+  is set.
 
 Spec: cluster-execution-roadmap.md Cluster 6.
 """
@@ -99,9 +102,11 @@ class TestBudgetAwareLongSession:
         """50 turns of ~30-token history — the planner must prune so the
         LLMRequest stays within budget and no crash occurs.
         """
-        # context_window=4096 leaves flex_budget ~2900 - ~1121 (system template) ~= 1800
-        # tokens for history. 50 turns x 2 messages x ~30 tokens = ~3000 tokens, so
-        # pruning is still required to fit. Raised from original 2000 because the
+        # context_window=4096 less the typed turn's 2048-token reserve
+        # (conversation_max_tokens 1024 plus the 1024 thinking budget), the 100-token
+        # output reserve and the 50-token margin leaves a total budget of 1898; less
+        # ~1121 (system template) that is ~780 tokens for history. 50 turns x 2
+        # messages x ~30 tokens = ~3000 tokens, so pruning is still required to fit. Raised from original 2000 because the
         # Phase 3 system template rewrite (Task 13) grew fixed_cost past the prior
         # total_budget of 826.
         handler, fake_llm = _build_handler(context_window=4096)
@@ -131,15 +136,22 @@ class TestBudgetAwareLongSession:
 
     @pytest.mark.asyncio
     async def test_max_tokens_reads_from_config(self):
-        """LLMRequest.max_tokens = config.llm.conversation_max_tokens."""
+        """A typed turn's LLMRequest.max_tokens is its typed limit, derived from config.
+
+        The handler is built before `conversation_max_tokens` is set to 2048, so
+        the derived limit has to follow that later change.
+        """
         handler, fake_llm = _build_handler(
             context_window=8192,
             conversation_max_tokens=2048,
         )
+        thinking_budget = handler.config.llm.tool_thinking_budget_tokens
+        assert thinking_budget is not None
         await handler.handle_message(user_message="hello there", session_id="mt-s1")
 
         assert len(fake_llm.calls) == 1
-        assert fake_llm.calls[0].max_tokens == 2048
+        assert handler.config.llm.output_limit("text") == 2048 + thinking_budget
+        assert fake_llm.calls[0].max_tokens == 2048 + thinking_budget
 
     @pytest.mark.asyncio
     async def test_disabled_budget_preserves_full_history(self):

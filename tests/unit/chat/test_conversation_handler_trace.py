@@ -651,7 +651,8 @@ class TestRerender:
         script = self._script(long_text)
         measure_handler, seen = self._measuring_handler(tmp_path, script)
         await _run_turn(measure_handler, _UTTERANCE_1)
-        max_tokens = measure_handler.config.llm.conversation_max_tokens
+        # `_run_turn` is a typed turn, so the planner reserves the typed limit.
+        max_tokens = measure_handler.config.llm.output_limit("text")
         fixed_cost = seen[0].fixed_cost
         # A flex budget of 500 gives retrieval 200 tokens: room for the header
         # and both fact lines, not for either fact's text.
@@ -853,7 +854,8 @@ class TestPlannerDropsBesideUnselectedRows:
         )
         await _run_turn(measure_handler, _UTTERANCE_1)
         fixed_cost = measure.plans[0].fixed_cost
-        max_tokens = measure_handler.config.llm.conversation_max_tokens
+        # `_run_turn` is a typed turn, so the planner reserves the typed limit.
+        max_tokens = measure_handler.config.llm.output_limit("text")
 
         # A retrieval budget with room for the header and A's line, one token
         # short of B's: the planner re-renders, keeps A and drops B.

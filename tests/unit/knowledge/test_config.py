@@ -98,6 +98,52 @@ class TestLLMConfigToolThinkingBudget:
         assert config.tool_thinking_budget_tokens is None
 
 
+class TestLLMConfigOutputLimit:
+    """A typed turn's limit holds the voice reply's room plus the thinking budget."""
+
+    def test_voice_turn_gets_the_conversation_limit(self):
+        config = LLMConfig(conversation_max_tokens=1024, typed_max_tokens=3000)
+        assert config.output_limit("voice") == 1024
+
+    def test_typed_limit_defaults_to_none(self):
+        assert LLMConfig().typed_max_tokens is None
+
+    def test_typed_turn_gets_the_set_limit(self):
+        config = LLMConfig(conversation_max_tokens=1024, typed_max_tokens=3000)
+        assert config.output_limit("text") == 3000
+
+    def test_unset_typed_limit_adds_the_thinking_budget(self):
+        config = LLMConfig(conversation_max_tokens=1024, tool_thinking_budget_tokens=512)
+        assert config.output_limit("text") == 1536
+
+    def test_unset_typed_limit_with_thinking_off_is_the_conversation_limit(self):
+        config = LLMConfig(conversation_max_tokens=1024, tool_thinking_budget_tokens=None)
+        assert config.output_limit("text") == 1024
+
+    def test_derived_limit_follows_a_change_after_the_build(self):
+        config = LLMConfig(conversation_max_tokens=1024, tool_thinking_budget_tokens=1024)
+        config.conversation_max_tokens = 2048
+        assert config.output_limit("text") == 3072
+        assert config.output_limit("voice") == 2048
+
+    def test_from_env_reads_the_typed_limit(self):
+        with _env(LLM_TYPED_MAX_TOKENS="3000"):
+            config = KnowledgeConfig.from_env()
+        assert config.llm.typed_max_tokens == 3000
+        assert config.llm.output_limit("text") == 3000
+
+    @pytest.mark.parametrize("raw", [None, "", "  "])
+    def test_from_env_unset_or_blank_leaves_it_derived(self, raw):
+        with _env(LLM_TYPED_MAX_TOKENS=raw):
+            config = KnowledgeConfig.from_env()
+        assert config.llm.typed_max_tokens is None
+
+    @pytest.mark.parametrize("raw", ["0", "-5", "lots"])
+    def test_from_env_refuses_a_limit_below_one(self, raw):
+        with _env(LLM_TYPED_MAX_TOKENS=raw), pytest.raises(ValueError, match="LLM_TYPED_MAX"):
+            KnowledgeConfig.from_env()
+
+
 class TestLLMConfigRoles:
     """T39: a role reads its own endpoint, and an unset role is the base endpoint."""
 
