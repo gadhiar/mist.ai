@@ -180,9 +180,8 @@ class LLMConfig:
         before the reply starts, so its limit is the voice reply's room plus
         that budget unless `typed_max_tokens` sets it; a typed reply sharing
         the voice limit with its thinking could end at `finish_reason=length`.
-        Derived here, at each
-        call, rather than when the config is built, so the limit follows a
-        later change to either field.
+        Derived here, at each call, rather than when the config is built, so
+        the limit follows a later change to either field.
         """
         if origin == "voice":
             return self.conversation_max_tokens
@@ -200,7 +199,8 @@ class LLMConfig:
                 with a host. Both fail at startup rather than at the first
                 turn's LLM call. Also when `MIST_VOICE_THINKING_BUDGET_TOKENS`
                 or `MIST_VOICE_FIRST_SEGMENT_MIN_CHARS` is not a whole number
-                of zero or more.
+                of zero or more, or when `LLM_TYPED_MAX_TOKENS` is set and is
+                not a whole number of 1 or more.
         """
         backend = os.getenv("LLM_BACKEND", "llamacpp")
         default_url = "http://localhost:11434" if backend == "ollama" else "http://localhost:8080"
@@ -251,8 +251,8 @@ class LLMConfig:
     def _typed_max_tokens_from_env() -> int | None:
         """Read `LLM_TYPED_MAX_TOKENS`; unset or blank leaves the limit derived.
 
-        A limit below 1 would fail every typed turn at the model server, far
-        from the setting, so it fails at startup with the variable named.
+        A limit below 1, or a value `int()` cannot read, is refused at startup
+        with the variable named.
         """
         name = "LLM_TYPED_MAX_TOKENS"
         raw = os.getenv(name, "").strip()

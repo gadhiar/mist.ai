@@ -106,9 +106,9 @@ class TestBudgetAwareLongSession:
         # (conversation_max_tokens 1024 plus the 1024 thinking budget), the 100-token
         # output reserve and the 50-token margin leaves a total budget of 1898; less
         # ~1121 (system template) that is ~780 tokens for history. 50 turns x 2
-        # messages x ~30 tokens = ~3000 tokens, so pruning is still required to fit. Raised from original 2000 because the
-        # Phase 3 system template rewrite (Task 13) grew fixed_cost past the prior
-        # total_budget of 826.
+        # messages x ~30 tokens = ~3000 tokens, so pruning is still required to fit.
+        # Raised from original 2000 because the Phase 3 system template rewrite (Task 13)
+        # grew fixed_cost past the prior total_budget of 826.
         handler, fake_llm = _build_handler(context_window=4096)
         assert handler._budget_planner is not None
 
