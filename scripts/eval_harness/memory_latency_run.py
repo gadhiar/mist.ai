@@ -69,7 +69,6 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
@@ -77,8 +76,10 @@ if str(_REPO_ROOT) not in sys.path:
 
 from backend.chat.context_budget import ApproximateTokenCounter  # noqa: E402
 from backend.errors import MistError  # noqa: E402
+from backend.factories import MemoryReadPath  # noqa: E402
 from backend.interfaces import EmbeddingProvider  # noqa: E402
 from backend.knowledge.config import KnowledgeConfig  # noqa: E402
+from backend.memory.fetcher import FetchOutcome  # noqa: E402
 from backend.memory.models import MemoryRequest, ServingProfile  # noqa: E402
 from backend.memory.serving import SERVING_TIER  # noqa: E402
 from backend.memory.sources import NOTE_WINDOW_POOL  # noqa: E402
@@ -228,12 +229,12 @@ def spread(values: Sequence[float]) -> dict[str, float]:
     }
 
 
-def window_hits(outcome: Any) -> int:
+def window_hits(outcome: FetchOutcome) -> int:
     """The fused candidates the session window found in one fetch."""
     return sum(1 for fused in outcome.fused if NOTE_WINDOW_POOL in fused.candidate.ranks)
 
 
-def rerank_report(config: KnowledgeConfig, reranker: Any) -> dict[str, object]:
+def rerank_report(config: KnowledgeConfig, reranker: object) -> dict[str, object]:
     """Where the reranker runs, against where it was asked to.
 
     `CrossEncoderReranker` fixes its device at construction and keeps it as `_device`; a load
@@ -253,7 +254,7 @@ def rerank_report(config: KnowledgeConfig, reranker: Any) -> dict[str, object]:
 
 
 def summarise(
-    outcomes: Sequence[Any],
+    outcomes: Sequence[FetchOutcome],
     *,
     queries: int,
     warmup: int,
@@ -324,7 +325,7 @@ async def run_latency(
     *,
     base: KnowledgeConfig,
     embedder: EmbeddingProvider,
-    builder: Callable[..., Any],
+    builder: Callable[..., MemoryReadPath],
     directory: Path,
 ) -> dict[str, object]:
     """Copy the stores into `directory`, build the read path over the copies and time it."""
@@ -363,7 +364,7 @@ async def run_latency(
             budget = config.memory.block_tokens_for(FULL)
             calls = 0
 
-            async def fetch(query: str) -> Any:
+            async def fetch(query: str) -> FetchOutcome:
                 nonlocal calls
                 calls += 1
                 return await read_path.fetcher.fetch_outcome(
@@ -441,7 +442,7 @@ def main(
     *,
     config_factory: Callable[[], KnowledgeConfig] | None = None,
     embedder_factory: Callable[[], EmbeddingProvider] | None = None,
-    builder: Callable[..., Any] | None = None,
+    builder: Callable[..., MemoryReadPath] | None = None,
 ) -> int:
     args = _parser().parse_args(argv)
     if builder is None:

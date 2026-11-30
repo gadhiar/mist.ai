@@ -64,23 +64,32 @@ from contextlib import aclosing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Protocol
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from backend.chat.conversation_handler import ConversationHandler  # noqa: E402
 from backend.chat.stream_events import Complete  # noqa: E402
-from backend.chat.turn_scope import TurnRequest  # noqa: E402
+from backend.chat.turn_scope import TurnRequest, TurnScope  # noqa: E402
 from backend.errors import MistError  # noqa: E402
-from backend.interfaces import EmbeddingProvider, GraphConnection  # noqa: E402
+from backend.factories import MemoryReadPath  # noqa: E402
+from backend.interfaces import (  # noqa: E402
+    EmbeddingProvider,
+    GraphConnection,
+    VectorStoreProvider,
+)
 from backend.knowledge.config import KnowledgeConfig, Neo4jConfig  # noqa: E402
 from backend.knowledge.eval_isolation import EvalIsolationError  # noqa: E402
 from backend.knowledge.storage.graph_store import GraphStore  # noqa: E402
 from backend.knowledge.storage.partitions import USER_ENTITY_ID  # noqa: E402
 from backend.knowledge.storage.type_labels import entity_type_label  # noqa: E402
+from backend.llm.provider import StreamingLLMProvider  # noqa: E402
+from backend.memory.fact_source import QueryExecutor  # noqa: E402
 from backend.memory.retrieval_view import FACT_VIEWS  # noqa: E402
 from backend.memory.serving import serving_resolver  # noqa: E402
+from backend.vault.sidecar_index import VaultSidecarIndex  # noqa: E402
 from scripts.eval_harness.extraction_retrieval import (  # noqa: E402
     WIPE_QUERY,
     assert_eval_target,
@@ -218,15 +227,15 @@ class AnswerWiring(Protocol):
         """The embedder the graph, the index, the sidecar and the fetch share."""
         ...
 
-    def executor(self, connection: GraphConnection) -> Any:
+    def executor(self, connection: GraphConnection) -> QueryExecutor:
         """An async query executor on `connection`, for the index build's graph scan."""
         ...
 
-    def model(self, config: KnowledgeConfig) -> Any:
+    def model(self, config: KnowledgeConfig) -> StreamingLLMProvider | None:
         """The conversation model, or None for the one `build_conversation_handler` builds."""
         ...
 
-    def vector_store(self, config: KnowledgeConfig) -> Any:
+    def vector_store(self, config: KnowledgeConfig) -> VectorStoreProvider | None:
         """The vector store, or None for the one `build_conversation_handler` builds."""
         ...
 
@@ -267,17 +276,17 @@ class Neo4jAnswerWiring:
             )
         return self._embedding_provider
 
-    def executor(self, connection: GraphConnection) -> Any:
+    def executor(self, connection: GraphConnection) -> QueryExecutor:
         """Wrap the connection so async code never calls the sync driver directly."""
         from backend.knowledge.storage.graph_executor import GraphExecutor
 
         return GraphExecutor(connection)
 
-    def model(self, config: KnowledgeConfig) -> Any:
+    def model(self, config: KnowledgeConfig) -> StreamingLLMProvider | None:
         """None: `build_conversation_handler` builds the configured provider itself."""
         return None
 
-    def vector_store(self, config: KnowledgeConfig) -> Any:
+    def vector_store(self, config: KnowledgeConfig) -> VectorStoreProvider | None:
         """None: `build_conversation_handler` builds the configured vector store itself."""
         return None
 
@@ -366,7 +375,7 @@ def seed_graph(graph_store: GraphStore, facts: Sequence[Fact], *, now: datetime)
 
 
 async def build_index(
-    executor: Any, embedder: EmbeddingProvider, config: KnowledgeConfig, path: Path
+    executor: QueryExecutor, embedder: EmbeddingProvider, config: KnowledgeConfig, path: Path
 ) -> int:
     """Build the memory index at `path` from the graph behind `executor`; return its rows."""
     from scripts.mist_admin import rebuild_fact_index
@@ -391,13 +400,12 @@ def build_sidecar(
     config: KnowledgeConfig,
     notes: Sequence[VaultNote],
     now: datetime,
-) -> tuple[Any, int]:
+) -> tuple[VaultSidecarIndex, int]:
     """A sidecar at `path` holding the note files that exist at `now`; the caller closes it.
 
     Returns:
         The initialised sidecar and the number of files it holds.
     """
-    from backend.vault.sidecar_index import VaultSidecarIndex
     from scripts.eval_harness.memory_recall_run import notes_known_at
 
     sidecar = VaultSidecarIndex(replace(config.sidecar_index, db_path=str(path)), embedder)
@@ -448,7 +456,7 @@ def arm_config(
     )
 
 
-def trace_memory(scope: Any) -> dict[str, object] | None:
+def trace_memory(scope: TurnScope) -> dict[str, object] | None:
     """The fetch's state and timings from the turn's trace; None when the turn had no fetch."""
     if scope.trace is None:
         return None
@@ -463,7 +471,9 @@ def trace_memory(scope: Any) -> dict[str, object] | None:
     }
 
 
-async def answer_probe(handler: Any, probe: AnswerProbe, session_id: str) -> dict[str, object]:
+async def answer_probe(
+    handler: ConversationHandler, probe: AnswerProbe, session_id: str
+) -> dict[str, object]:
     """Ask one probe as the first turn of a new voice conversation; commit nothing."""
     scope = handler.open_turn(
         TurnRequest(session_id=session_id, user_text=probe.query, origin="voice", channel="tts")
@@ -481,7 +491,7 @@ async def answer_probe(handler: Any, probe: AnswerProbe, session_id: str) -> dic
     }
 
 
-def _placement(handler: Any) -> str:
+def _placement(handler: ConversationHandler) -> str:
     """The handler's delta placement, refused when the block builder does not know it."""
     placement = handler._context_budget_config.delta_placement
     if placement not in ("user_prefix", "system_tail"):
@@ -497,11 +507,11 @@ async def run_arm(
     target: str,
     fixture: AnswerFixture,
     graph_store: GraphStore,
-    sidecar: Any,
+    sidecar: VaultSidecarIndex,
     index_path: Path,
     store_dir: Path,
-    handler_builder: Callable[..., Any],
-    read_path_builder: Callable[..., Any],
+    handler_builder: Callable[..., ConversationHandler],
+    read_path_builder: Callable[..., MemoryReadPath],
 ) -> list[dict[str, object]]:
     """One run of one arm: a handler of its own, every probe, the read path closed after."""
     from backend.vault.writer import VaultWriter
@@ -568,8 +578,8 @@ async def run_answers(
     graph_store: GraphStore,
     graph: Mapping[str, int],
     runs: int,
-    handler_builder: Callable[..., Any],
-    read_path_builder: Callable[..., Any],
+    handler_builder: Callable[..., ConversationHandler],
+    read_path_builder: Callable[..., MemoryReadPath],
 ) -> dict[str, object]:
     """Build the stores over the seeded graph, run both arms and write the run files.
 
@@ -635,8 +645,8 @@ def run(
     wiring: AnswerWiring,
     fixture: AnswerFixture,
     runs: int = DEFAULT_RUNS,
-    handler_builder: Callable[..., Any] | None = None,
-    read_path_builder: Callable[..., Any] | None = None,
+    handler_builder: Callable[..., ConversationHandler] | None = None,
+    read_path_builder: Callable[..., MemoryReadPath] | None = None,
 ) -> dict[str, object]:
     """Seed the graph, then run both arms on a new event loop; disconnect on every exit.
 
