@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 
 import pytest
 
+from backend.capabilities import config as config_module
 from backend.capabilities.config import (
     AlarmSettings,
     CapabilitiesConfig,
     LightsSettings,
     MusicSettings,
-    RouterSettings,
     load_capabilities_config,
 )
 from backend.errors import CapabilityConfigError
@@ -26,13 +27,7 @@ FULL_ENV = {
     "MIST_CAPABILITY_POLICY_FILE": "/tmp/policy.yaml",
     "MIST_CAPABILITY_TOOL_TIMEOUT_S": "4.5",
     "MIST_CAPABILITY_PROPOSAL_TTL_S": "30",
-    "MIST_CAPABILITY_TOOL_TOKEN_BUDGET": "900",
     "MIST_CAPABILITY_RESIDENT_TOKEN_BUDGET": "3000",
-    "MIST_CAPABILITY_FAST_PATH": "false",
-    "MIST_CAPABILITY_DECODE_TIMEOUT_S": "12",
-    "MIST_CAPABILITY_WAKE_WORDS": "mist , hey mist",
-    "MIST_CAPABILITY_ROUTER_STICKY_TURNS": "3",
-    "MIST_CAPABILITY_ROUTER_EMBEDDING_THRESHOLD": "0.42",
     "MIST_ALARM_RING_TIMEOUT_S": "300",
     "MIST_ALARM_SNOOZE_MINUTES": "5",
     "MIST_ALARM_MISSED_GRACE_S": "120",
@@ -45,6 +40,32 @@ FULL_ENV = {
     "MIST_SPOTIFY_TOKEN_PATH": "/tmp/spotify_token.json",
     "MIST_SPOTIFY_DEVICE": "Desk speaker",
 }
+
+# The variables the deleted router and decoder read, each with a value it once refused.
+INERT_ENV = {
+    "MIST_CAPABILITY_FAST_PATH": "maybe",
+    "MIST_CAPABILITY_DECODE_TIMEOUT_S": "inf",
+    "MIST_CAPABILITY_WAKE_WORDS": "mist , hey mist",
+    "MIST_CAPABILITY_ROUTER_STICKY_TURNS": "-1",
+    "MIST_CAPABILITY_ROUTER_EMBEDDING_THRESHOLD": "1.5",
+    "MIST_CAPABILITY_TOOL_TOKEN_BUDGET": "0",
+}
+
+CONFIG_LOGGER = "backend.capabilities.config"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_process(monkeypatch):
+    """Each test starts as a new process would, with no inert variable warned about yet."""
+    monkeypatch.setattr(config_module, "_warned_inert", set())
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == CONFIG_LOGGER and r.levelno == logging.WARNING
+    ]
 
 
 class TestDefaults:
@@ -59,12 +80,7 @@ class TestDefaults:
             policy_file=None,
             tool_timeout_s=8.0,
             proposal_ttl_s=60.0,
-            tool_token_budget=1200,
             resident_token_budget=3359,
-            fast_path=True,
-            decode_timeout_s=10.0,
-            wake_words=("mist", "hey mist", "ok mist", "okay mist"),
-            router=RouterSettings(sticky_turns=2, embedding_threshold=None),
             alarms=AlarmSettings(
                 ring_timeout_s=600.0,
                 snooze_minutes=9,
@@ -104,12 +120,7 @@ class TestEveryVariable:
             policy_file="/tmp/policy.yaml",
             tool_timeout_s=4.5,
             proposal_ttl_s=30.0,
-            tool_token_budget=900,
             resident_token_budget=3000,
-            fast_path=False,
-            decode_timeout_s=12.0,
-            wake_words=("mist", "hey mist"),
-            router=RouterSettings(sticky_turns=3, embedding_threshold=0.42),
             alarms=AlarmSettings(
                 ring_timeout_s=300.0,
                 snooze_minutes=5,
@@ -164,10 +175,10 @@ class TestValidation:
             pytest.param("off", False, id="off"),
         ],
     )
-    def test_fast_path_reads_as_a_boolean(self, raw, expected):
-        config = load_capabilities_config({"MIST_CAPABILITY_FAST_PATH": raw})
+    def test_enabled_reads_as_a_boolean(self, raw, expected):
+        config = load_capabilities_config({"MIST_CAPABILITIES_ENABLED": raw})
 
-        assert config.fast_path is expected
+        assert config.enabled is expected
 
     def test_invalid_boolean_is_refused(self):
         with pytest.raises(CapabilityConfigError, match="MIST_CAPABILITIES_ENABLED"):
@@ -179,14 +190,9 @@ class TestValidation:
             pytest.param("MIST_CAPABILITY_TOOL_TIMEOUT_S", "fast", id="timeout-not-a-number"),
             pytest.param("MIST_CAPABILITY_TOOL_TIMEOUT_S", "0", id="timeout-zero"),
             pytest.param("MIST_CAPABILITY_PROPOSAL_TTL_S", "-1", id="ttl-negative"),
-            pytest.param("MIST_CAPABILITY_TOOL_TOKEN_BUDGET", "12.5", id="budget-not-an-int"),
-            pytest.param("MIST_CAPABILITY_TOOL_TOKEN_BUDGET", "0", id="budget-zero"),
             pytest.param("MIST_CAPABILITY_RESIDENT_TOKEN_BUDGET", "0", id="resident-zero"),
             pytest.param("MIST_CAPABILITY_RESIDENT_TOKEN_BUDGET", "-1", id="resident-negative"),
             pytest.param("MIST_CAPABILITY_RESIDENT_TOKEN_BUDGET", "2.5", id="resident-not-int"),
-            pytest.param("MIST_CAPABILITY_DECODE_TIMEOUT_S", "inf", id="decode-infinite"),
-            pytest.param("MIST_CAPABILITY_ROUTER_STICKY_TURNS", "-1", id="sticky-negative"),
-            pytest.param("MIST_CAPABILITY_ROUTER_EMBEDDING_THRESHOLD", "1.5", id="threshold-high"),
             pytest.param("MIST_ALARM_RING_TIMEOUT_S", "0", id="ring-zero"),
             pytest.param("MIST_ALARM_SNOOZE_MINUTES", "61", id="snooze-over-60"),
             pytest.param("MIST_ALARM_MISSED_GRACE_S", "-5", id="grace-negative"),
@@ -196,10 +202,42 @@ class TestValidation:
         with pytest.raises(CapabilityConfigError, match=name):
             load_capabilities_config({name: raw})
 
-    def test_sticky_turns_may_be_zero(self):
-        config = load_capabilities_config({"MIST_CAPABILITY_ROUTER_STICKY_TURNS": "0"})
 
-        assert config.router.sticky_turns == 0
+class TestInertVariables:
+    """The router's and decoder's variables configure nothing; a set one is warned about."""
+
+    @pytest.mark.parametrize("name", sorted(INERT_ENV))
+    def test_a_set_variable_warns_once_naming_it(self, name, caplog):
+        with caplog.at_level(logging.WARNING, logger=CONFIG_LOGGER):
+            load_capabilities_config({name: INERT_ENV[name]})
+
+        (message,) = _warnings(caplog)
+        assert name in message
+        assert "ignored" in message
+
+    @pytest.mark.parametrize("name", sorted(INERT_ENV))
+    def test_an_unset_or_blank_variable_logs_nothing(self, name, caplog):
+        with caplog.at_level(logging.WARNING, logger=CONFIG_LOGGER):
+            load_capabilities_config({})
+            load_capabilities_config({name: "  "})
+
+        assert _warnings(caplog) == []
+
+    @pytest.mark.parametrize("name", sorted(INERT_ENV))
+    def test_a_second_load_does_not_warn_again(self, name, caplog):
+        with caplog.at_level(logging.WARNING, logger=CONFIG_LOGGER):
+            load_capabilities_config({name: INERT_ENV[name]})
+            assert len(_warnings(caplog)) == 1
+            caplog.clear()
+
+            load_capabilities_config({name: INERT_ENV[name]})
+
+        assert _warnings(caplog) == []
+
+    def test_a_value_once_refused_is_ignored(self):
+        config = load_capabilities_config({**FULL_ENV, **INERT_ENV})
+
+        assert config == load_capabilities_config(FULL_ENV)
 
 
 class TestDurationBounds:
@@ -243,13 +281,11 @@ class TestDurationBounds:
             {
                 "MIST_ALARM_MISSED_GRACE_S": "1e12",
                 "MIST_CAPABILITY_TOOL_TIMEOUT_S": "1e12",
-                "MIST_CAPABILITY_DECODE_TIMEOUT_S": "1e12",
             }
         )
 
         assert config.alarms.missed_grace_s == 1e12
         assert config.tool_timeout_s == 1e12
-        assert config.decode_timeout_s == 1e12
 
 
 class TestRingFallback:
