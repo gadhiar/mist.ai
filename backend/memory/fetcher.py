@@ -332,6 +332,29 @@ class FetchCut:
 
 
 @dataclass(frozen=True, slots=True)
+class FetchPacking:
+    """What a stage-2 fetch built its block from, so `MemoryFetcher.repack` can build it again.
+
+    The turn learns the room the prompt has for the block only once it has planned the prompt,
+    after the fetch: a block the plan cannot fit is rebuilt here at the plan's budget, from the
+    same selection, with no second search.
+
+    Attributes:
+        items: The block's input: candidates alone and fact lists, in packing order.
+        request: The request the block was built for.
+        window: The time window the query named, which sets the block's wording, or None.
+        max_items: The band turn's cut, or None when the block was not cut.
+        served: Turns a rebuilt block into the result the turn is served.
+    """
+
+    items: tuple[ScoredCandidate | FactList, ...]
+    request: MemoryRequest
+    window: TimeWindow | None
+    max_items: int | None
+    served: _Served
+
+
+@dataclass(frozen=True, slots=True)
 class FetchOutcome:
     """A fetch's result and the fact lists its block placed.
 
@@ -363,6 +386,9 @@ class FetchOutcome:
             that drops nothing is the block itself. Empty otherwise: with no gate, in `on`
             mode, or with no block text. They are built after the fetch's timings are taken,
             so the timings leave them out.
+        packing: What the block was built from, when stage 2 built one; None otherwise. It
+            is left out of equality: two outcomes that serve the same block are equal
+            whatever their packing inputs.
     """
 
     result: MemoryResult
@@ -371,6 +397,7 @@ class FetchOutcome:
     ranked: tuple[ScoredCandidate, ...] = ()
     selected: tuple[ScoredCandidate, ...] = ()
     cuts: Mapping[int, FetchCut] = field(default_factory=dict)
+    packing: FetchPacking | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -767,6 +794,38 @@ class MemoryFetcher:
             session.completed = None
             session.running = None  # left to finish; its generation keeps it from being stored
 
+    def repack(self, outcome: FetchOutcome, budget_tokens: int) -> MemoryResult:
+        """`outcome`'s block built again within `budget_tokens`, from the same selection.
+
+        The turn plans its prompt after the fetch, so the room the plan leaves the block can be
+        less than the budget the request set. The block keeps its items' order, its window's
+        wording and a band turn's cut; items that no longer fit are traced `dropped_budget`.
+        No index, embedder or reranker work runs. The budget only ever lowers: a value above
+        the request's own budget leaves it as it was.
+
+        Returns:
+            The rebuilt result, with the fetch's timings and prefetch use; `outcome.result`
+            itself when no stage 2 built a block to rebuild.
+        """
+        packing = outcome.packing
+        if packing is None:
+            return outcome.result
+        own = packing.request.budget_tokens
+        lowered = budget_tokens if own is None else min(own, budget_tokens)
+        request = replace(packing.request, budget_tokens=max(0, lowered))
+        block = self._builder.build(
+            packing.items, request=request, window=packing.window, max_items=packing.max_items
+        )
+        result = replace(packing.served, request=request).result(block)
+        # A prefetched outcome is served with this turn's timings; the rebuild keeps them.
+        original = outcome.result
+        stage = replace(
+            result.stage,
+            timings=original.stage.timings,
+            prefetch_reuse=original.stage.prefetch_reuse,
+        )
+        return replace(result, timings=original.timings, stage=stage)
+
     # -- the fetch ------------------------------------------------------------------------------
 
     async def _fetch(self, request: MemoryRequest, started: float, ledger: _Ledger) -> FetchOutcome:
@@ -1028,6 +1087,13 @@ class MemoryFetcher:
             ranked=tuple(ranked),
             selected=expansion.selected,
             cuts=cuts,
+            packing=FetchPacking(
+                items=tuple(expansion.items),
+                request=request,
+                window=window,
+                max_items=band_k,
+                served=served,
+            ),
         )
 
     async def _drop_before_rerank(

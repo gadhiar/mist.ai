@@ -147,6 +147,7 @@ from backend.knowledge.eval_isolation import (  # isort:skip
     is_hydration_isolation_active,
 )
 from backend.log_handler import LogLine, WebSocketLogHandler  # isort:skip
+from backend.memory.serving import serving_resolver  # isort:skip
 from backend.origins import allowed_origins, origin_allowed  # isort:skip
 from backend.realtime.budget import load_voice_settings  # isort:skip
 from backend.realtime.capability_sink import CapabilitySink  # isort:skip
@@ -992,8 +993,10 @@ async def _start_memory_read_path(
     resume. With a dispatcher, every applied turn marks the index dirty; with
     none, the refresher runs on its timer.
 
-    Until the turn wiring (T14) attaches it, the read path serves no turn:
-    `level` is the power level the handler's serving resolver will read.
+    Last, the fetcher is attached to the handler with a serving resolver over
+    `level`, so each turn from then on fetches memory at the power level of the
+    moment; a read path that is not built leaves the handler without one, and
+    turns stay on the legacy path.
 
     Returns:
         The started read path, or None when memory is off, the runtime answers
@@ -1069,6 +1072,9 @@ async def _start_memory_read_path(
                 memory_runtime.mark_dirty()
 
             dispatcher.add_apply_listener(_mark_index_dirty)
+    # Attached last, once the index refreshes, so no turn fetches from a read path that
+    # is still starting.
+    handler.attach_memory_read_path(read_path.fetcher, serving_resolver(level))
     logger.info(
         "Memory read path started (index refreshed %s)",
         "on its timer" if dispatcher is None else "after each applied turn",

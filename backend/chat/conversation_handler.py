@@ -29,6 +29,7 @@ from backend.capabilities.contracts import DecodeReply
 from backend.capabilities.tool_events import tool_event_fields
 from backend.chat.context_budget import (
     ApproximateTokenCounter,
+    BudgetPlan,
     ContextBudgetPlanner,
     PromptStats,
     TurnDeltaPart,
@@ -39,7 +40,14 @@ from backend.chat.hydration_clock import HydrationClockError
 from backend.chat.mist_context import MistContext
 from backend.chat.session_synthesizer import SessionSynthesizer
 from backend.chat.slop_detector import SlopDetector
-from backend.chat.stream_events import Complete, StreamEvent, Token, WSEvent
+from backend.chat.stream_events import (
+    Complete,
+    MemoryContextEvent,
+    StandingSource,
+    StreamEvent,
+    Token,
+    WSEvent,
+)
 from backend.errors import CapabilityUnavailableError
 from backend.event_store.models import AnsweredBy, ConversationTurnEvent
 from backend.event_store.models import ConversationSession as EventStoreSession
@@ -60,6 +68,8 @@ from backend.llm import LLMRequest, StreamingLLMProvider
 from backend.llm.instrumented_provider import llm_call_context
 from backend.llm.models import LLMResponse, ThinkingConfig, UsageMetadata
 from backend.llm.models import ToolCall as LLMToolCall
+from backend.memory.models import MemoryRequest
+from backend.memory.sources import ANCHOR_TURNS
 from backend.sentence_detector import SentenceBoundaryDetector, find_clause_boundary
 from backend.vault.conventions import ConventionsLoader
 from backend.vault.session_paths import session_note_path, session_note_slug
@@ -82,6 +92,8 @@ if TYPE_CHECKING:
     from backend.interfaces import VaultWriterProtocol
     from backend.knowledge.extraction.pipeline import ApplyReport, ExtractionPipeline
     from backend.knowledge.extraction.tool_usage_tracker import ToolUsageTracker
+    from backend.memory.fetcher import FetchOutcome, MemoryFetcher
+    from backend.memory.models import MemoryResult, ServingProfile
     from backend.vault.invalidation_bus import InvalidationBus, VaultChangeEvent
 
 logger = logging.getLogger(__name__)
@@ -1329,6 +1341,12 @@ class ConversationHandler:
         # removes it again in its `finally` for a turn that never commits.
         self._capability_answered_turns: set[int] = set()
 
+        # The memory read path: None until `attach_memory_read_path`, and every turn runs the
+        # vault auto-inject while either is None. `_memory_serving` gives the serving profile
+        # of the moment, read once at each turn's start.
+        self._memory_fetcher: MemoryFetcher | None = None
+        self._memory_serving: Callable[[], ServingProfile] | None = None
+
         logger.info("ConversationHandler initialized with model: %s", llm_provider.model)
 
     async def _handle_query_knowledge_graph(
@@ -1544,14 +1562,19 @@ class ConversationHandler:
         trace: TurnTraceBuilder,
         attempted: bool,
         retrieval_result: RetrievalResult | None,
+        *,
+        memory: bool = False,
     ) -> None:
         """Feed the auto-inject outcome: skipped and why, or the candidates it saw.
 
         A None result after an attempt means the retrieval raised: the
-        handler maps every auto-inject failure to None.
+        handler maps every auto-inject failure to None. `memory` marks a turn
+        on the memory read path, which runs no auto-inject.
         """
         limit = self.config.auto_inject_limit
-        if not attempted:
+        if memory:
+            trace.auto_inject_skipped("memory", limit=None)
+        elif not attempted:
             reason = "disabled" if not self.config.auto_inject_docs else "short_message"
             trace.auto_inject_skipped(reason, limit=None)
         elif retrieval_result is None:
@@ -2592,7 +2615,9 @@ class ConversationHandler:
 
         Yields:
             WSEvent, Token and a terminal Complete, as
-            `handle_message_streaming` describes.
+            `handle_message_streaming` describes. On the memory read path, also
+            one `MemoryContextEvent`: before the model's first token, or after
+            the template's events when the capability step answers the turn.
 
         Raises:
             ValueError: `scope` was not created by `open_turn`.
@@ -2610,6 +2635,15 @@ class ConversationHandler:
         host = self._capability_host
 
         session = self.get_or_create_session(session_id, user_id)
+        # The session's earlier user turns, oldest first, before this turn merges any decision
+        # made on screen: a decision is a button press, not words, so it is no turn of the
+        # user's. Their count is the memory request's per-session turn index.
+        decision_notes = set(_DECISION_NOTES.values())
+        prior_user_turns = [
+            message.content
+            for message in session.messages
+            if message.role == "user" and message.content not in decision_notes
+        ]
 
         # Decisions made on screen since the last turn enter history before
         # this turn's prompt is built, so they precede the user's message. In-memory
@@ -2653,11 +2687,131 @@ class ConversationHandler:
             else None
         )
 
+        # The memory read path, read once so an attach mid-turn changes only later turns.
+        # With it, the turn fetches memory in place of the vault auto-inject.
+        memory_fetcher = self._memory_fetcher
+        memory_serving = self._memory_serving
+        memory_on = (
+            memory_fetcher is not None and memory_serving is not None and self.config.memory.enabled
+        )
+        memory_profile: ServingProfile | None = None
+        memory_task: asyncio.Task[FetchOutcome] | None = None
+        # The turn's fact-time, read once for the request and the date line.
+        fact_time: datetime | None = None
+
+        def memory_allowance(context: MistContext | None) -> int | None:
+            """The delta allowance `_build_messages` will plan this turn's memory part against.
+
+            The inputs are the prompt's as `_build_messages` builds them, apart from the
+            capability actions block, which is not known until the capability step: a block
+            planned smaller than this is repacked there.
+            """
+            planner = self._budget_planner
+            if planner is None:
+                return None
+            voice_guide = self.config.persona_style == "voice_guide"
+            if context is None:
+                persona_text = None
+                static_text = (
+                    _CONVERSATION_IDENTITY_HEADER if voice_guide else _STATIC_IDENTITY_HEADER
+                ) + _STATIC_SYSTEM_TEMPLATE_BODY
+            else:
+                persona_text = (
+                    context.as_conversation_block()
+                    if voice_guide
+                    else context.as_system_prompt_block()
+                )
+                static_text = _STATIC_SYSTEM_TEMPLATE_BODY
+            if host is not None:
+                static_text = f"{static_text}\n{host.static_sentence()}"
+            _, profile_block = self._load_user_profile_block()
+            conventions_content = self._conventions_loader.load_vault_root()
+            conventions_message = (
+                self._conventions_loader.format_for_prompt(conventions_content)
+                if conventions_content is not None
+                else None
+            )
+            parts: list[TurnDeltaPart] = []
+            if self.config.date_line and fact_time is not None:
+                today = fact_time.astimezone(self.config.memory.tz).date()
+                parts.append(
+                    TurnDeltaPart(
+                        kind="clock",
+                        text=(
+                            f"Today is {today.strftime('%A')}, {today.day} "
+                            f"{today.strftime('%B')} {today.year}."
+                        ),
+                        prunable=False,
+                    )
+                )
+            if scope.request is not None and scope.request.interruption_note is not None:
+                parts.append(
+                    TurnDeltaPart(
+                        kind="interruption",
+                        text=_INTERRUPTION_NOTES[scope.request.interruption_note],
+                        prunable=False,
+                    )
+                )
+            if (
+                scope.request is not None
+                and scope.request.origin == "voice"
+                and scope.request.channel == "tts"
+            ):
+                parts.append(
+                    TurnDeltaPart(kind="register", text=SPOKEN_REGISTER_TEXT, prunable=False)
+                )
+            return planner.delta_allowance(
+                persona_text=persona_text,
+                static_text=static_text,
+                history=[],
+                tools=self._tool_schemas,
+                max_output_tokens=self.config.llm.conversation_max_tokens,
+                extra_fixed_texts=[
+                    t
+                    for t in (self._register_prompt, conventions_message, profile_block)
+                    if t is not None
+                ],
+                delta_parts=parts,
+            )
+
         # The turn's `try` covers capability code, retrieval, the mist context
         # and prompt assembly as well as the passes: an unexpected exception
         # from any of them takes the error path below rather than escaping
         # the generator with the user's message unanswered.
         try:
+            if memory_on and memory_fetcher is not None and memory_serving is not None:
+                memory_profile = memory_serving()
+                if memory_profile.level == "off":
+                    off_tier = memory_profile.tier
+                    self._feed_trace(
+                        scope,
+                        lambda trace: trace.memory_skipped("off", level="off", tier=off_tier),
+                    )
+                else:
+                    # First in the turn, so the fetch runs beside the dispatch gate and the
+                    # capability step. Under a hydration clock the fact-time is the corpus's
+                    # authored time, keyed as `_record_turn_event` keys it; otherwise it is
+                    # the handler's clock, and the event store is not read.
+                    if self._hydration_clock is not None:
+                        fact_time = self._resolve_recorded_at(
+                            session_id, self._event_turn_index(session_id)
+                        )
+                    else:
+                        fact_time = self._now_fn()
+                    mist_context = await self._get_or_fetch_mist_context(session_id)
+                    memory_request = MemoryRequest(
+                        session_id=session_id,
+                        conversation_id=session_id,
+                        query_text=user_message,
+                        now=fact_time,
+                        recent_user_turns=tuple(prior_user_turns[-ANCHOR_TURNS:]),
+                        turn_index=len(prior_user_turns),
+                        conversation_start=not prior_user_turns,
+                        budget_tokens=memory_allowance(mist_context),
+                        serving=memory_profile,
+                    )
+                    memory_task = asyncio.create_task(memory_fetcher.fetch_outcome(memory_request))
+
             if host is not None:
                 # A capability call has its effect when it runs, so a held
                 # turn makes none until the controller releases it.
@@ -2702,8 +2856,13 @@ class ConversationHandler:
                 # `force_intent="historical"` bypasses the query classifier and
                 # routes the retriever exclusively to the vault sidecar. Graph
                 # is left untouched here — reserved for the tool path.
+                #
+                # A turn on the memory read path runs none: its memory block is
+                # the turn's recall.
                 auto_inject_enabled = (
-                    self.config.auto_inject_docs and len(user_message.split()) >= 3
+                    not memory_on
+                    and self.config.auto_inject_docs
+                    and len(user_message.split()) >= 3
                 )
                 if auto_inject_enabled:
                     try:
@@ -2728,11 +2887,13 @@ class ConversationHandler:
                 self._feed_trace(
                     scope,
                     lambda trace: self._trace_auto_inject(
-                        trace, auto_inject_enabled, retrieval_result
+                        trace, auto_inject_enabled, retrieval_result, memory=memory_on
                     ),
                 )
 
-                mist_context = await self._get_or_fetch_mist_context(session_id)
+                if memory_task is None:
+                    # A turn that started a fetch read it first, for the fetch's budget.
+                    mist_context = await self._get_or_fetch_mist_context(session_id)
 
                 # Capability actions on the model path. Without tiers there is
                 # no decode to run, so the turn is not routed at all.
@@ -2770,10 +2931,81 @@ class ConversationHandler:
                 # with no extraction scheduled, because the text is a command
                 # and the reply a template, not knowledge.
                 self._capability_answered_turns.add(scope.turn_index)
+                if memory_task is not None and memory_profile is not None:
+                    # No prompt reads the block, so the fetch is not waited for.
+                    memory_task.cancel()
+                    await asyncio.gather(memory_task, return_exceptions=True)
+                    answered = memory_profile
+                    self._feed_trace(
+                        scope,
+                        lambda trace: trace.memory_skipped(
+                            "capability_answered", level=answered.level, tier=answered.tier
+                        ),
+                    )
+                if memory_profile is not None:
+                    # After the template's reply: the turn carried no memory, and says why.
+                    # At power off no fetch ran, and the level is the reason.
+                    yield MemoryContextEvent(
+                        turn_id=turn_id,
+                        level=memory_profile.level,
+                        tier=memory_profile.tier,
+                        budget_tokens=0,
+                        tokens=0,
+                        degraded_reason=(
+                            "capability_answered" if memory_task is not None else None
+                        ),
+                        items=(),
+                        standing=(),
+                    )
             else:
                 # On a turn whose calls also need an answer, the passes read
                 # the actions block; with no calls the prompt is today's.
                 action_result = actions.result
+                memory_result: MemoryResult | None = None
+                fit_memory: Callable[[int], MemoryResult | None] | None = None
+                # The standing documents `_build_messages` places, for the memory event.
+                standing: list[StandingSource] = []
+                if memory_task is not None and memory_fetcher is not None:
+                    outcome = await memory_task
+                    memory_result = outcome.result
+                    # The result the prompt was built with: the fetch's, its repack, or
+                    # the block dropped for want of room.
+                    memory_served = [memory_result]
+                    fetcher = memory_fetcher
+
+                    def fit_memory(budget_tokens: int) -> MemoryResult | None:
+                        """A block within `budget_tokens`: one repack, then none at all."""
+                        if len(memory_served) == 1:
+                            repacked = fetcher.repack(outcome, budget_tokens)
+                            memory_served.append(repacked)
+                            if repacked.block_text:
+                                return repacked
+                        served = memory_served[-1]
+                        stage = served.stage
+                        dropped = replace(
+                            served,
+                            items=(),
+                            block_text=None,
+                            tokens=0,
+                            degraded=True,
+                            degraded_reason="context_budget",
+                            stage=replace(
+                                stage,
+                                tokens=0,
+                                degraded_reason="context_budget",
+                                candidates=tuple(
+                                    (
+                                        replace(c, disposition="dropped_budget", item=None)
+                                        if c.disposition == "injected"
+                                        else c
+                                    )
+                                    for c in stage.candidates
+                                ),
+                            ),
+                        )
+                        memory_served.append(dropped)
+                        return None
+
                 layout = self._build_messages(
                     session,
                     max_history,
@@ -2790,10 +3022,33 @@ class ConversationHandler:
                         if action_result is not None and action_result.records
                         else None
                     ),
+                    memory_result=memory_result,
+                    fit_memory=fit_memory,
+                    fact_time=fact_time,
+                    standing=standing,
                 )
+                carried: MemoryResult | None = None
+                if memory_result is not None:
+                    carried = memory_served[-1]
+                    final_stage = carried.stage
+                    self._feed_trace(scope, lambda trace: trace.memory_ran(final_stage))
+                if memory_profile is not None:
+                    # Before the model's first token, even for an empty block: the result the
+                    # prompt was built with, or nothing at power off.
+                    yield MemoryContextEvent(
+                        turn_id=turn_id,
+                        level=memory_profile.level,
+                        tier=memory_profile.tier,
+                        budget_tokens=carried.budget_tokens if carried is not None else 0,
+                        tokens=carried.tokens if carried is not None else 0,
+                        degraded_reason=carried.degraded_reason if carried is not None else None,
+                        items=carried.items if carried is not None else (),
+                        standing=tuple(standing),
+                    )
                 messages = list(layout.messages)
                 scope.context_window = messages
                 scope.retrieval_result = retrieval_result
+                first_prompt = session_id not in self._prefix_fingerprints
                 scope.prompt_stats = PromptStats(
                     prefix_tokens_est=layout.prefix_tokens_est,
                     history_tokens_est=layout.history_tokens_est,
@@ -2803,6 +3058,24 @@ class ConversationHandler:
                     prefix_changed=self._note_prefix_change(session_id, layout.prefix_fingerprint),
                     history_compacted=layout.history_compacted,
                 )
+                # What must be new to the server's cache: the whole prompt when the session
+                # has none cached or its prefix moved; otherwise the previous exchange, this
+                # turn's delta and the user's words.
+                counter = self._prompt_counter
+                user_tokens_est = counter.count(user_message)
+                if first_prompt or scope.prompt_stats.prefix_changed:
+                    expected_uncached_est = (
+                        layout.prefix_tokens_est
+                        + layout.history_tokens_est
+                        + layout.delta_tokens_est
+                        + user_tokens_est
+                    )
+                else:
+                    expected_uncached_est = (
+                        counter.count_messages(session.get_history(2))
+                        + layout.delta_tokens_est
+                        + user_tokens_est
+                    )
 
                 # LLM autonomously decides to use tools
                 logger.info(f"Processing message in session {session_id}")
@@ -2838,6 +3111,13 @@ class ConversationHandler:
                         scope.prompt_stats,
                         prompt_tokens=pass1_usage.prompt_tokens,
                         cached_tokens=pass1_usage.cached_prompt_tokens,
+                    )
+                    recorded_stats = scope.prompt_stats
+                    self._feed_trace(
+                        scope,
+                        lambda trace: trace.prompt_recorded(
+                            recorded_stats, expected_uncached_est=expected_uncached_est
+                        ),
                     )
 
                 if pass1_response is not None and pass1_response.tool_calls:
@@ -2975,6 +3255,11 @@ class ConversationHandler:
             state.emitted += error_text
             scope.error = error_msg
             error_token = Token(text=error_text, pass_num=current_pass, is_error=True)
+        finally:
+            # A turn cancelled or failed before its prompt took the block leaves no fetch
+            # running behind it. No yield here (see the docstring).
+            if memory_task is not None and not memory_task.done():
+                memory_task.cancel()
 
         # ADR-017 Wave 2 safety net: any WS event not already drained inline
         # above (normally none -- see the per-dispatch drain in the tool loop)
@@ -3567,6 +3852,23 @@ class ConversationHandler:
         """
         self._extraction_dispatcher = dispatcher
         dispatcher.add_apply_listener(self._on_extraction_applied)
+
+    def attach_memory_read_path(
+        self, fetcher: MemoryFetcher, serving: Callable[[], ServingProfile]
+    ) -> None:
+        """Fetch memory on every turn from the next one on, in place of the vault auto-inject.
+
+        Late binding, as for the extraction dispatcher: the read path is built from this
+        handler's own stores, so the server attaches it once the handler exists
+        (`backend/server.py`). With `config.memory.enabled` false the turn stays on the legacy
+        path whatever is attached.
+
+        Args:
+            fetcher: Serves each turn's memory block.
+            serving: The serving profile of the moment; each turn reads it once, at its start.
+        """
+        self._memory_fetcher = fetcher
+        self._memory_serving = serving
 
     def attach_capability_host(
         self, host: CapabilityTurnPort, *, tiers: TierProviders | None = None
@@ -4251,6 +4553,10 @@ class ConversationHandler:
         origin: Literal["voice", "text", "system"] = "text",
         channel: Literal["tts", "text"] = "text",
         capability_block: str | None = None,
+        memory_result: MemoryResult | None = None,
+        fit_memory: Callable[[int], MemoryResult | None] | None = None,
+        fact_time: datetime | None = None,
+        standing: list[StandingSource] | None = None,
     ) -> PromptLayout:
         """Compose the turn's prompt in cache-stable order.
 
@@ -4270,7 +4576,7 @@ class ConversationHandler:
              the tail, ahead of the delta.
           4. Delta and user text: the date line (`config.date_line`, today
              in `config.memory.tz`, no time of day), the interruption note,
-             retrieval context,
+             retrieval context, the memory block,
              live-data advisory and, on a voice turn on `tts`, the
              spoken-reply register in one `<context>` tag in the final user
              message ahead of the user's words (`delta_placement`
@@ -4319,6 +4625,19 @@ class ConversationHandler:
                 charges it as a fixed segment, and the layout counts it in
                 `delta_tokens_est`; None, the default, leaves the messages as
                 they are without capabilities.
+            memory_result: The turn's memory fetch. Its block, when it has
+                text, is the delta's `memory` part, charged whole: the planner
+                gives it the retrieval allowance, and a turn on the memory
+                read path has no retrieval.
+            fit_memory: Called with the plan's retrieval budget while the
+                memory part does not fit, for a block that does; None drops
+                the part. Without it, a part that does not fit is dropped.
+            fact_time: The turn's fact-time, when the caller already read it,
+                for the date line; None reads it here.
+            standing: Receives, in prompt order, a `StandingSource` for each
+                standing document the prefix carries (the self-model, MIST.md,
+                the user profile), so the turn can name them to the client
+                without reading them a second time. None records nothing.
 
         Returns:
             The `PromptLayout`: the messages plus the prefix fingerprint and
@@ -4381,7 +4700,9 @@ class ConversationHandler:
             # corpus's authored time, keyed as `_record_turn_event` keys it, so
             # the prompt names the day the turn is recorded on; otherwise it is
             # the handler's clock, and the event store is not read.
-            if scope is not None and self._hydration_clock is not None:
+            if fact_time is not None:
+                now = fact_time
+            elif scope is not None and self._hydration_clock is not None:
                 now = self._resolve_recorded_at(
                     scope.session_id, self._event_turn_index(scope.session_id)
                 )
@@ -4441,31 +4762,54 @@ class ConversationHandler:
             else None
         )
 
+        # The memory block, charged whole against the retrieval allowance.
+        memory_part = (
+            TurnDeltaPart(kind="memory", text=memory_result.block_text, prunable=False)
+            if memory_result is not None and memory_result.block_text
+            else None
+        )
+
         # --- Cluster 6: budget planning ---
         if self._budget_planner is not None:
-            plan = self._budget_planner.plan(
-                persona_text=persona_text,
-                static_text=static_template,
-                retrieval_result=retrieval_result,
-                history=full_history,
-                tools=self._tool_schemas,
-                max_output_tokens=max_output_tokens,
-                # Always-injected blocks below MUST be charged as fixed cost
-                # or they silently eat the 8K quality envelope past the
-                # 256-token safety margin (deep review phase1-conversation-1).
-                extra_fixed_texts=[
-                    t
-                    for t in (
-                        self._register_prompt,
-                        conventions_message,
-                        profile_block,
-                        capability_block,
-                    )
-                    if t is not None
-                ],
-                max_history=max_history,
-                delta_parts=whole_parts,
-            )
+            planner = self._budget_planner
+
+            def planned(part: TurnDeltaPart | None) -> BudgetPlan:
+                return planner.plan(
+                    persona_text=persona_text,
+                    static_text=static_template,
+                    retrieval_result=retrieval_result,
+                    history=full_history,
+                    tools=self._tool_schemas,
+                    max_output_tokens=max_output_tokens,
+                    # Always-injected blocks below MUST be charged as fixed cost
+                    # or they silently eat the 8K quality envelope past the
+                    # 256-token safety margin (deep review phase1-conversation-1).
+                    extra_fixed_texts=[
+                        t
+                        for t in (
+                            self._register_prompt,
+                            conventions_message,
+                            profile_block,
+                            capability_block,
+                        )
+                        if t is not None
+                    ],
+                    max_history=max_history,
+                    delta_parts=whole_parts if part is None else [*whole_parts, part],
+                )
+
+            plan = planned(memory_part)
+            # A block packed to the allowance before the capability step can meet a
+            # smaller one; it is rebuilt to the plan's budget, and dropped if it still
+            # does not fit.
+            while memory_part is not None and not plan.memory_fits:
+                fitted = fit_memory(plan.retrieval_budget) if fit_memory is not None else None
+                memory_part = (
+                    TurnDeltaPart(kind="memory", text=fitted.block_text, prunable=False)
+                    if fitted is not None and fitted.block_text
+                    else None
+                )
+                plan = planned(memory_part)
             retrieval_text = plan.pruned_retrieval_text
             window = plan.pruned_history
             history_compacted = plan.history_compacted
@@ -4533,6 +4877,8 @@ class ConversationHandler:
                     retrieval_result.document_chunks_used,
                 )
             parts.append(TurnDeltaPart(kind="retrieval", text=retrieval_text, prunable=True))
+        if memory_part is not None:
+            parts.append(memory_part)
         final_messages, delta_text = _render_turn_delta(
             parts, pending_user_message, self._context_budget_config.delta_placement
         )
@@ -4584,6 +4930,24 @@ class ConversationHandler:
         if profile_block is not None:
             logger.debug("[USER-PROFILE] Injecting curated profile from %s", profile_path)
             messages.append({"role": "user", "content": profile_block})
+
+        if standing is not None:
+            # The standing documents just placed, named by kind and ref, without text.
+            if mist_context is not None:
+                standing.append(
+                    StandingSource(
+                        kind="self_model", ref=mist_context.vault_note_path or "mist-identity"
+                    )
+                )
+            if conventions_message is not None:
+                standing.append(StandingSource(kind="conventions", ref="MIST.md"))
+            if profile_block is not None and profile_path is not None:
+                # `_resolve_user_profile_path` builds the path under the vault root.
+                try:
+                    profile_ref = profile_path.relative_to(Path(self.config.vault.root))
+                except ValueError:
+                    profile_ref = Path(profile_path.name)
+                standing.append(StandingSource(kind="profile", ref=profile_ref.as_posix()))
 
         prefix_messages = list(messages)
 
