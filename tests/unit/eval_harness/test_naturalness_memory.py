@@ -13,6 +13,7 @@ import json
 import shutil
 import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -231,9 +232,8 @@ class TestReadPath:
     def test_the_store_copies_are_removed_when_aclose_raises(
         self, vault: dict[str, Path], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        work = vault["base"] / "work"
-        work.mkdir()
-        monkeypatch.setattr(runner.tempfile, "mkdtemp", lambda **_: str(work))
+        # The temp root, not `mkdtemp`: patching `mkdtemp` would replace it process-wide.
+        monkeypatch.setattr(tempfile, "tempdir", str(vault["base"]))
 
         async def fail() -> None:
             raise RuntimeError("aclose failed")
@@ -243,7 +243,10 @@ class TestReadPath:
         with pytest.raises(RuntimeError, match="aclose failed"):
             _run(vault, *_stores(vault), builder=builder)
         assert len(builder.calls) == 1
+        work = Path(builder.calls[0][1]["event_store"].db_path).parent
+        assert work.parent == vault["base"] and work.name.startswith("naturalness-")
         assert not work.exists()
+        assert list(vault["base"].glob("naturalness-*")) == []
 
     @pytest.mark.parametrize("flag", ["--memory-index", "--event-store"])
     def test_index_and_event_store_go_together(self, vault: dict[str, Path], flag: str) -> None:
