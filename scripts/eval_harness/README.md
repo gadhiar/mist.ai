@@ -294,13 +294,16 @@ resolve against the day the copy was taken.
 
 ```bash
 python -m scripts.eval_harness.memory_latency_run \
-    --memory-index <index.db> --sidecar data/vault_sidecar.db --event-store <events.db> \
+    --memory-index <index.db> --sidecar <sidecar.db> --event-store <events.db> \
     --queries queries.jsonl \
     --deadline-ms 50 --rerank-device cuda --warmup 5 --repeat 3 --out runs/memory-latency.json
 ```
 
-The event store is the file `EVENT_STORE_DB_PATH` names, and the index the one
-`MIST_MEMORY_INDEX_PATH` names, else `memory_index.db` beside the event store. `--queries` is JSONL with one `query` per row. The report holds counts and milliseconds only, no
+The event store is the file `EVENT_STORE_DB_PATH` names. The index is the one
+`MIST_MEMORY_INDEX_PATH` names, else `memory_index.db` beside the event store. The sidecar is
+the one `MIST_SIDECAR_DB_PATH` names.
+
+`--queries` is JSONL with one `query` per row. The report holds counts and milliseconds only, no
 query or item text: P50, P95 and maximum per fetch stage, the degraded share by reason, the
 reranked pairs per fetch, the session-window pool's hits, and the device the reranker loaded on.
 A reranker asked for `cuda` that fell back to the CPU is marked `cpu_fallback` and warned about
