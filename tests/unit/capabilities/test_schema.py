@@ -1,4 +1,4 @@
-"""Tests for the deterministic schemas, catalog lines and quoted name lists of capability tools."""
+"""Tests for the deterministic function schemas and quoted name lists of capability tools."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Literal
 
@@ -17,14 +17,19 @@ import pytest
 from pydantic import BaseModel, Field
 
 from backend.capabilities.contracts import ToolSpec
-from backend.capabilities.schema import (
-    quote_names,
-    to_args_schema,
-    to_catalog_line,
-    to_function_schema,
-)
+from backend.capabilities.schema import quote_names, to_function_schema
 from backend.errors import CapabilityRegistrationError
 from tests.unit.capabilities.fakes import EmptyArgs, make_tool_spec
+
+
+def _parameters(
+    spec: ToolSpec, refine: Callable[[str, dict[str, object]], dict[str, object]] | None = None
+) -> dict[str, object]:
+    """The parameters of `spec`'s function schema: what the grammar and the model both read."""
+    parameters = to_function_schema(spec, refine)["function"]["parameters"]  # type: ignore[index]
+    assert isinstance(parameters, dict)
+    return parameters
+
 
 ALLOWED_KEYWORDS = {
     "type",
@@ -133,14 +138,10 @@ FIXTURE_SPECS: tuple[ToolSpec, ...] = (
     make_tool_spec("timers.cancel", TimersCancelArgs),
     make_tool_spec("timers.stop", EmptyArgs),
     make_tool_spec("clock.now", EmptyArgs, risk="read"),
-    make_tool_spec(
-        "lights.power", LightsPowerArgs, risk="physical", default_policy="confirm_inferred"
-    ),
-    make_tool_spec(
-        "lights.adjust", LightsAdjustArgs, risk="physical", default_policy="confirm_inferred"
-    ),
+    make_tool_spec("lights.power", LightsPowerArgs, risk="physical"),
+    make_tool_spec("lights.adjust", LightsAdjustArgs, risk="physical"),
     make_tool_spec("lights.status", LightsStatusArgs, risk="read"),
-    make_tool_spec("music.play", MusicPlayArgs, risk="physical", default_policy="confirm_inferred"),
+    make_tool_spec("music.play", MusicPlayArgs, risk="physical"),
     make_tool_spec("music.control", MusicControlArgs),
     make_tool_spec("music.volume", MusicVolumeArgs),
     make_tool_spec("music.now_playing", EmptyArgs, risk="read"),
@@ -177,10 +178,10 @@ def _ids(specs: tuple[ToolSpec, ...]) -> list[str]:
     return [spec.name for spec in specs]
 
 
-class TestArgsSchemaKeywords:
+class TestParametersKeywords:
     @pytest.mark.parametrize("spec", FIXTURE_SPECS, ids=_ids(FIXTURE_SPECS))
     def test_uses_only_grammar_keywords(self, spec):
-        schema = to_args_schema(spec)
+        schema = _parameters(spec)
 
         for node in _schema_nodes(schema):
             assert (
@@ -189,7 +190,7 @@ class TestArgsSchemaKeywords:
 
     @pytest.mark.parametrize("spec", FIXTURE_SPECS, ids=_ids(FIXTURE_SPECS))
     def test_emits_no_title_or_defs(self, spec):
-        text = json.dumps(to_args_schema(spec))
+        text = json.dumps(_parameters(spec))
 
         assert '"title"' not in text
         assert "$defs" not in text
@@ -197,21 +198,21 @@ class TestArgsSchemaKeywords:
 
     @pytest.mark.parametrize("spec", FIXTURE_SPECS, ids=_ids(FIXTURE_SPECS))
     def test_every_object_forbids_additional_properties(self, spec):
-        objects = [n for n in _schema_nodes(to_args_schema(spec)) if n.get("type") == "object"]
+        objects = [n for n in _schema_nodes(_parameters(spec)) if n.get("type") == "object"]
 
         assert objects
         assert all(node["additionalProperties"] is False for node in objects)
 
     @pytest.mark.parametrize("spec", FIXTURE_SPECS, ids=_ids(FIXTURE_SPECS))
     def test_every_enum_is_sorted(self, spec):
-        for node in _schema_nodes(to_args_schema(spec)):
+        for node in _schema_nodes(_parameters(spec)):
             if "enum" in node:
                 assert node["enum"] == sorted(node["enum"])  # type: ignore[type-var]
 
 
-class TestArgsSchemaShape:
+class TestParametersShape:
     def test_optional_field_is_a_non_required_property_of_its_base_type(self):
-        schema = to_args_schema(make_tool_spec("lights.adjust", LightsAdjustArgs))
+        schema = _parameters(make_tool_spec("lights.adjust", LightsAdjustArgs))
 
         assert schema["properties"]["target"] == {"type": "string"}  # type: ignore[index]
         assert schema["properties"]["brightness_pct"] == {  # type: ignore[index]
@@ -222,7 +223,7 @@ class TestArgsSchemaShape:
         assert schema["required"] == []
 
     def test_optional_enum_field_has_no_null_branch(self):
-        schema = to_args_schema(make_tool_spec("music.play", MusicPlayArgs))
+        schema = _parameters(make_tool_spec("music.play", MusicPlayArgs))
 
         assert schema["properties"]["kind"] == {  # type: ignore[index]
             "type": "string",
@@ -231,7 +232,7 @@ class TestArgsSchemaShape:
         assert "null" not in json.dumps(schema)
 
     def test_required_fields_keep_declaration_order(self):
-        schema = to_args_schema(make_tool_spec("lights.power", LightsPowerArgs))
+        schema = _parameters(make_tool_spec("lights.power", LightsPowerArgs))
 
         assert schema == {
             "type": "object",
@@ -241,7 +242,7 @@ class TestArgsSchemaShape:
         }
 
     def test_enum_class_is_inlined_and_sorted(self):
-        schema = to_args_schema(make_tool_spec("alarms.ringing", AlarmsRingingArgs))
+        schema = _parameters(make_tool_spec("alarms.ringing", AlarmsRingingArgs))
 
         assert schema["properties"]["action"] == {  # type: ignore[index]
             "type": "string",
@@ -250,7 +251,7 @@ class TestArgsSchemaShape:
         assert schema["required"] == ["action"]
 
     def test_nested_models_and_arrays_are_inlined(self):
-        schema = to_args_schema(make_tool_spec("test.nested", NestedArgs))
+        schema = _parameters(make_tool_spec("test.nested", NestedArgs))
 
         point = {
             "type": "object",
@@ -266,7 +267,7 @@ class TestArgsSchemaShape:
         assert schema["required"] == ["mode"]
 
     def test_tool_with_no_arguments_is_an_empty_closed_object(self):
-        schema = to_args_schema(make_tool_spec("clock.now", EmptyArgs))
+        schema = _parameters(make_tool_spec("clock.now", EmptyArgs))
 
         assert schema == {
             "type": "object",
@@ -280,13 +281,13 @@ class TestArgsSchemaShape:
             name: str = Field(min_length=1)
 
         with pytest.raises(CapabilityRegistrationError, match="minLength"):
-            to_args_schema(make_tool_spec("x.named", Named))
+            _parameters(make_tool_spec("x.named", Named))
 
 
-class TestArgsSchemaDeterminism:
+class TestParametersDeterminism:
     @pytest.mark.parametrize("spec", FIXTURE_SPECS, ids=_ids(FIXTURE_SPECS))
     def test_two_calls_are_byte_identical(self, spec):
-        assert json.dumps(to_args_schema(spec)) == json.dumps(to_args_schema(spec))
+        assert json.dumps(_parameters(spec)) == json.dumps(_parameters(spec))
 
     def test_keys_come_in_a_fixed_order_whatever_the_input_order(self):
         def refine(tool: str, schema: dict[str, object]) -> dict[str, object]:
@@ -295,7 +296,7 @@ class TestArgsSchemaDeterminism:
 
         spec = make_tool_spec("lights.adjust", LightsAdjustArgs)
 
-        text = json.dumps(to_args_schema(spec, refine))
+        text = json.dumps(_parameters(spec, refine))
 
         assert text.startswith(
             '{"type": "object", "properties": {"target": {"type": "string", "enum"'
@@ -306,8 +307,8 @@ class TestArgsSchemaDeterminism:
     def test_refined_enum_is_sorted_and_byte_identical(self):
         spec = make_tool_spec("lights.power", LightsPowerArgs)
 
-        first = to_args_schema(spec, _add_target_enum)
-        second = to_args_schema(spec, _add_target_enum)
+        first = _parameters(spec, _add_target_enum)
+        second = _parameters(spec, _add_target_enum)
 
         assert first["properties"]["target"] == {  # type: ignore[index]
             "type": "string",
@@ -322,7 +323,7 @@ class TestArgsSchemaDeterminism:
             seen.append(tool)
             return schema
 
-        to_args_schema(make_tool_spec("lights.power", LightsPowerArgs), refine)
+        _parameters(make_tool_spec("lights.power", LightsPowerArgs), refine)
 
         assert seen == ["lights.power"]
 
@@ -332,61 +333,7 @@ class TestArgsSchemaDeterminism:
             return schema
 
         with pytest.raises(CapabilityRegistrationError, match="pattern"):
-            to_args_schema(make_tool_spec("lights.power", LightsPowerArgs), refine)
-
-
-class TestCatalogLine:
-    def test_renders_enums_optional_markers_and_description(self):
-        spec = make_tool_spec("lights.power", LightsPowerArgs, description="turn lights on or off")
-        schema = to_args_schema(spec, _add_target_enum)
-
-        line = to_catalog_line(spec, schema)
-
-        assert (
-            line
-            == "lights.power(target?: bedroom|hall|kitchen, on: true|false): turn lights on or off"
-        )
-
-    def test_renders_integer_ranges(self):
-        spec = make_tool_spec("lights.adjust", LightsAdjustArgs, description="change brightness")
-
-        line = to_catalog_line(spec, to_args_schema(spec))
-
-        assert line == (
-            "lights.adjust(target?: str, brightness_pct?: int 0-100, color?: str, "
-            "kelvin?: int 1000-10000): change brightness"
-        )
-
-    def test_renders_a_tool_with_no_arguments(self):
-        spec = make_tool_spec("clock.now", EmptyArgs, description="tell the current time")
-
-        assert to_catalog_line(spec, to_args_schema(spec)) == "clock.now(): tell the current time"
-
-    def test_collapses_a_multi_line_description_onto_one_line(self):
-        spec = make_tool_spec(
-            "music.control", MusicControlArgs, description="pause,\n  resume\tor skip"
-        )
-
-        line = to_catalog_line(spec, to_args_schema(spec))
-
-        assert line == "music.control(action: next|pause|previous|resume): pause, resume or skip"
-        assert "\n" not in line
-
-    def test_renders_nested_objects_arrays_and_consts(self):
-        spec = make_tool_spec("test.nested", NestedArgs, description="nested")
-
-        line = to_catalog_line(spec, to_args_schema(spec))
-
-        assert line == (
-            "test.nested(points?: list[{x: int, tag?: a|b}] max 3, origin?: {x: int, tag?: a|b}, "
-            "mode: fixed): nested"
-        )
-
-    @pytest.mark.parametrize("spec", FIXTURE_SPECS, ids=_ids(FIXTURE_SPECS))
-    def test_two_calls_are_byte_identical(self, spec):
-        schema = to_args_schema(spec)
-
-        assert to_catalog_line(spec, schema) == to_catalog_line(spec, to_args_schema(spec))
+            _parameters(make_tool_spec("lights.power", LightsPowerArgs), refine)
 
 
 # -- Native function schemas --------------------------------------------------------------
@@ -531,10 +478,6 @@ class TestFunctionSchemaShape:
         assert "$defs" not in text
         assert "$ref" not in text
         assert "null" not in text
-
-    @pytest.mark.parametrize("spec", FIXTURE_SPECS, ids=_ids(FIXTURE_SPECS))
-    def test_parameters_are_the_grammar_schema_when_no_field_has_a_description(self, spec):
-        assert to_function_schema(spec)["function"]["parameters"] == to_args_schema(spec)  # type: ignore[index]
 
     def test_refined_enum_is_sorted(self):
         schema = to_function_schema(

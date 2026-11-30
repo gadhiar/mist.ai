@@ -39,32 +39,25 @@ from backend.capabilities.alarms.scheduler import (
     SchedulerHealth,
     SchedulerState,
 )
-from backend.capabilities.config import AlarmSettings, load_capabilities_config
-from backend.capabilities.contracts import FastIntent, InvocationContext, ToolOutcome
+from backend.capabilities.config import AlarmSettings
+from backend.capabilities.contracts import InvocationContext, ToolOutcome
 from backend.capabilities.db import CapabilitiesDb
-from backend.capabilities.decoder import DECODE_INSTRUCTIONS, ActionDecoder
 from backend.capabilities.host import CapabilityHost, HostSettings
-from backend.capabilities.intents import normalize_utterance
 from backend.capabilities.policy import PolicyTable
 from backend.capabilities.replies import is_brief_sentence
-from backend.capabilities.router import RouterConfig, ToolRouter, count_catalog_tokens
-from backend.capabilities.schema import (
-    quote_names,
-    to_args_schema,
-    to_catalog_line,
-    to_function_schema,
-)
+from backend.capabilities.schema import quote_names, to_function_schema
 from backend.capabilities.secrets import SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
 from backend.errors import CapabilityStoreError, CapabilityUnavailableError
+from backend.llm.models import ToolCall
 from tests.unit.capabilities.fakes import (
     DEFAULT_START,
-    FakeCapability,
     FakeClock,
     FakePower,
     FakeTiers,
     RecordingEventSink,
-    make_tool_spec,
+    strip_descriptions,
+    undescribed_parameters,
 )
 
 T0 = DEFAULT_START
@@ -75,7 +68,6 @@ SETTINGS = AlarmSettings(
     ring_timeout_s=600.0, snooze_minutes=9, missed_grace_s=900.0, fallback_after_s=30.0
 )
 COUNTER = ApproximateTokenCounter()
-WAKE_WORDS = ("mist", "hey mist", "ok mist", "okay mist")
 ENDPOINTS = ("desktop", "kitchen")
 
 
@@ -289,10 +281,6 @@ async def _call(
     return await capability.invoke(tool, validated, _ctx(clock, source, endpoint))  # type: ignore[attr-defined]
 
 
-def _norm(raw: str) -> str:
-    return normalize_utterance(raw, WAKE_WORDS)
-
-
 # -- Contracts ---------------------------------------------------------------------------------
 
 
@@ -313,10 +301,6 @@ def _capabilities(rig: Rig) -> list[object]:
     return [rig.alarms, rig.timers, rig.clock_capability]
 
 
-def _lines(capability: object) -> list[str]:
-    return [to_catalog_line(spec, to_args_schema(spec)) for spec in capability.tools()]  # type: ignore[attr-defined]
-
-
 class TestContracts:
     @pytest.mark.asyncio
     async def test_tools_carry_the_contract_risks_policies_acks_and_views(self, rig):
@@ -329,51 +313,12 @@ class TestContracts:
             assert spec.ack, name
         assert [c.name for c in _capabilities(rig)] == ["alarms", "timers", "clock"]  # type: ignore[attr-defined]
 
-    @pytest.mark.parametrize(
-        ("utterance", "capability"),
-        [
-            ("my alarm", "alarms"),
-            ("alarms please", "alarms"),
-            ("wake me", "alarms"),
-            ("snooze that", "alarms"),
-            ("a timer", "timers"),
-            ("my timers", "timers"),
-            ("countdown", "timers"),
-            ("the time", "clock"),
-            ("the date", "clock"),
-            ("which day", "clock"),
-            ("today", "clock"),
-        ],
-    )
     @pytest.mark.asyncio
-    async def test_the_minimum_keywords_route_to_each_capability(self, rig, utterance, capability):
-        router = ToolRouter(
-            _capabilities(rig), RouterConfig(token_budget=1200, reserved_tokens=200), COUNTER, None
-        )  # type: ignore[arg-type]
-
-        assert router.select(utterance, "s1").capabilities == (capability,)
-
-    @pytest.mark.asyncio
-    async def test_each_catalog_fits_the_per_capability_budget_at_default_config(self, rig):
-        config = load_capabilities_config({})
-        router_config = RouterConfig(
-            token_budget=config.tool_token_budget,
-            reserved_tokens=COUNTER.count(DECODE_INSTRUCTIONS),
-        )
-        # Registration refuses a capability whose worst case exceeds the budget.
-        router = ToolRouter(_capabilities(rig), router_config, COUNTER, None)  # type: ignore[arg-type]
-
-        for capability in _capabilities(rig):
-            worst = count_catalog_tokens(_lines(capability), COUNTER)
-            worst += capability.refine_allowance_tokens  # type: ignore[attr-defined]
-            assert worst <= router.per_capability_budget()
-
-    @pytest.mark.asyncio
-    async def test_arguments_schemas_are_byte_stable(self, rig, tmp_path):
+    async def test_function_schemas_are_byte_stable(self, rig, tmp_path):
         other = _rig(tmp_path / "other.db")
         for mine, theirs in zip(_capabilities(rig), _capabilities(other), strict=True):
             for left, right in zip(mine.tools(), theirs.tools(), strict=True):  # type: ignore[attr-defined]
-                assert json.dumps(to_args_schema(left)) == json.dumps(to_args_schema(right))
+                assert json.dumps(to_function_schema(left)) == json.dumps(to_function_schema(right))
 
     @pytest.mark.asyncio
     async def test_cancel_with_all_escalates_and_nothing_else_does(self, rig):
@@ -509,12 +454,6 @@ class TestToolText:
         for tool in ("alarms.ringing", "timers.stop"):
             assert "only words about it stop" in EXPECTED_TEXT[tool][0]
             assert "other talk is answered without calling this." in EXPECTED_TEXT[tool][0]
-
-    @pytest.mark.asyncio
-    async def test_the_grammar_schemas_carry_no_descriptions(self, rig):
-        for capability in _capabilities(rig):
-            for spec in capability.tools():  # type: ignore[attr-defined]
-                assert "description" not in json.dumps(to_args_schema(spec)), spec.name
 
 
 class TestValidationReasons:
@@ -672,7 +611,8 @@ class TestRingOnEndpoints:
     async def test_the_grammar_still_sees_a_list_of_free_strings(self, rig):
         for capability in (rig.alarms, rig.timers):
             for spec in capability.tools():
-                assert to_args_schema(spec, capability.refine_schema) == to_args_schema(spec)
+                served = to_function_schema(spec, capability.refine_schema)["function"]
+                assert strip_descriptions(served["parameters"]) == undescribed_parameters(spec)
 
     @pytest.mark.parametrize(("owner", "tool"), RING_ON_TOOLS)
     @pytest.mark.asyncio
@@ -939,8 +879,6 @@ class TestStatus:
             status = capability.status()
             assert (status.state, status.reason) == ("unavailable", zone.reason)
         assert alarms.active() is False
-        assert alarms.match_intent("set an alarm for 7") is None
-        assert clock_capability.match_intent("what time is it") is None
         outcome = await _call(alarms, "alarms.set", {"time": "7"}, clock=clock)
         assert (outcome.status, outcome.reason) == ("unavailable", zone.reason)
 
@@ -1626,23 +1564,6 @@ async def _ringing_timer(rig: Rig, seconds: int = 30) -> str:
     return occurrence.occurrence_id
 
 
-STOP_PHRASES = [
-    "stop",
-    "stop it",
-    "turn it off",
-    "turn off",
-    "turn off the alarm",
-    "turn the alarm off",
-    "turn off the timer",
-    "turn the timer off",
-    "stop the alarm",
-    "stop the timer",
-    "alarm off",
-    "timer off",
-    "ok I'm up",
-]
-
-
 class TestRinging:
     @pytest.mark.asyncio
     async def test_active_while_one_of_its_items_rings(self, rig):
@@ -1718,76 +1639,18 @@ class TestRinging:
         with pytest.raises(ValidationError):
             _spec(rig.alarms, "alarms.ringing").args_model.model_validate(args)
 
-    @pytest.mark.parametrize("phrase", STOP_PHRASES)
     @pytest.mark.asyncio
-    async def test_each_stop_phrase_stops_the_ringing_alarm(self, rig, phrase):
-        await _ringing_alarm(rig)
-
-        outcome = await rig.alarms.on_active_utterance(_norm(phrase), "s1")
-
-        assert outcome is not None
-        assert (outcome.status, outcome.summary) == ("ok", "Alarm stopped.")
-        assert await rig.live() == []
-        assert (await rig.events())[-1] == ("stopped", "fastpath", "desktop")
-
-    @pytest.mark.parametrize(("phrase", "minutes"), [("snooze", 9), ("snooze 5 minutes", 5)])
-    @pytest.mark.asyncio
-    async def test_snooze_phrases_snooze(self, rig, phrase, minutes):
-        await _ringing_alarm(rig)
-
-        outcome = await rig.alarms.on_active_utterance(_norm(phrase), "s1")
-
-        assert outcome is not None
-        assert outcome.summary == f"Snoozed for {minutes} minutes."
-        [occurrence] = await rig.live()
-        assert occurrence.state == "snoozed"
-        assert (await rig.events())[-1] == ("snoozed", "fastpath", "desktop")
-
-    @pytest.mark.parametrize(
-        "phrase", ["turn off the lights", "what time is it", "stop the music", "yes"]
-    )
-    @pytest.mark.asyncio
-    async def test_anything_else_is_not_handled(self, rig, phrase):
-        await _ringing_alarm(rig)
-
-        assert await rig.alarms.on_active_utterance(_norm(phrase), "s1") is None
-        assert [o.state for o in await rig.live()] == ["ringing"]
-
-    @pytest.mark.asyncio
-    async def test_a_phrase_naming_the_other_ringing_kind_is_left_to_it(self, rig):
+    async def test_timers_stop_ends_only_the_ringing_timer(self, rig):
         await _ringing_alarm(rig)
         await _ringing_timer(rig)
 
-        assert await rig.alarms.on_active_utterance("stop the timer", "s1") is None
-        stopped = await rig.timers.on_active_utterance("stop the timer", "s1")
+        stopped = await _call(rig.timers, "timers.stop", clock=rig.clock)
 
-        assert stopped is not None and stopped.summary == "Timer stopped."
+        assert (stopped.status, stopped.summary) == ("ok", "Timer stopped.")
         assert [o.record.kind for o in await rig.live()] == ["alarm"]
 
     @pytest.mark.asyncio
-    async def test_a_ringing_alarm_takes_turn_off_before_the_fast_path(self, rig):
-        lights = FakeCapability(
-            "lights",
-            tools=[make_tool_spec("lights.power")],
-            intents={"turn off": FastIntent("lights.power", {})},
-        )
-        host = _host([rig.alarms, rig.timers, lights], rig.clock)
-        await host.start()
-        await host.wait_started()
-        try:
-            await _ringing_alarm(rig)
-
-            resolution = await host.pre_llm("s1", "t1", "Turn off")
-
-            assert resolution is not None and resolution.handled
-            assert resolution.reply == "Alarm stopped."
-            assert lights.invocations == []
-            assert await rig.live() == []
-        finally:
-            await host.stop()
-
-    @pytest.mark.asyncio
-    async def test_the_real_scheduler_rings_a_timer_that_a_stop_phrase_ends(self, tmp_path):
+    async def test_the_real_scheduler_rings_a_timer_that_timers_stop_ends(self, tmp_path):
         db = CapabilitiesDb(str(tmp_path / "capabilities.db"))
         _DBS.append(db)
         records = AlarmRecords(db)
@@ -1815,8 +1678,8 @@ class TestRinging:
             await _eventually(timers.active)
 
             assert len(notifier.rings) == 1
-            stopped = await timers.on_active_utterance("stop", "s1")
-            assert stopped is not None and stopped.summary == "Timer stopped."
+            stopped = await _call(timers, "timers.stop", clock=clock)
+            assert stopped.summary == "Timer stopped."
             assert timers.active() is False
         finally:
             await timers.stop()
@@ -1824,7 +1687,7 @@ class TestRinging:
 
 
 class TestSpokenActionEndpoint:
-    """A spoken stop or snooze is recorded from its session's endpoint, else the turn's."""
+    """A stop or snooze through the host is recorded from its session's endpoint, else the turn's."""
 
     SESSIONS = {"s-bedside": "bedside"}
 
@@ -1835,48 +1698,50 @@ class TestSpokenActionEndpoint:
         await built.timers.start()
         return built
 
-    @pytest.mark.parametrize(("phrase", "event"), [("stop", "stopped"), ("snooze", "snoozed")])
+    async def _run(self, routed: Rig, session_id: str, name: str, arguments: dict[str, object]):
+        host = _host([routed.alarms, routed.timers], routed.clock, endpoint_of=self.SESSIONS.get)
+        await host.start()
+        await host.wait_started()
+        try:
+            result = await host.call(
+                session_id,
+                "t1",
+                "",
+                ToolCall(id="c1", name=name, arguments=arguments),
+                call_index=0,
+            )
+        finally:
+            await host.stop()
+        [record] = result.records
+        return record.outcome
+
+    @pytest.mark.parametrize(("action", "event"), [("stop", "stopped"), ("snooze", "snoozed")])
     @pytest.mark.asyncio
-    async def test_a_spoken_action_records_the_sessions_endpoint(self, routed, phrase, event):
+    async def test_a_ringing_action_records_the_sessions_endpoint(self, routed, action, event):
         await _ringing_alarm(routed)
 
-        outcome = await routed.alarms.on_active_utterance(phrase, "s-bedside")
+        outcome = await self._run(routed, "s-bedside", "alarms.ringing", {"action": action})
 
-        assert outcome is not None and outcome.status == "ok"
-        assert (await routed.events())[-1] == (event, "fastpath", "bedside")
+        assert outcome.status == "ok"
+        assert (await routed.events())[-1] == (event, "model", "bedside")
 
     @pytest.mark.asyncio
-    async def test_a_spoken_timer_stop_records_the_sessions_endpoint(self, routed):
+    async def test_a_timer_stop_records_the_sessions_endpoint(self, routed):
         await _ringing_timer(routed)
 
-        stopped = await routed.timers.on_active_utterance("stop", "s-bedside")
+        stopped = await self._run(routed, "s-bedside", "timers.stop", {})
 
-        assert stopped is not None and stopped.summary == "Timer stopped."
-        assert (await routed.events())[-1] == ("stopped", "fastpath", "bedside")
+        assert stopped.summary == "Timer stopped."
+        assert (await routed.events())[-1] == ("stopped", "model", "bedside")
 
     @pytest.mark.asyncio
     async def test_a_session_with_no_endpoint_records_the_turn_endpoint(self, routed):
         await _ringing_alarm(routed)
 
-        await routed.alarms.on_active_utterance("stop", "s-gone")
+        await self._run(routed, "s-gone", "alarms.ringing", {"action": "stop"})
 
-        assert (await routed.events())[-1] == ("stopped", "fastpath", "desktop")
-
-    @pytest.mark.asyncio
-    async def test_the_hosts_fast_path_stop_records_the_sessions_endpoint(self, routed):
-        host = _host([routed.alarms, routed.timers], routed.clock)
-        await host.start()
-        await host.wait_started()
-        try:
-            await _ringing_alarm(routed)
-
-            resolution = await host.pre_llm("s-bedside", "t1", "Stop")
-
-            assert resolution is not None and resolution.reply == "Alarm stopped."
-            assert await routed.live() == []
-            assert (await routed.events())[-1] == ("stopped", "fastpath", "bedside")
-        finally:
-            await host.stop()
+        assert await routed.live() == []
+        assert (await routed.events())[-1] == ("stopped", "model", "desktop")
 
 
 async def _eventually(predicate: Callable[[], bool], timeout_s: float = 2.0) -> None:
@@ -1895,19 +1760,15 @@ def _host(
     power: FakePower | None = None,
     tiers: FakeTiers | None = None,
     settings: HostSettings | None = None,
+    endpoint_of: Callable[[str], str | None] | None = None,
 ) -> CapabilityHost:
-    router = ToolRouter(
-        capabilities, RouterConfig(token_budget=1200, reserved_tokens=100), COUNTER, None  # type: ignore[arg-type]
-    )
     specs = [spec for capability in capabilities for spec in capability.tools()]  # type: ignore[attr-defined]
     db = CapabilitiesDb(":memory:")
     _DBS.append(db)
     return CapabilityHost(
         capabilities,  # type: ignore[arg-type]
-        router=router,
         counter=COUNTER,
         policy=PolicyTable.from_specs(specs, None),
-        decoder=ActionDecoder(),
         secrets=SecretRegistry(),
         action_log=ActionLog(db),
         event_sink=RecordingEventSink(),
@@ -1915,6 +1776,7 @@ def _host(
         settings=settings or HostSettings(),
         power=power or FakePower(),
         tiers=tiers,
+        endpoint_of=endpoint_of,
     )
 
 
@@ -2087,80 +1949,20 @@ class TestClock:
 
         assert outcome.summary == f"It's {spoken}, Monday January 5."
 
-    def test_the_clock_rows_match(self):
-        capability = ClockCapability(clock=FakeClock(), zone=ZONE)
 
-        assert capability.match_intent("whats the time") == FastIntent("clock.now", {})
-        assert capability.match_intent("what time does it open") is None
+# -- Calls through the host --------------------------------------------------------------------
 
 
-# -- Fast path through the capabilities --------------------------------------------------------
+async def _host_call(
+    host: CapabilityHost, turn_id: str, name: str, arguments: dict[str, object] | None = None
+):
+    call = ToolCall(id=f"call-{turn_id}", name=name, arguments=arguments or {})
+    result = await host.call("s1", turn_id, "", call, call_index=0)
+    [record] = result.records
+    return record
 
 
-class TestFastPath:
-    @pytest.mark.asyncio
-    async def test_alarms_and_timers_match_their_rows(self, rig):
-        assert rig.alarms.match_intent(_norm("wake me up at 6:30 tomorrow")) == FastIntent(
-            "alarms.set", {"time": "6:30", "day": "tomorrow"}
-        )
-        assert rig.alarms.match_intent(_norm("10 minute timer")) is None
-        assert rig.timers.match_intent(_norm("10 minute timer")) == FastIntent(
-            "timers.start", {"minutes": 10}
-        )
-        assert rig.timers.match_intent(_norm("set an alarm for 7")) is None
-
-    @pytest.mark.asyncio
-    async def test_a_fast_path_alarm_runs_through_the_host(self, rig):
-        host = _host([rig.alarms, rig.timers, rig.clock_capability], rig.clock)
-        await host.start()
-        await host.wait_started()
-        try:
-            resolution = await host.pre_llm("s1", "t1", "Set an alarm for 7")
-            assert resolution is not None and resolution.reply == "Alarm set for 7:00 PM today."
-            timer = await host.pre_llm("s1", "t2", "10 minute timer")
-            assert timer is not None and timer.reply == "Timer set for 10 minutes."
-            clock = await host.pre_llm("s1", "t3", "what's the time")
-            assert clock is not None and clock.reply == "It's 7:00 AM, Monday January 5."
-        finally:
-            await host.stop()
-
-    @pytest.mark.asyncio
-    async def test_the_tag_rows_match_only_the_tags_the_store_has_saved(self, rig):
-        assert rig.alarms.match_intent(_norm("set my gym alarm")) is None
-        assert rig.timers.match_intent(_norm("start my pasta timer")) is None
-
-        await _call(rig.alarms, "alarms.set", {"time": "6am", "label": "Gym"}, clock=rig.clock)
-        await _call(rig.timers, "timers.start", {"minutes": 9, "label": "Pasta"}, clock=rig.clock)
-
-        assert rig.alarms.match_intent(_norm("set my GYM alarm for 6:30")) == FastIntent(
-            "alarms.set", {"label": "gym", "time": "6:30"}
-        )
-        assert rig.alarms.match_intent(_norm("cancel the gym alarm")) == FastIntent(
-            "alarms.cancel", {"label": "gym"}
-        )
-        assert rig.timers.match_intent(_norm("start my pasta timer")) == FastIntent(
-            "timers.start", {"label": "pasta"}
-        )
-        assert rig.alarms.match_intent(_norm("set my pasta alarm")) is None
-        assert rig.timers.match_intent(_norm("start my gym timer")) is None
-
-    @pytest.mark.asyncio
-    async def test_a_repeat_said_on_the_fast_path_arms_the_weekday_set(self, rig):
-        host = _host(_capabilities(rig), rig.clock)
-        await host.start()
-        await host.wait_started()
-        try:
-            resolution = await host.pre_llm(
-                "s1", "t1", "set an alarm for 7am every Monday and Thursday"
-            )
-        finally:
-            await host.stop()
-
-        assert resolution is not None and resolution.handled
-        assert resolution.reply == "Alarm set for 7:00 AM every Monday and Thursday."
-        [occurrence] = await rig.live()
-        assert occurrence.record.days == frozenset({0, 3})
-
+class TestHostCalls:
     @pytest.mark.asyncio
     async def test_reads_and_cancels_run_with_no_decode_at_the_off_level(self, rig):
         tiers = FakeTiers({})
@@ -2170,26 +1972,23 @@ class TestFastPath:
         await _call(rig.timers, "timers.start", {"minutes": 10}, clock=rig.clock)
         await host.start()
         await host.wait_started()
-        # `pre_llm` takes no decode function, so a handled turn there ran no model; the status
-        # broadcast reads the tiers for `decode_available`, which is why `asked` is not empty.
+        # The status broadcast reads the tiers for `decode_available`, which is why `asked` is
+        # not empty; the calls themselves ask no tier.
         assert host.decode_available() is False
         try:
-            listed = await host.pre_llm("s1", "t1", "List my alarms")
-            cancelled = await host.pre_llm("s1", "t2", "cancel the timer")
+            listed = await _host_call(host, "t1", "alarms.list")
+            cancelled = await _host_call(host, "t2", "timers.cancel")
         finally:
             await host.stop()
 
-        assert listed is not None and listed.handled
-        assert listed.reply.startswith("You have 7 alarms. 1:00 PM today.")
-        assert listed.reply.endswith("5:00 PM today, and 2 more on screen.")
-        assert "6:00 PM" not in listed.reply
-        assert cancelled is not None and cancelled.handled
-        assert cancelled.reply == "Timer cancelled."
-        assert [
-            (r.tool, r.source, r.power_level) for r in (*listed.records, *cancelled.records)
-        ] == [
-            ("alarms.list", "fastpath", "off"),
-            ("timers.cancel", "fastpath", "off"),
+        assert listed.outcome.status == "ok"
+        assert listed.outcome.summary.startswith("You have 7 alarms. 1:00 PM today.")
+        assert listed.outcome.summary.endswith("5:00 PM today, and 2 more on screen.")
+        assert "6:00 PM" not in listed.outcome.summary
+        assert (cancelled.outcome.status, cancelled.outcome.summary) == ("ok", "Timer cancelled.")
+        assert [(r.tool, r.source, r.power_level) for r in (listed, cancelled)] == [
+            ("alarms.list", "model", "off"),
+            ("timers.cancel", "model", "off"),
         ]
         assert [o.record.kind for o in await rig.live()] == ["alarm"] * 7
         assert set(tiers.asked) == {"interaction"}
@@ -2200,21 +1999,19 @@ class TestFastPath:
         await host.start()
         await host.wait_started()
         try:
-            none = await host.pre_llm("s1", "t1", "cancel the timer")
+            none = await _host_call(host, "t1", "timers.cancel")
             await _call(rig.timers, "timers.start", {"minutes": 10}, clock=rig.clock)
-            one = await host.pre_llm("s1", "t2", "cancel my timer")
+            one = await _host_call(host, "t2", "timers.cancel")
             await _call(rig.timers, "timers.start", {"minutes": 10}, clock=rig.clock)
             await _call(
                 rig.timers, "timers.start", {"minutes": 5, "label": "eggs"}, clock=rig.clock
             )
-            several = await host.pre_llm("s1", "t3", "cancel the timer")
+            record = await _host_call(host, "t3", "timers.cancel")
         finally:
             await host.stop()
 
-        assert none is not None and none.reply == "No timer is running."
-        assert one is not None and one.reply == "Timer cancelled."
-        assert several is not None and several.handled
-        [record] = several.records
+        assert none.outcome.summary == "No timer is running."
+        assert (one.outcome.status, one.outcome.summary) == ("ok", "Timer cancelled.")
         assert record.outcome.status == "invalid_args"
         assert record.outcome.summary == (
             "No timer was cancelled, as more than one is running. 2 timers are running. Eggs, 5"

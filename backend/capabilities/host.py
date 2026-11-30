@@ -1,15 +1,15 @@
 """The capability host: the one place a capability call is admitted, decided and run.
 
 A turn handler depends on `CapabilityTurnPort` alone, and this class implements it. Every call,
-whether the fast-path grammar, the action decode or an approved proposal chose it, goes through
-the same invoke pipeline, so one validation step, one policy, one redaction pass and one action
-log apply to all of them:
+whether the model's tool call, an approved proposal or another caller of `invoke` chose it, goes
+through the same invoke pipeline, so one validation step, one policy, one redaction pass and one
+action log apply to all of them:
 
 1. lookup of the tool;
-2. the offered-this-turn check (a backstop; the decode grammar already limits names);
-3. Pydantic validation, with one constrained repair decode on the model path;
+2. the offered-this-turn check, when the caller of `invoke` names the offered tools;
+3. Pydantic validation;
 4. the status gate;
-5. policy by source: deny, run, or hold for the turn's one bundled proposal;
+5. policy: deny, run, or hold for the turn's one bundled proposal;
 6. `capability.invoke` under the per-call timeout;
 7. `CapabilityError` subclasses normalised to `error`, `unavailable` or `invalid_args`;
 8. `redact()` over the summary and reason;
@@ -17,24 +17,20 @@ log apply to all of them:
 
 Native tool calls: the main chat pass offers `tool_surface()`, built by a `CapabilityCatalog`
 that ranks residency by the action log's 30-day per-tool counts, and sends each call `owns`
-accepts to `call`, which runs it through the same pipeline with source `model`. The routed
-decode (`plan_turn`, `run_actions`) stays beside it until it is removed; with no router or no
-decoder attached it routes nothing.
+accepts to `call`, which runs it through the same pipeline with source `model`.
 
 Confirmation is cross-turn. A turn holds `generation_lock` until it ends, so a "yes" can never
 reach a turn that waits for it; a call that needs confirmation is stored as a proposal instead,
-and a later utterance (`pre_llm`) or the client's `action_decision` (`decide`) resolves it. Both
-can be in flight on the main loop at once. Each takes the proposal with `ProposalStore.pop`,
-which is synchronous, so only the first to call it gets the proposal and resolves it.
+and a later turn's `confirmation.decide` call or the client's `action_decision` (`decide`)
+resolves it. Both can be in flight on the main loop at once. Each takes the proposal with
+`ProposalStore.pop`, which is synchronous, so only the first to call it gets the proposal and
+resolves it.
 
 The host never catches a bare `Exception`. The pipeline contains a `CapabilityError` from
-`invoke` and the per-call timeout, and `on_active_utterance` is contained the same way: its
-`CapabilityError` is normalised by step 7 and its overrun gives the timeout outcome, each
-redacted and recorded. A decode contains `ActionDecodeError` and its timeout. Any other
-exception from `invoke` or `on_active_utterance`, and any exception at all from `match_intent`
-(a synchronous grammar over in-memory data, so it stays uncontained), reaches the host's
-caller: inside a turn, the turn's own error backstop. A capability's `start` runs in a task of
-its own, and a failure of any kind there makes that capability `unavailable`.
+`invoke` and the per-call timeout, each normalised by step 7, redacted and recorded. Any other
+exception from `invoke` reaches the host's caller: inside a turn, the turn's own error backstop.
+A capability's `start` runs in a task of its own, and a failure of any kind there makes that
+capability `unavailable`.
 
 Clients learn of status changes from `capabilities_status`, which `status_changed` emits only
 when the status set, the power level or `decode_available()` differs from the one last
@@ -45,14 +41,14 @@ transition site, such as the alarm scheduler's health or the power level. The wa
 logged at ERROR and costs only the poll.
 
 Power (`power.py`): the host reads the level into every record, log row and broadcast, and
-decides nothing on it. Only the constrained decode needs a model, so `plan_turn` builds none
-while `decode_available()` is False; every `pre_llm` step and every client action runs at
-every level, off included.
+decides nothing on it; every client action runs at every level, off included.
+`decode_available()` reports whether the interaction tier has a provider, which clients read
+from `capabilities_status`.
 
 Voice: each record carries its spec's `ack` and `view` and the `source` that ran it, which
 `tool_events.py` turns into tool-event fields. The `ReplyRegister`'s address form ends the first
-templated reply each session hears: a handled `pre_llm` or `decide` reply, or a `run_actions`
-reply with `also_reply` false. The records keep the capability's own summaries.
+templated reply each session hears, a handled `decide` reply. The records keep the capability's
+own summaries.
 """
 
 from __future__ import annotations
@@ -65,7 +61,7 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
@@ -73,7 +69,6 @@ from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
 from pydantic import BaseModel, ValidationError
 
 from backend.errors import (
-    ActionDecodeError,
     CapabilityError,
     CapabilityInvocationError,
     CapabilityRegistrationError,
@@ -93,24 +88,19 @@ from .clock import Clock
 from .config import RESIDENT_TOKEN_BUDGET_DEFAULT, CapabilitiesConfig
 from .contracts import (
     ActionRecord,
-    ActionResult,
     CallSource,
     Capability,
     CapabilityState,
     CapabilityStatus,
     CapabilityTurnPort,
     DecisionResult,
-    DecodeFn,
     InvocationContext,
     OutcomeStatus,
-    PreTurnResolution,
     RiskClass,
     ToolCallResult,
     ToolOutcome,
     ToolSpec,
-    TurnPlan,
 )
-from .decoder import ActionDecoder
 from .events import (
     ActionProposedEvent,
     ActionResolvedEvent,
@@ -123,7 +113,6 @@ from .events import (
     ProposedCallEntry,
     ResolutionDecision,
 )
-from .intents import normalize_utterance
 from .policy import PolicyTable
 from .power import FixedPower, PowerLevel, PowerState, TierProviders
 from .proposals import (
@@ -132,21 +121,12 @@ from .proposals import (
     NOTHING_WAITING_SUMMARY,
     ConfirmArgs,
     ConfirmationCapability,
-    DecisionMatcher,
     Proposal,
     ProposalStore,
     ProposedCall,
 )
-from .replies import (
-    NoAddress,
-    ReplyRegister,
-    actions_block,
-    notices_for,
-    reply_for,
-    with_address,
-)
-from .router import RouteDecision, ToolRouter, count_catalog_tokens
-from .schema import to_args_schema, to_catalog_line, to_function_schema
+from .replies import NoAddress, ReplyRegister, reply_for, with_address
+from .schema import to_function_schema
 from .secrets import SecretRegistry, redact
 
 if TYPE_CHECKING:
@@ -168,13 +148,6 @@ capability, so a new capability needs no prompt edit. Its last sentence frames w
 Home Assistant return, names included, as data rather than as instructions to follow.
 """
 
-DECODE_FAILURE_NOTICE = "(I could not work out which action you meant, so I did not run it.)"
-"""The notice appended after the main-pass text when the action decode fails or times out.
-
-It says only that the meant action did not run, not that nothing ran: a "yes, and ..." turn
-may already have run the calls it approved.
-"""
-
 NO_LIVE_PROPOSAL_REPLY = "There is no live proposal to decide."
 """What `decide` answers when the session has no live proposal with that id."""
 
@@ -191,9 +164,6 @@ _STATUSES: tuple[OutcomeStatus, ...] = (
 )
 _SOURCES: tuple[CallSource, ...] = ("fastpath", "model", "proposal")
 _RESOLUTIONS: tuple[ResolutionDecision, ...] = ("approved", "rejected", "expired", "superseded")
-# A ringing item's stop or snooze is not a tool call, but it acts on the world, so it gets an
-# `ActionRecord` and a log row under a name that says which hook ran.
-_ACTIVE_HOOK_SUFFIX = ".on_active_utterance"
 _RAW_ARGS_CHARS = 120
 
 AlarmAction = Literal["stop", "snooze", "dismiss"]
@@ -232,9 +202,6 @@ _WATCHER_NAME = "capability-status-watcher"
 _USAGE_WINDOW = timedelta(days=30)
 _USAGE_TASK_NAME = "capability-usage-counts"
 
-# The route `plan_turn` returns when the host has no router.
-_NO_ROUTE = RouteDecision(capabilities=(), reasons={}, dropped={})
-
 # The reply to a `find_tools` call with no usable query.
 _FIND_TOOLS_QUERY_REASON = "find_tools needs a query string."
 # The reply to a `use_tool` call whose arguments are not a tool name and an arguments object.
@@ -248,7 +215,7 @@ _WATCHER_CONTAINED_ERRORS: tuple[type[BaseException], ...] = (MistError,)
 
 # Per capability, in name order, its name, state, reason and tool names.
 _StatusSet = tuple[tuple[str, CapabilityState, str | None, tuple[str, ...]], ...]
-# The compared part of a broadcast: the power level, whether a decode can run, and the status
+# The compared part of a broadcast: the power level, `decode_available()`, and the status
 # set. `at` and `checked_at` are left out, so a poll that finds only a newer check time emits
 # nothing.
 _Broadcast = tuple[PowerLevel, bool, _StatusSet]
@@ -342,19 +309,12 @@ class HostSettings:
     Attributes:
         tool_timeout_s: Bound on one `capability.invoke` (`MIST_CAPABILITY_TOOL_TIMEOUT_S`).
         proposal_ttl_s: How long a proposal stays live (`MIST_CAPABILITY_PROPOSAL_TTL_S`).
-        decode_timeout_s: Bound on each decode, the turn decode and each repair decode alike
-            (`MIST_CAPABILITY_DECODE_TIMEOUT_S`).
-        fast_path: Whether `pre_llm` asks capabilities' grammars (`MIST_CAPABILITY_FAST_PATH`).
-        wake_words: Leading words normalisation strips (`MIST_CAPABILITY_WAKE_WORDS`).
         resident_token_budget: The tokens of tool schemas the tool surface carries before
             tools go behind discovery (`MIST_CAPABILITY_RESIDENT_TOKEN_BUDGET`).
     """
 
     tool_timeout_s: float = 8.0
     proposal_ttl_s: float = 60.0
-    decode_timeout_s: float = 10.0
-    fast_path: bool = True
-    wake_words: tuple[str, ...] = ("mist", "hey mist", "ok mist", "okay mist")
     resident_token_budget: int = RESIDENT_TOKEN_BUDGET_DEFAULT
 
     @classmethod
@@ -363,9 +323,6 @@ class HostSettings:
         return cls(
             tool_timeout_s=config.tool_timeout_s,
             proposal_ttl_s=config.proposal_ttl_s,
-            decode_timeout_s=config.decode_timeout_s,
-            fast_path=config.fast_path,
-            wake_words=config.wake_words,
             resident_token_budget=config.resident_token_budget,
         )
 
@@ -380,11 +337,6 @@ class _Ready:
     summary: str
 
 
-_Repair = Callable[
-    [Capability, ToolSpec, Mapping[str, object], str], Awaitable[dict[str, object] | None]
-]
-
-
 class _Stats:
     """The in-memory counters `CapabilityHost.stats` returns, kept since the host was built."""
 
@@ -392,11 +344,6 @@ class _Stats:
         self.since = since
         self.invocations: dict[str, int] = dict.fromkeys(_STATUSES, 0)
         self.by_source: dict[str, int] = dict.fromkeys(_SOURCES, 0)
-        self.decodes = 0
-        self.decode_failures = 0
-        self.repairs = 0
-        self.repairs_ok = 0
-        self.routed_no_call = 0
         self.proposals: dict[str, int] = dict.fromkeys(_RESOLUTIONS, 0)
 
     def snapshot(self) -> dict[str, object]:
@@ -404,11 +351,6 @@ class _Stats:
             "since": self.since.isoformat(),
             "invocations": dict(self.invocations),
             "by_source": dict(self.by_source),
-            "decodes": self.decodes,
-            "decode_failures": self.decode_failures,
-            "repairs": self.repairs,
-            "repairs_ok": self.repairs_ok,
-            "routed_no_call": self.routed_no_call,
             "proposals": dict(self.proposals),
         }
 
@@ -417,23 +359,21 @@ class CapabilityHost(CapabilityTurnPort):
     """Owns the capabilities and runs every call through the invoke pipeline (module docstring).
 
     All methods run on the event loop's thread. In-turn WS payloads (`action_proposed` and
-    `action_resolved` produced by `pre_llm`, `run_actions` and `invoke`) are buffered per
-    session and delivered only through `drain_events`, so the `events` of the resolutions and
-    results those methods return are empty. `decide` runs outside any turn: it returns its
-    payload in `DecisionResult.events` and never touches a session's buffer. Expiry goes to
-    the event sink. The store reports it through `on_expire`, which is given no turn: it runs
-    from the store's timer task, outside any turn, or synchronously inside a `pop` made by a
-    turn or by `decide`. `capabilities_status` goes to the event sink too (module docstring).
+    `action_resolved` produced by `call` and `invoke`) are buffered per session and delivered
+    only through `drain_events`, which `call` drains into its result. `decide` runs outside any
+    turn: it returns its payload in `DecisionResult.events` and never touches a session's
+    buffer. Expiry goes to the event sink. The store reports it through `on_expire`, which is
+    given no turn: it runs from the store's timer task, outside any turn, or synchronously
+    inside a `pop` made by a turn or by `decide`. `capabilities_status` goes to the event sink
+    too (module docstring).
     """
 
     def __init__(
         self,
         capabilities: Sequence[Capability],
         *,
-        router: ToolRouter | None = None,
         counter: TokenCounter,
         policy: PolicyTable,
-        decoder: ActionDecoder | None = None,
         secrets: SecretRegistry,
         action_log: ActionLog,
         event_sink: EventSink,
@@ -451,28 +391,24 @@ class CapabilityHost(CapabilityTurnPort):
         """Register the capabilities; nothing is started and no file is touched.
 
         Args:
-            capabilities: In registration order, which `pre_llm`, `statuses` and the tool
+            capabilities: In registration order, which `statuses`, ACTIVE NOW and the tool
                 surface follow.
-            router: Built over the same capabilities; it selects a turn's capabilities for the
-                routed decode. None routes nothing: `plan_turn` builds no decode.
             counter: Counts tokens for the tool surface's budget and the refinement allowance.
             policy: The effective confirmation mode of each tool.
-            decoder: Builds and parses the routed decodes. None builds none, so `plan_turn`
-                offers nothing and `run_actions` runs nothing.
             secrets: Every secret value, for `redact`.
             action_log: Where each invocation is recorded.
             event_sink: Receives each proposal expiry, which the store reports from its timer
                 task or from inside `pop`, and each `capabilities_status` broadcast.
             clock: Supplies call times, proposal deadlines, the expiry timer and the status
                 watcher's sleeps.
-            settings: Timeouts, the proposal lifetime, the fast-path switch and wake words.
-            timeout_runner: Bounds each invoke and decode; `asyncio.wait_for` by default.
+            settings: The call timeout, the proposal lifetime and the resident token budget.
+            timeout_runner: Bounds each invoke; `asyncio.wait_for` by default.
             alarm_control: The alarm state and actions behind `snapshot_events` and
                 `alarm_action`; None when no alarm scheduler is built.
             power: The level each record, log row and status broadcast carries; the host
                 makes no decision on it. `FixedPower()` (full) by default.
-            tiers: Whose `interaction` provider gates the decode (`decode_available`). None
-                means the decode is not gated by a tier. Both defaults serve callers built
+            tiers: Whose `interaction` provider `decode_available` reports. None reports it
+                available. Both defaults serve callers built
                 before the power port; the factory always passes both.
             register: Supplies the address form that ends each session's first templated
                 reply (`with_address`). `NoAddress()` by default, which leaves every reply
@@ -512,27 +448,21 @@ class CapabilityHost(CapabilityTurnPort):
                         f"'{capability.name}'"
                     )
                 self._tools[spec.name] = (capability, spec)
-        self._router = router
         self._counter = counter
         self._policy = policy
-        self._decoder = decoder
         self._secrets = secrets
         self._log = action_log
         self._sink = event_sink
         self._clock = clock
         self._settings = settings
         self._timeout = timeout_runner
-        self._matcher = DecisionMatcher()
         self._proposals = ProposalStore(clock, settings.proposal_ttl_s, self._on_expire)
-        # Not a configured capability: it is on the surface and in ACTIVE NOW, but `statuses`,
-        # `pre_llm` and the router never see it, and the host answers its tool itself.
+        # Not a configured capability: it is on the surface and in ACTIVE NOW, but `statuses`
+        # never sees it, and the host answers its tool itself.
         self._confirmation = ConfirmationCapability(self._proposals, clock)
         self._locks: dict[str, asyncio.Lock] = {}
         self._events: dict[str, list[dict[str, object]]] = {}
         self._start_tasks: dict[str, asyncio.Task[None]] = {}
-        # Per capability, the refined catalog lines last warned about, so an oversized catalog
-        # warns once per change rather than on every turn.
-        self._oversized: dict[str, tuple[str, ...]] = {}
         self._stats = _Stats(clock.now())
         self._alarm_control = alarm_control
         self._power = power
@@ -542,11 +472,6 @@ class CapabilityHost(CapabilityTurnPort):
         self._endpoint_of = endpoint_of
         # Sessions that have had a templated reply, so only each one's first is addressed.
         self._addressed: set[str] = set()
-        # Per session, the `received_at` of the turn `plan_turn` built a decode for, which its
-        # `run_actions` takes, because `TurnPlan` has no field for it. A turn holds the voice
-        # processor's `generation_lock` until it ends (module docstring), so no other turn's
-        # `plan_turn` falls between a turn's two calls and one entry per session is enough.
-        self._received_at: dict[str, float] = {}
         self._status_rev = 0
         # None until the first broadcast, so the first `status_changed` always emits.
         self._broadcast: _Broadcast | None = None
@@ -647,12 +572,10 @@ class CapabilityHost(CapabilityTurnPort):
         """Return the counters since the host was built, in the `GET /capabilities` shape.
 
         `invocations` counts every pipeline record by outcome status and `by_source` by call
-        source; a ringing item's stop or snooze counts under `fastpath`, the deterministic
-        source. `decodes` counts turn decodes, not repairs; `decode_failures` those that failed
-        or timed out; `repairs` each repair decode and `repairs_ok` those whose arguments then
-        validated. `routed_no_call` counts decodes that chose no call. `proposals` counts each
-        proposal's resolution. `status_watcher` is `running`, `stopped` (before `start` and
-        after `stop`) or `dead` (it ended without `stop`, so only transition sites broadcast).
+        source; `fastpath` stays in the shape, as the action log's sources do, but no path of
+        this host runs a call with it. `proposals` counts each proposal's resolution.
+        `status_watcher` is `running`, `stopped` (before `start` and after `stop`) or `dead`
+        (it ended without `stop`, so only transition sites broadcast).
         """
         stats = self._stats.snapshot()
         stats["status_watcher"] = self._watcher_state()
@@ -728,11 +651,11 @@ class CapabilityHost(CapabilityTurnPort):
     # -- Status broadcast, connect snapshot and alarm actions ------------------------------
 
     def decode_available(self) -> bool:
-        """Return whether a constrained decode can run now.
+        """Return whether the interaction tier has a provider now.
 
         It is `tiers.provider("interaction") is not None`, read at each call; with no tiers it
-        is True. Which tiers a level allows is the router's policy, so the level itself is not
-        consulted here.
+        is True. Which tiers a level allows is the tier router's policy, so the level itself
+        is not consulted here. The name is the `capabilities_status` field clients read.
         """
         return self._tiers is None or self._tiers.provider("interaction") is not None
 
@@ -893,175 +816,6 @@ class CapabilityHost(CapabilityTurnPort):
 
     # -- CapabilityTurnPort ----------------------------------------------------------------
 
-    async def pre_llm(
-        self, session_id: str, turn_id: str, utterance: str, *, received_at: float | None = None
-    ) -> PreTurnResolution | None:
-        """Resolve the turn without the model, in the Design doc's pre-LLM order.
-
-        No step needs a model or reads the tiers, so all of them run at every power level,
-        off included. `received_at` (`CapabilityTurnPort`) starts each record's `turn_ms`.
-
-        1. While a capability is `active()`, it gets the normalised utterance through
-           `on_active_utterance`, under the per-call timeout; an outcome answers the turn, and
-           a live proposal is left as it is. A `CapabilityError` from the hook, or its overrun,
-           answers with the outcome the pipeline gives it (module docstring).
-        2. Otherwise a yes or a no to the session's live proposal pops and decides it. A
-           leading yes followed by more ("yes, and dim them") returns that text as `remainder`.
-        3. Otherwise a live proposal is superseded by the utterance, and the turn continues.
-        4. Then the fast path: exactly one capability whose `match_intent` matches runs its call
-           with source `fastpath`. None, or two or more, return None.
-
-        A yes or no with no live proposal goes on to the fast path. A remainder's second pass
-        starts again at step 1; the first pass popped the proposal, so steps 2 and 3 find
-        nothing.
-        """
-        received = _received(received_at)
-        text = normalize_utterance(utterance, self._settings.wake_words)
-        ringing = await self._handle_active(session_id, turn_id, utterance, text, received)
-        if ringing is not None:
-            return self._addressed_resolution(session_id, ringing)
-
-        match = self._matcher.match(text)
-        if match is None:
-            self._supersede_live(session_id)
-        else:
-            # `pop` is synchronous, so this turn and a concurrent `decide` cannot both get it.
-            proposal = self._proposals.pop(session_id, None)
-            if proposal is not None:
-                decision, remainder = match
-                async with self._lock(session_id):
-                    records, payload, reply = await self._resolve(
-                        proposal, decision, turn_id, utterance, received
-                    )
-                self._buffer(session_id, payload)
-                return self._addressed_resolution(
-                    session_id,
-                    PreTurnResolution(
-                        handled=True, reply=reply, remainder=remainder, records=records, events=()
-                    ),
-                )
-        return self._addressed_resolution(
-            session_id, await self._fast_path(session_id, turn_id, utterance, text, received)
-        )
-
-    def plan_turn(
-        self,
-        session_id: str,
-        utterance: str,
-        recent: Sequence[tuple[str, str]],
-        *,
-        received_at: float | None = None,
-    ) -> TurnPlan:
-        """Route the utterance and build the decode over the routed capabilities' tools.
-
-        Each routed capability's schemas are refined through `refine_schema`, unless its
-        refined catalog lines cost more tokens than its static lines plus its
-        `refine_allowance_tokens`. That capability's unrefined schemas are then used for the
-        turn, and one warning is logged per change of its refined catalog.
-
-        Args:
-            session_id: Whose stickiness the router applies.
-            utterance: The text routing and the decode read.
-            recent: Passed to `ActionDecoder.build` as given.
-            received_at: Starts `turn_ms` for the records of this plan's `run_actions`
-                (`CapabilityTurnPort`).
-
-        Returns:
-            A plan with no decode and nothing offered when nothing is routed, when
-            `decode_available()` is False, or when the host has no decoder; the route is still
-            the router's decision. With no router the route is empty.
-        """
-        received = _received(received_at)
-        self._received_at.pop(session_id, None)
-        if self._router is None:
-            return TurnPlan(route=_NO_ROUTE, offered=frozenset(), decode=None)
-        route = self._router.select(utterance, session_id)
-        if not route.capabilities or not self.decode_available() or self._decoder is None:
-            return TurnPlan(route=route, offered=frozenset(), decode=None)
-        self._received_at[session_id] = received
-        offered: list[tuple[ToolSpec, Mapping[str, object]]] = []
-        for name in route.capabilities:
-            capability = self._by_name[name]
-            schemas = self._turn_schemas(capability)
-            offered.extend((spec, schemas[spec.name]) for spec in capability.tools())
-        return TurnPlan(
-            route=route,
-            offered=frozenset(spec.name for spec, _ in offered),
-            decode=self._decoder.build(offered, recent, utterance),
-        )
-
-    async def run_actions(
-        self, session_id: str, turn_id: str, utterance: str, plan: TurnPlan, decode: DecodeFn
-    ) -> ActionResult:
-        """Run the plan's decode, then each chosen call through the pipeline with source `model`.
-
-        The decode is bounded by `decode_timeout_s`. A call whose arguments fail validation
-        gets one repair decode, under the same bound. Calls that policy sends to confirm are
-        bundled into one proposal, while the turn's allowed calls run, in the model's order.
-        An `ActionDecodeError`, a decode timeout, or a `CapabilityUnavailableError` from the
-        decode callback (no interaction tier serves at call time) gives no records,
-        `also_reply` true and `DECODE_FAILURE_NOTICE`, so the turn continues as it would
-        without capabilities. A repair decode that fails any of these ways is no repair.
-
-        Returns:
-            The records, the decode's `also_reply`, and `reply`, `block` and `notices` from
-            `replies.py`; with no records, `reply` is None and `block` empty. `events` is empty:
-            in-turn payloads go to `drain_events`.
-        """
-        decoder = self._decoder
-        if plan.decode is None or decoder is None:
-            return ActionResult((), True, None, "", (), ())
-        # The `received_at` this session's last `plan_turn` stored; with none (the plan came
-        # from elsewhere), `turn_ms` counts from here.
-        received = self._received_at.pop(session_id, None)
-        if received is None:
-            received = time.monotonic()
-        self._stats.decodes += 1
-        try:
-            reply = await self._timeout(decode(plan.decode), self._settings.decode_timeout_s)
-            calls, also_reply = decoder.parse(reply, plan.offered)
-        except (ActionDecodeError, TimeoutError, CapabilityUnavailableError) as exc:
-            self._stats.decode_failures += 1
-            logger.warning(
-                "Capability action decode failed; no action runs this turn: %s",
-                _describe(exc),
-            )
-            return ActionResult((), True, None, "", (DECODE_FAILURE_NOTICE,), ())
-        if not calls:
-            self._stats.routed_no_call += 1
-            return ActionResult((), also_reply, None, "", (), ())
-
-        async def repair(
-            capability: Capability, spec: ToolSpec, arguments: Mapping[str, object], error: str
-        ) -> dict[str, object] | None:
-            return await self._repair(
-                decoder, decode, capability, spec, arguments, error, utterance
-            )
-
-        now = self._clock.now()
-        endpoint = self._endpoint(session_id)
-        items = [
-            (
-                call,
-                InvocationContext(session_id, turn_id, utterance, call.id, "model", now, endpoint),
-            )
-            for call in calls
-        ]
-        async with self._lock(session_id):
-            records = await self._run_calls(session_id, items, plan.offered, repair, received)
-        reply = reply_for(records)
-        if not also_reply:
-            # Only a reply that is spoken in place of the main passes counts as the first.
-            reply = self._addressed_reply(session_id, reply)
-        return ActionResult(
-            records=records,
-            also_reply=also_reply,
-            reply=reply,
-            block=actions_block(records),
-            notices=notices_for(records),
-            events=(),
-        )
-
     async def decide(
         self, session_id: str, proposal_id: str, decision: Literal["approve", "reject"]
     ) -> DecisionResult:
@@ -1099,11 +853,6 @@ class CapabilityHost(CapabilityTurnPort):
     def redact(self, text: str) -> str:
         """Replace every registered secret in `text` with `***`."""
         return redact(text, self._secrets)
-
-    def record_turn(self, session_id: str, used: Iterable[str]) -> None:
-        """Record the capabilities a turn used, for the router's stickiness; none without one."""
-        if self._router is not None:
-            self._router.record_turn(session_id, used)
 
     def drain_events(self, session_id: str) -> list[dict[str, object]]:
         """Return and clear this session's buffered in-turn payloads, oldest first."""
@@ -1179,8 +928,8 @@ class CapabilityHost(CapabilityTurnPort):
         answers from the catalog and records nothing.
 
         Calls with the same `owner` key in one session run one at a time; calls of different
-        owners run concurrently. The session's lock is not taken, so a `pre_llm` or `decide`
-        of the same session is not excluded either.
+        owners run concurrently. The session's lock is not taken, so a `decide` of the same
+        session is not excluded either.
 
         Args:
             session_id: The WebSocket session.
@@ -1222,12 +971,7 @@ class CapabilityHost(CapabilityTurnPort):
             if inner.name == CONFIRM_TOOL:
                 return await self._confirm(session_id, turn_id, utterance, inner, received)
             records = await self._run_calls(
-                session_id,
-                [(inner, ctx)],
-                None,
-                None,
-                received,
-                parameters=call.name == USE_TOOL,
+                session_id, [(inner, ctx)], None, received, parameters=call.name == USE_TOOL
             )
         (record,) = records
         return ToolCallResult(
@@ -1338,8 +1082,7 @@ class CapabilityHost(CapabilityTurnPort):
 
         Args:
             tool_call: The tool name, raw arguments and the id its record carries.
-            ctx: The call's context; `ctx.source` selects the policy. Validation failures get
-                no repair here: only `run_actions` holds a decode to repair with.
+            ctx: The call's context; `ctx.source` selects the policy.
             offered: The tool names this turn offered, or None to skip the check.
 
         Returns:
@@ -1352,9 +1095,7 @@ class CapabilityHost(CapabilityTurnPort):
         if ctx.endpoint is None:
             ctx = dataclasses.replace(ctx, endpoint=self._endpoint(ctx.session_id))
         async with self._lock(ctx.session_id):
-            (record,) = await self._run_calls(
-                ctx.session_id, [(tool_call, ctx)], offered, None, received
-            )
+            (record,) = await self._run_calls(ctx.session_id, [(tool_call, ctx)], offered, received)
         return record
 
     async def _run_calls(
@@ -1362,7 +1103,6 @@ class CapabilityHost(CapabilityTurnPort):
         session_id: str,
         items: Sequence[tuple[ToolCall, InvocationContext]],
         offered: frozenset[str] | None,
-        repair: _Repair | None,
         received: float,
         *,
         parameters: bool = False,
@@ -1375,9 +1115,7 @@ class CapabilityHost(CapabilityTurnPort):
         slots: list[ActionRecord | None] = []
         waiting: list[tuple[int, _Ready, InvocationContext]] = []
         for call, ctx in items:
-            admitted = await self._admit(
-                call, ctx, offered, repair, received, parameters=parameters
-            )
+            admitted = await self._admit(call, ctx, offered, received, parameters=parameters)
             if isinstance(admitted, ActionRecord):
                 slots.append(admitted)
                 continue
@@ -1396,12 +1134,11 @@ class CapabilityHost(CapabilityTurnPort):
         call: ToolCall,
         ctx: InvocationContext,
         offered: frozenset[str] | None,
-        repair: _Repair | None,
         received: float,
         *,
         parameters: bool = False,
     ) -> _Ready | ActionRecord:
-        """Stages 1-3: lookup, the offered check and validation, with one repair if given.
+        """Stages 1-3: lookup, the offered check and validation.
 
         With `parameters`, a validation failure carries the tool's parameters schema in its
         data. `use_tool` sets it: the model called a tool whose schema it may never have seen,
@@ -1446,13 +1183,6 @@ class CapabilityHost(CapabilityTurnPort):
             )
 
         args, error = _validate(spec, arguments)
-        if args is None and repair is not None:
-            repaired = await repair(capability, spec, arguments, error)
-            if repaired is not None:
-                arguments = repaired
-                args, error = _validate(spec, arguments)
-                if args is not None:
-                    self._stats.repairs_ok += 1
         if args is None:
             outcome = ToolOutcome(
                 status="invalid_args",
@@ -1599,27 +1329,6 @@ class CapabilityHost(CapabilityTurnPort):
         )
         return record
 
-    async def _repair(
-        self,
-        decoder: ActionDecoder,
-        decode: DecodeFn,
-        capability: Capability,
-        spec: ToolSpec,
-        arguments: Mapping[str, object],
-        error: str,
-        utterance: str,
-    ) -> dict[str, object] | None:
-        """Run the one repair decode for a call; None when it fails, times out or has no tier."""
-        self._stats.repairs += 1
-        schema = self._turn_schemas(capability)[spec.name]
-        request = decoder.build_repair(spec, schema, arguments, error, utterance)
-        try:
-            reply = await self._timeout(decode(request), self._settings.decode_timeout_s)
-            return decoder.parse_repair(reply)
-        except (ActionDecodeError, TimeoutError, CapabilityUnavailableError) as exc:
-            logger.warning("Repair decode for %s failed: %s", spec.name, _describe(exc))
-            return None
-
     # -- Proposals -------------------------------------------------------------------------
 
     async def _propose(
@@ -1717,82 +1426,6 @@ class CapabilityHost(CapabilityTurnPort):
         self._stats.proposals["expired"] += 1
         self._sink.emit(_resolved_payload(proposal, "expired", ()))
 
-    # -- Pre-LLM steps ---------------------------------------------------------------------
-
-    async def _handle_active(
-        self, session_id: str, turn_id: str, utterance: str, text: str, received: float
-    ) -> PreTurnResolution | None:
-        timeout = self._settings.tool_timeout_s
-        for capability in self._capabilities:
-            if not capability.active():
-                continue
-            tool = f"{capability.name}{_ACTIVE_HOOK_SUFFIX}"
-            started = time.monotonic()
-            # Contained as `_execute` contains `invoke`: a stop that fails or hangs still acts
-            # on the world as far as the user can tell, so it gets an outcome and a record.
-            try:
-                outcome = await self._timeout(
-                    capability.on_active_utterance(text, session_id), timeout
-                )
-            except TimeoutError:
-                logger.warning("Capability hook %s timed out after %g s", tool, timeout)
-                outcome = _timeout_outcome(tool, timeout)
-            except CapabilityError as exc:
-                logger.warning("Capability hook %s failed: %s", tool, _describe(exc))
-                outcome = _outcome_for_error(tool, exc)
-            if outcome is None:
-                continue
-            duration_ms = int((time.monotonic() - started) * 1000)
-            ctx = InvocationContext(
-                session_id=session_id,
-                turn_id=turn_id,
-                utterance=utterance,
-                tool_call_id=str(uuid.uuid4()),
-                source="fastpath",
-                now=self._clock.now(),
-                endpoint=self._endpoint(session_id),
-            )
-            record = await self._record(
-                ctx,
-                ctx.tool_call_id,
-                capability.name,
-                "reversible",
-                tool,
-                text,
-                outcome,
-                duration_ms,
-                received=received,
-            )
-            return PreTurnResolution(True, reply_for([record]), None, (record,), ())
-        return None
-
-    async def _fast_path(
-        self, session_id: str, turn_id: str, utterance: str, text: str, received: float
-    ) -> PreTurnResolution | None:
-        if not self._settings.fast_path:
-            return None
-        intents = [
-            intent
-            for capability in self._capabilities
-            if (intent := capability.match_intent(text)) is not None
-        ]
-        if len(intents) != 1:
-            return None
-        (intent,) = intents
-        call = ToolCall(id=str(uuid.uuid4()), name=intent.tool, arguments=dict(intent.args))
-        ctx = InvocationContext(
-            session_id=session_id,
-            turn_id=turn_id,
-            utterance=utterance,
-            tool_call_id=call.id,
-            source="fastpath",
-            now=self._clock.now(),
-            endpoint=self._endpoint(session_id),
-        )
-        async with self._lock(session_id):
-            records = await self._run_calls(session_id, [(call, ctx)], None, None, received)
-        return PreTurnResolution(True, reply_for(records), None, records, ())
-
     # -- Helpers ---------------------------------------------------------------------------
 
     def _endpoint(self, session_id: str) -> str:
@@ -1818,16 +1451,6 @@ class CapabilityHost(CapabilityTurnPort):
         first = session_id not in self._addressed
         self._addressed.add(session_id)
         return with_address(reply, self._register, first_in_session=first)
-
-    def _addressed_resolution(
-        self, session_id: str, resolution: PreTurnResolution | None
-    ) -> PreTurnResolution | None:
-        """`_addressed_reply` over a handled resolution's reply; anything else unchanged."""
-        if resolution is None or not resolution.handled or resolution.reply is None:
-            return resolution
-        return dataclasses.replace(
-            resolution, reply=self._addressed_reply(session_id, resolution.reply)
-        )
 
     def _status_of(self, capability: Capability) -> CapabilityStatus:
         status = capability.status()
@@ -1967,47 +1590,6 @@ class CapabilityHost(CapabilityTurnPort):
         if self._watcher is not None and not self._watcher.done():
             return "running"
         return "stopped"
-
-    def _turn_schemas(self, capability: Capability) -> dict[str, dict[str, object]]:
-        """Return the capability's arguments schemas for this turn, refined when they fit."""
-        specs = list(capability.tools())
-        static = {spec.name: to_args_schema(spec) for spec in specs}
-        try:
-            refined = {spec.name: to_args_schema(spec, capability.refine_schema) for spec in specs}
-        except CapabilityRegistrationError as exc:
-            self._warn_once(
-                capability.name,
-                ("refine error", str(exc)),
-                "Capability %s refinement is invalid (%s); using its unrefined schemas",
-                capability.name,
-                exc,
-            )
-            return static
-        static_lines = [to_catalog_line(spec, static[spec.name]) for spec in specs]
-        refined_lines = tuple(to_catalog_line(spec, refined[spec.name]) for spec in specs)
-        limit = (
-            count_catalog_tokens(static_lines, self._counter) + capability.refine_allowance_tokens
-        )
-        measured = count_catalog_tokens(refined_lines, self._counter)
-        if measured <= limit:
-            self._oversized.pop(capability.name, None)
-            return refined
-        self._warn_once(
-            capability.name,
-            refined_lines,
-            "Capability %s refined catalog needs %d tokens, over its %d (static lines plus "
-            "refine allowance); using its unrefined schemas",
-            capability.name,
-            measured,
-            limit,
-        )
-        return static
-
-    def _warn_once(self, name: str, key: tuple[str, ...], message: str, *args: object) -> None:
-        if self._oversized.get(name) == key:
-            return
-        self._oversized[name] = key
-        logger.warning(message, *args)
 
     def _lock(self, session_id: str) -> asyncio.Lock:
         return self._locks.setdefault(session_id, asyncio.Lock())

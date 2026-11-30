@@ -1,13 +1,13 @@
 """`LightsCapability`: MIST's lights contract, over any provider of the `LightsProvider` shape.
 
-The tool contract (`lights.power`, `lights.adjust`, `lights.status`), its argument rules, the
-fast path and the spoken summaries belong to MIST rather than to Home Assistant, so a provider
-only maps resolved calls onto its own API. The provider owns the target catalog, because only it
-can read one.
+The tool contract (`lights.power`, `lights.adjust`, `lights.status`), its argument rules and
+the spoken summaries belong to MIST rather than to Home Assistant, so a provider only maps
+resolved calls onto its own API. The provider owns the target catalog, because only it can read
+one.
 
 A target is always a free string. The known targets go into the target's description rather
 than an enum, so a light added in Home Assistant reaches the model at the next registry read
-without a schema change the decode grammar would see.
+without a change to the schema's types.
 """
 
 from __future__ import annotations
@@ -28,17 +28,14 @@ from backend.errors import (
 from ..contracts import (
     Capability,
     CapabilityStatus,
-    FastIntent,
     InvocationContext,
-    RoutingHints,
     ToolOutcome,
     ToolSpec,
 )
 from ..home_registry import HomeEntity
 from ..replies import ok_summary, render_read
-from ..schema import quote_names, to_args_schema
+from ..schema import quote_names, to_function_schema
 from .catalog import ALL_LIGHTS, LIGHT_LIST_NOT_LOADED, LightCatalog, LightTarget, _key
-from .intents import match_lights_intent
 
 if TYPE_CHECKING:
     from backend.chat.context_budget import TokenCounter
@@ -48,7 +45,7 @@ ADJUST = "lights.adjust"
 STATUS = "lights.status"
 
 REFINE_ALLOWANCE_TOKENS = 200
-"""The most tokens the target description may add, over the three tools' arguments schemas."""
+"""The most tokens the target description may add, over the tools' undescribed parameters."""
 
 KNOWN_TARGETS_NAMED = 10
 """How many known targets an unknown-target answer names; the rest are counted."""
@@ -252,9 +249,9 @@ class LightsProvider(Protocol):
 class LightsCapability(Capability):
     """Switches, dims and reports lights through a `LightsProvider`.
 
-    Power and adjust run without confirmation by default, whether the model or the fast path
-    chose them: a light change is cheap to undo, and asking first made every request take two
-    turns. A policy override can still set either tool to confirm.
+    Power and adjust run without confirmation by default: a light change is cheap to undo, and
+    asking first made every request take two turns. A policy override can still set either tool
+    to confirm.
     """
 
     name = "lights"
@@ -276,7 +273,7 @@ class LightsCapability(Capability):
             default_target: `MIST_LIGHTS_DEFAULT_TARGET`, the light or area a power or adjust
                 call acts on when it names none and its endpoint has no area; None makes such
                 a call `invalid_args`.
-            counter: The router's token counter, which measures the target description against
+            counter: The catalog's token counter, which measures the target description against
                 `refine_allowance_tokens`.
             area_of: The area a room device was registered for, by device name, or None for
                 any other endpoint (`DeviceRegistry.area_of`), so an untargeted power or adjust
@@ -329,14 +326,6 @@ class LightsCapability(Capability):
         """Return `lights.power`, `lights.adjust` and `lights.status`."""
         return self._tools
 
-    def routing_hints(self) -> RoutingHints:
-        """Return no keywords beyond the router's lights floor."""
-        return RoutingHints(keywords=())
-
-    def dynamic_keywords(self) -> tuple[str, ...]:
-        """Return the catalog's light names and areas, so "the bedroom" routes to lights."""
-        return self._provider.catalog().targets()
-
     async def start(self) -> None:
         """Start the provider, which connects in the background."""
         await self._provider.start()
@@ -353,10 +342,6 @@ class LightsCapability(Capability):
         """Return the provider's own tool names."""
         return self._provider.provider_tools()
 
-    def match_intent(self, text: str) -> FastIntent | None:
-        """Match the lights fast-path rows against the current catalog's targets."""
-        return match_lights_intent(text, self._provider.catalog().targets())
-
     def refine_schema(self, tool: str, schema: dict[str, object]) -> dict[str, object]:
         """Write the sorted known lights and rooms into the power and adjust target description.
 
@@ -364,7 +349,7 @@ class LightsCapability(Capability):
         Assistant, so they go through `quote_names`: one JSON string each, without control
         characters or line breaks, capped at 64 characters, so a light renamed to an
         instruction is one string in a list. When the whole list would add more than
-        `refine_allowance_tokens` over the two tools' arguments schemas, the description names
+        `refine_allowance_tokens` over the two tools' undescribed parameters, it names
         as many as fit and counts the rest ("and N more").
         """
         if tool not in _TARGET_TOOLS:
@@ -595,12 +580,20 @@ class LightsCapability(Capability):
         return description
 
     def _added_tokens(self, description: str) -> int:
-        """The tokens `description` adds over the power and adjust arguments schemas."""
+        """The tokens `description` adds over the power and adjust parameters, undescribed.
+
+        The measure is the one the decode grammar's schemas gave, kept byte for byte: every
+        description left out, then the target's appended. Measuring against the described
+        function schemas instead would let more names fit, and so change the descriptions the
+        held-out set measured.
+        """
         added = 0
         for spec in self._tools:
             if spec.name not in _TARGET_TOOLS:
                 continue
-            static = to_args_schema(spec)
+            parameters = to_function_schema(spec)["function"]["parameters"]  # type: ignore[index]
+            static = _without_descriptions(parameters)
+            assert isinstance(static, dict)
             refined = _with_target_description(static, description)
             added += self._counter.count(json.dumps(refined)) - self._counter.count(
                 json.dumps(static)
@@ -656,6 +649,27 @@ def _described(quoted: Sequence[str], listed: int) -> str:
     if listed < len(quoted):
         names += f", and {len(quoted) - listed} more"
     return f"A light or room by name: {names}{_TARGET_TAIL}"
+
+
+def _without_descriptions(node: object) -> object:
+    """Return `node` with every `description` keyword dropped, in its own key order.
+
+    A property that is itself named `description` is kept: under `properties` the keys are
+    field names, not keywords.
+    """
+    if isinstance(node, list):
+        return [_without_descriptions(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    kept: dict[str, object] = {}
+    for key, value in node.items():
+        if key == "description":
+            continue
+        if key == "properties" and isinstance(value, dict):
+            kept[key] = {name: _without_descriptions(prop) for name, prop in value.items()}
+        else:
+            kept[key] = _without_descriptions(value)
+    return kept
 
 
 def _with_target_description(schema: dict[str, object], description: str) -> dict[str, object]:

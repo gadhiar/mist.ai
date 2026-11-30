@@ -1,11 +1,15 @@
 """Confirmation policy: whether a validated call runs, waits for a yes, or is refused.
 
 The mode is per tool: `ToolSpec.default_policy`, optionally overridden by a YAML file
-(`MIST_CAPABILITY_POLICY_FILE`, `{tool_name: mode}`). The decision depends on the call's source.
-The fast path's anchored grammar is the one deterministic test of an explicit command, so
-`confirm_inferred` runs a fast-path call and confirms a model call. A call run by an approved
-proposal skips policy, because the approval was the confirmation; only `deny` still refuses it.
-The file is the precursor of ADR-020's proposed `permissions` block.
+(`MIST_CAPABILITY_POLICY_FILE`, `{tool_name: mode}`). `confirm` proposes every call it governs,
+whatever its source. A call run by an approved proposal skips policy, because the approval was
+the confirmation; only `deny` still refuses it. The file is the precursor of ADR-020's proposed
+`permissions` block.
+
+A retired mode (`_RETIRED_MODES`) ran a grammar match and confirmed a model call. With the
+grammars gone every call is a model call, so it would ask for a yes on every call: a file or a
+spec that still names it loads as `confirm`, with a warning, rather than refusing a file written
+before.
 """
 
 from __future__ import annotations
@@ -23,7 +27,10 @@ from .contracts import Capability, ConfirmPolicy, InvocationContext, ToolSpec
 
 logger = logging.getLogger(__name__)
 
-_MODES: frozenset[str] = frozenset({"allow", "confirm_inferred", "confirm", "deny"})
+_MODES: frozenset[str] = frozenset({"allow", "confirm", "deny"})
+
+_RETIRED_MODES: Mapping[str, ConfirmPolicy] = {"confirm_inferred": "confirm"}
+"""Each retired mode and the mode it loads as."""
 
 Decision = Literal["allow", "confirm", "deny"]
 
@@ -41,6 +48,8 @@ class PolicyTable:
         An unknown tool name in the file is logged once (all names in one warning) and ignored,
         so a file written for a capability that is not built still loads. Any invalid mode
         refuses the whole file, so a typo never leaves one tool on a weaker mode than intended.
+        A retired mode, in the file or as a spec's default, loads as its successor; one
+        warning names the tools it touched.
 
         Args:
             specs: Every registered tool.
@@ -51,37 +60,27 @@ class PolicyTable:
                 names to modes, or names an invalid mode. The message is meant to be reported
                 to the user while the defaults stay in force.
         """
-        modes: dict[str, ConfirmPolicy] = {spec.name: spec.default_policy for spec in specs}
-        if overrides_path is None:
-            return cls(modes)
-
-        overrides = _read_overrides(overrides_path)
-        invalid = sorted(
-            f"{name}: {mode!r}"
-            for name, mode in overrides.items()
-            if not (isinstance(mode, str) and mode in _MODES)
-        )
-        if invalid:
-            raise CapabilityConfigError(
-                f"policy file {overrides_path} has invalid modes ({'; '.join(invalid)}); "
-                f"valid modes: {', '.join(sorted(_MODES))}"
-            )
-        unknown = sorted(name for name in overrides if name not in modes)
-        if unknown:
-            logger.warning(
-                "Policy file %s names unknown tools, ignored: %s",
-                overrides_path,
-                ", ".join(unknown),
-            )
-        for name, mode in overrides.items():
-            if name in modes:
-                modes[name] = mode  # type: ignore[assignment]  # checked against _MODES above
+        retired: dict[str, str] = {}
+        modes: dict[str, ConfirmPolicy] = {}
+        for spec in specs:
+            modes[spec.name] = _current(spec.name, spec.default_policy, retired)
+        if overrides_path is not None:
+            _apply_overrides(modes, overrides_path, retired)
+        for old, new in sorted(_RETIRED_MODES.items()):
+            names = sorted(name for name, mode in retired.items() if mode == old)
+            if names:
+                logger.warning(
+                    "Policy mode %r is retired and loads as %r for: %s",
+                    old,
+                    new,
+                    ", ".join(names),
+                )
         return cls(modes)
 
     def decide(
         self, spec: ToolSpec, args: BaseModel, ctx: InvocationContext, capability: Capability
     ) -> Decision:
-        """Decide a validated call by its tool's mode and the call's source.
+        """Decide a validated call by its tool's mode.
 
         `capability.escalate` can only raise an allowed `model` or `fastpath` call to confirm. It
         is not consulted for source `proposal`: that call was already confirmed once, and a fresh
@@ -92,11 +91,49 @@ class PolicyTable:
             return "deny"
         if ctx.source == "proposal":
             return "allow"
-        if mode == "confirm" or (mode == "confirm_inferred" and ctx.source == "model"):
+        if mode == "confirm":
             return "confirm"
         if capability.escalate(spec.name, args):
             return "confirm"
         return "allow"
+
+
+def _current(name: str, mode: str, retired: dict[str, str]) -> ConfirmPolicy:
+    """Return `mode`, or its successor when it is retired, noting `name` in `retired`."""
+    successor = _RETIRED_MODES.get(mode)
+    if successor is None:
+        return mode  # type: ignore[return-value]  # a current mode, checked by the caller
+    retired[name] = mode
+    return successor
+
+
+def _apply_overrides(
+    modes: dict[str, ConfirmPolicy], overrides_path: str, retired: dict[str, str]
+) -> None:
+    """Apply the file's modes to the tools in `modes`; see `PolicyTable.from_specs`."""
+    overrides = _read_overrides(overrides_path)
+    invalid = sorted(
+        f"{name}: {mode!r}"
+        for name, mode in overrides.items()
+        if not (isinstance(mode, str) and (mode in _MODES or mode in _RETIRED_MODES))
+    )
+    if invalid:
+        raise CapabilityConfigError(
+            f"policy file {overrides_path} has invalid modes ({'; '.join(invalid)}); "
+            f"valid modes: {', '.join(sorted(_MODES))}"
+        )
+    unknown = sorted(name for name in overrides if name not in modes)
+    if unknown:
+        logger.warning(
+            "Policy file %s names unknown tools, ignored: %s",
+            overrides_path,
+            ", ".join(unknown),
+        )
+    for name, mode in overrides.items():
+        if name in modes:
+            # The file's mode replaces the spec's, so only a retired one in the file is noted.
+            retired.pop(name, None)
+            modes[name] = _current(name, str(mode), retired)
 
 
 def _read_overrides(path: str) -> dict[str, object]:

@@ -3,8 +3,8 @@
 Alarms and timers share one `AlarmRecords` store and one `AlarmScheduler`, the only writer of
 occurrence transitions, so each capability here reads the store and asks the scheduler to change
 it. The model passes the user's words for a time ("7am", "tomorrow"); `parse_alarm_time` reads
-them in the user's zone (`MIST_TIMEZONE`) at the call, as the fast path does, so both paths arm
-the same instant. Without a zone no alarm can be placed in time: alarms, timers and the clock are
+them in the user's zone (`MIST_TIMEZONE`) at the call, so the instant armed is the one the
+user's clock names. Without a zone no alarm can be placed in time: alarms, timers and the clock are
 then `unavailable` with the reason, and no scheduler is built.
 
 `active()` and `turn_context()` are synchronous, while the store is not, so `RingingTracker`
@@ -39,21 +39,12 @@ from ..config import AlarmSettings
 from ..contracts import (
     Capability,
     CapabilityStatus,
-    FastIntent,
     InvocationContext,
-    RoutingHints,
     ToolOutcome,
     ToolSpec,
 )
 from ..replies import is_brief_sentence, ok_summary, render_read
 from ..schema import quote_names
-from .intents import (
-    SNOOZE_MINUTES_MAX,
-    match_alarms,
-    match_clock_intent,
-    match_ringing_phrase,
-    match_timers,
-)
 from .notifier import AlarmNotifier, alarm_state_payload
 from .records import (
     MAX_DURATION_S,
@@ -95,6 +86,9 @@ RING_ON_ALLOWANCE_TOKENS = 100
 
 HERE = "here"
 """The `ring_on` name for the endpoint the call came from."""
+
+SNOOZE_MINUTES_MAX = 60
+"""The longest snooze `alarms.ringing` or a client's `alarm_action` may ask for, in minutes."""
 
 # The allowance in characters of the JSON-encoded description, at 3 characters a token: fewer
 # than the 3.6 `ApproximateTokenCounter` assumes, so a denser counter still fits.
@@ -580,14 +574,12 @@ class _ScheduledCapability(Capability):
             ringing: The tracker the scheduler notifies; required with a scheduler.
             endpoints: The ring endpoints by name (`RingRouter.endpoints`), read at each call
                 so one added later is known.
-            snooze_minutes: The configured snooze, for a snooze phrase that names none.
-            turn_endpoint: The endpoint a spoken stop or snooze is recorded from when
-                `endpoint_of` gives none for its session. The `on_active_utterance` hook
-                carries no context, so the host's turn endpoint is passed here.
+            snooze_minutes: The configured snooze, for a snooze call that names none.
+            turn_endpoint: The endpoint `here` in `ring_on` names when the call's context and
+                `endpoint_of` give none.
             endpoint_of: The endpoint a live session is bound to, or None for one that is not
-                connected; the host's own `endpoint_of`, so a stop spoken to a room device is
-                recorded from that device. None records every spoken action from
-                `turn_endpoint`.
+                connected; the host's own `endpoint_of`, so `here` from a room device names
+                that device. None leaves such a call on `turn_endpoint`.
 
         Raises:
             ValueError: A scheduler is passed without a zone, a zone without a scheduler, or a
@@ -609,10 +601,6 @@ class _ScheduledCapability(Capability):
         self._snooze_minutes = snooze_minutes
         self._turn_endpoint = turn_endpoint
         self._endpoint_of = endpoint_of
-
-    def routing_hints(self) -> RoutingHints:
-        """Return no keywords beyond the router's floor for this capability."""
-        return RoutingHints(keywords=())
 
     async def start(self) -> None:
         """Migrate the store, load what rings now, and start the shared scheduler.
@@ -695,35 +683,6 @@ class _ScheduledCapability(Capability):
             return schema
         ring_on = {**properties["ring_on"], "description": description}
         return {**schema, "properties": {**properties, "ring_on": ring_on}}
-
-    async def on_active_utterance(self, utterance: str, session_id: str) -> ToolOutcome | None:
-        """Stop or snooze what rings on a stop or snooze phrase; None for anything else.
-
-        A phrase that names the other kind ("stop the timer" to alarms) is left to that
-        capability while one of its items rings, so each stops its own. The action is recorded
-        from the session's endpoint, else from the turn endpoint.
-
-        Raises:
-            CapabilityStoreError: The store cannot be read or written.
-        """
-        if self._ringing is None or not self.active():
-            return None
-        phrase = match_ringing_phrase(utterance)
-        if phrase is None:
-            return None
-        if (
-            phrase.kind is not None
-            and phrase.kind != self._kind
-            and self._ringing.ringing(phrase.kind)
-        ):
-            return None
-        endpoint = self._endpoint_of(session_id) if self._endpoint_of is not None else None
-        return await self._ring_action(
-            phrase.action,
-            phrase.minutes,
-            source="fastpath",
-            endpoint=endpoint if endpoint is not None else self._turn_endpoint,
-        )
 
     async def invoke(self, tool: str, args: BaseModel, ctx: InvocationContext) -> ToolOutcome:
         """Run a call, or answer `unavailable` with the zone reason when there is no zone.
@@ -922,18 +881,6 @@ class AlarmsCapability(_ScheduledCapability):
     def tools(self) -> Sequence[ToolSpec]:
         """Return `alarms.set`, `alarms.list`, `alarms.cancel` and `alarms.ringing`."""
         return self._tools
-
-    def match_intent(self, text: str) -> FastIntent | None:
-        """Match the alarm rows, the time checked in the user's zone at the clock's now.
-
-        The saved-tag rows read `AlarmRecords.tag_labels`, which the store holds in memory, so
-        this stays synchronous.
-        """
-        if self._zone.tz is None:
-            return None
-        return match_alarms(
-            text, self._clock.now(), self._zone.tz, self._records.tag_labels(self._kind)
-        )
 
     def escalate(self, tool: str, args: BaseModel) -> bool:
         """Confirm cancelling every alarm, whatever the policy."""
@@ -1181,15 +1128,6 @@ class TimersCapability(_ScheduledCapability):
         """Return `timers.start`, `timers.list`, `timers.cancel` and `timers.stop`."""
         return self._tools
 
-    def match_intent(self, text: str) -> FastIntent | None:
-        """Match the timer rows; none while there is no zone, as no timer can run.
-
-        The saved-tag rows read `AlarmRecords.tag_labels`, held in memory, as alarms do.
-        """
-        if self._scheduler is None:
-            return None
-        return match_timers(text, self._records.tag_labels(self._kind))
-
     def escalate(self, tool: str, args: BaseModel) -> bool:
         """Confirm cancelling every timer, whatever the policy."""
         return tool == TIMERS_CANCEL and isinstance(args, TimerCancelArgs) and args.all
@@ -1335,10 +1273,6 @@ class ClockCapability(Capability):
         """Return `clock.now`."""
         return self._tools
 
-    def routing_hints(self) -> RoutingHints:
-        """Return no keywords beyond the router's clock floor."""
-        return RoutingHints(keywords=())
-
     async def start(self) -> None:
         """Nothing to start."""
 
@@ -1351,12 +1285,6 @@ class ClockCapability(Capability):
         if self._zone.tz is None:
             return CapabilityStatus(self.name, "unavailable", self._zone.reason, now)
         return CapabilityStatus(self.name, "available", None, now)
-
-    def match_intent(self, text: str) -> FastIntent | None:
-        """Match the clock rows; none while there is no zone."""
-        if self._zone.tz is None:
-            return None
-        return match_clock_intent(text)
 
     async def invoke(self, tool: str, args: BaseModel, ctx: InvocationContext) -> ToolOutcome:
         """Read `ctx.now` in the user's zone.

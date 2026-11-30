@@ -19,10 +19,8 @@ from backend.capabilities.action_log import (
 )
 from backend.capabilities.contracts import InvocationContext
 from backend.capabilities.db import CapabilitiesDb
-from backend.capabilities.decoder import ActionDecoder
 from backend.capabilities.host import CapabilityHost, HostSettings
 from backend.capabilities.policy import PolicyTable
-from backend.capabilities.router import RouterConfig, ToolRouter
 from backend.capabilities.secrets import SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
 from backend.errors import CapabilityStoreError
@@ -107,15 +105,10 @@ def _unwritable_path(tmp_path) -> str:
 
 def _host(action_log: ActionLog, capability: FakeCapability) -> CapabilityHost:
     counter = ApproximateTokenCounter()
-    router = ToolRouter(
-        [capability], RouterConfig(token_budget=1200, reserved_tokens=100), counter, None
-    )
     return CapabilityHost(
         [capability],
-        router=router,
         counter=counter,
         policy=PolicyTable.from_specs(capability.tools(), None),
-        decoder=ActionDecoder(),
         secrets=SecretRegistry(),
         action_log=action_log,
         event_sink=RecordingEventSink(),

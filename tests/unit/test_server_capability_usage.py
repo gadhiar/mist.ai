@@ -21,11 +21,9 @@ from backend.capabilities.action_log import ActionLog, ActionLogEntry
 from backend.capabilities.alarms.capability import SchedulerAlarmControl
 from backend.capabilities.alarms.records import AlarmRecords
 from backend.capabilities.db import CapabilitiesDb
-from backend.capabilities.decoder import ActionDecoder
 from backend.capabilities.host import CapabilityHost, HostSettings
 from backend.capabilities.policy import PolicyTable
 from backend.capabilities.power import FixedPower
-from backend.capabilities.router import RouterConfig, ToolRouter
 from backend.capabilities.secrets import Secret, SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
 from backend.event_store import usage
@@ -83,9 +81,6 @@ class Rig:
         self.records = AlarmRecords(self.db)
         capability = FakeCapability("fake")
         counter = ApproximateTokenCounter()
-        router = ToolRouter(
-            [capability], RouterConfig(token_budget=1200, reserved_tokens=100), counter, None
-        )
         control = None
         if alarms:
             # Production migrates in `AlarmsCapability.start`; the rig is a started host.
@@ -101,10 +96,8 @@ class Rig:
             )
         self.host = CapabilityHost(
             [capability],
-            router=router,
             counter=counter,
             policy=PolicyTable.from_specs(capability.tools(), None),
-            decoder=ActionDecoder(),
             secrets=registry,
             action_log=self.log,
             event_sink=RecordingEventSink(),

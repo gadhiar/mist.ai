@@ -66,7 +66,6 @@ from backend.capabilities.contracts import (
     Capability,
     CapabilityStatus,
     InvocationContext,
-    RoutingHints,
     ToolOutcome,
     ToolSpec,
 )
@@ -521,9 +520,6 @@ class DistractorCapability(Capability):
     def tools(self) -> Sequence[ToolSpec]:
         return self._specs
 
-    def routing_hints(self) -> RoutingHints:
-        return RoutingHints(keywords=())
-
     async def start(self) -> None:
         return None
 
@@ -846,10 +842,8 @@ async def build_world(*, discovery: bool = False) -> World:
     specs = {spec.name: spec for capability in capabilities for spec in capability.tools()}
     host = CapabilityHost(
         capabilities,
-        router=None,
         counter=COUNTER,
         policy=PolicyTable.from_specs(list(specs.values()), None),
-        decoder=None,
         secrets=SecretRegistry(),
         action_log=ActionLog(db),
         event_sink=_Sink(),

@@ -16,17 +16,11 @@ from backend import errors
 from backend.capabilities.clock import SystemClock
 from backend.capabilities.contracts import (
     SCREEN_VIEWS,
-    ActionDecode,
     ActionRecord,
-    ActionResult,
     Capability,
     CapabilityStatus,
     DecisionResult,
-    DecodeReply,
-    FastIntent,
     InvocationContext,
-    PreTurnResolution,
-    RoutingHints,
     ToolCallResult,
     ToolOutcome,
     ToolSpec,
@@ -38,7 +32,6 @@ from tests.unit.capabilities.fakes import (
     FakeCapability,
     FakeClock,
     RecordingEventSink,
-    ScriptedDecode,
     make_tool_spec,
 )
 
@@ -62,9 +55,6 @@ class _BareCapability(Capability):
 
     def tools(self) -> Sequence[ToolSpec]:
         return ()
-
-    def routing_hints(self) -> RoutingHints:
-        return RoutingHints(keywords=("bare",))
 
     async def start(self) -> None:
         return None
@@ -97,14 +87,7 @@ class TestDataclasses:
                 CapabilityStatus(name="x", state="degraded", reason="r", checked_at=DEFAULT_START),
                 id="capability-status",
             ),
-            pytest.param(RoutingHints(keywords=("a",)), id="routing-hints"),
             pytest.param(_context(), id="invocation-context"),
-            pytest.param(FastIntent(tool="x.do", args={}), id="fast-intent"),
-            pytest.param(
-                ActionDecode(messages=(), response_schema={}, max_tokens=256, temperature=0.0),
-                id="action-decode",
-            ),
-            pytest.param(DecodeReply(content="{}", finish_reason="stop"), id="decode-reply"),
             pytest.param(make_tool_spec("x.do"), id="tool-spec"),
         ],
     )
@@ -114,29 +97,6 @@ class TestDataclasses:
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(instance, field_name, None)
         assert not hasattr(instance, "__dict__")
-
-    def test_routing_hints_exemplars_default_to_empty(self):
-        assert RoutingHints(keywords=("lamp",)).exemplars == ()
-
-    def test_action_result_and_resolution_carry_records(self):
-        record = ActionRecord(
-            tool_call_id="c1",
-            tool="x.do",
-            capability="x",
-            risk="read",
-            args_summary="x",
-            outcome=ToolOutcome(status="ok", summary="done"),
-            duration_ms=3,
-        )
-
-        result = ActionResult(
-            records=(record,), also_reply=False, reply="done", block="", notices=(), events=()
-        )
-        resolution = PreTurnResolution(
-            handled=True, reply="done", remainder=None, records=(record,), events=()
-        )
-
-        assert result.records == resolution.records == (record,)
 
 
 class TestToolOutcomeJson:
@@ -184,13 +144,10 @@ class TestCapabilityBase:
         capability = _BareCapability()
         schema: dict[str, object] = {"type": "object"}
 
-        assert capability.dynamic_keywords() == ()
         assert capability.refine_allowance_tokens == 0
         assert capability.refine_schema("bare.do", schema) is schema
-        assert capability.match_intent("turn off the lights") is None
         assert capability.escalate("bare.do", EmptyArgs()) is False
         assert capability.active() is False
-        assert await capability.on_active_utterance("stop", "s1") is None
         assert capability.provider_tools() == ()
 
 
@@ -374,30 +331,7 @@ class TestRecordingEventSink:
         assert len(sink.payloads) == 2
 
 
-class TestScriptedDecode:
-    @pytest.mark.asyncio
-    async def test_returns_queued_replies_and_records_requests(self):
-        first = DecodeReply(content='{"calls":[],"also_reply":true}', finish_reason="stop")
-        decode = ScriptedDecode(first, errors.ActionDecodeError("bad json"))
-        request = ActionDecode(messages=(), response_schema={}, max_tokens=256, temperature=0.0)
-
-        reply = await decode(request)
-        with pytest.raises(errors.ActionDecodeError):
-            await decode(request)
-
-        assert reply is first
-        assert decode.requests == [request, request]
-
-
 class TestFakeCapability:
-    def test_match_intent_answers_from_its_script(self):
-        intent = FastIntent(tool="fake.do", args={})
-        capability = FakeCapability(intents={"do it now": intent})
-
-        assert capability.match_intent("do it now") is intent
-        assert capability.match_intent("something else") is None
-        assert capability.intent_queries == ["do it now", "something else"]
-
     @pytest.mark.asyncio
     async def test_invoke_records_the_call_and_returns_scripted_outcomes(self):
         capability = FakeCapability()

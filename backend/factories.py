@@ -39,11 +39,11 @@ from backend.capabilities.alarms.capability import (
 from backend.capabilities.alarms.records import AlarmRecords
 from backend.capabilities.alarms.ringing import DesktopSink, RingRouter, RingSink
 from backend.capabilities.alarms.scheduler import AlarmScheduler
+from backend.capabilities.catalog import Embedder
 from backend.capabilities.clock import Clock
 from backend.capabilities.config import CapabilitiesConfig
 from backend.capabilities.contracts import Capability, CapabilityStatus
 from backend.capabilities.db import CapabilitiesDb
-from backend.capabilities.decoder import DECODE_INSTRUCTIONS, ActionDecoder
 from backend.capabilities.events import EventSink
 from backend.capabilities.home_registry import HomeRegistry
 from backend.capabilities.host import CapabilityHost, HostSettings
@@ -65,7 +65,6 @@ from backend.capabilities.music.token_store import SpotifyTokenStore
 from backend.capabilities.policy import PolicyTable
 from backend.capabilities.power import PowerState, TierProviders
 from backend.capabilities.replies import ReplyRegister
-from backend.capabilities.router import Embedder, RouterConfig, ToolRouter
 from backend.capabilities.secrets import Secret, SecretRegistry, SecretSource
 from backend.errors import CapabilityConfigError, CapabilityUnavailableError, SecretMissingError
 from backend.interfaces import (
@@ -1663,25 +1662,24 @@ def build_capability_host(
         secret_source: Where the Home Assistant token is read from.
         secret_registry: Receives every secret value, for redaction.
         clock: The host's and every capability's clock.
-        embedder: For the router's embedding stage and the host's `find_tools` ranking; None
-            turns the stage off and ranks `find_tools` by word overlap alone.
-        token_counter: Counts catalog tokens for the router, the host's tool surface and the
-            lights enum check.
+        embedder: For the host's `find_tools` ranking; None ranks `find_tools` by word
+            overlap alone.
+        token_counter: Counts catalog tokens for the host's tool surface and the lights
+            target description.
         transport_factory: Builds a Home Assistant MCP transport from the URL and token; None
             uses the MCP SDK transport, imported here so a missing `mcp` package costs only
             lights.
         power: The level each record and broadcast carries.
-        tiers: Whose `interaction` provider gates the action decode.
+        tiers: Whose `interaction` provider `decode_available` reports.
         register: The address form of each session's first templated reply.
         desktop_present: Whether a client is connected, for the desktop ring endpoint.
         ring_sinks: Gives the other ring endpoints, one per room device, rung after the desktop
             and listed by name for `ring_on`. The router reads it at each call, so a device
             registered or revoked while the backend runs becomes, or stops being, an endpoint
             with no restart. None rings the desktop only.
-        endpoint_of: The endpoint a live session is bound to, for the host's calls and for a
-            stop or snooze spoken to alarms or timers. None leaves every spoken stop or snooze,
-            and every call whose context names no endpoint, on the default turn endpoint,
-            `desktop`.
+        endpoint_of: The endpoint a live session is bound to, for the host's calls and for
+            `here` in an alarm or timer's `ring_on`. None leaves every call whose context names
+            no endpoint on the default turn endpoint, `desktop`.
         area_of: A room device's area, for an untargeted lights power or adjust call from that
             device; None leaves such a call on `MIST_LIGHTS_DEFAULT_TARGET`.
 
@@ -1692,24 +1690,6 @@ def build_capability_host(
     if reason is not None:
         logger.info("No capability host built: %s", reason)
         return CapabilityBuild(host=None, disabled_reason=reason)
-
-    threshold = config.router.embedding_threshold
-    if threshold is not None and embedder is None:
-        logger.warning(
-            "MIST_CAPABILITY_ROUTER_EMBEDDING_THRESHOLD is set but no embedder is available; "
-            "the router's embedding stage stays off"
-        )
-        threshold = None
-    try:
-        router_config = RouterConfig(
-            token_budget=config.tool_token_budget,
-            reserved_tokens=token_counter.count(DECODE_INSTRUCTIONS),
-            sticky_turns=config.router.sticky_turns,
-            embedding_threshold=threshold,
-        )
-    except CapabilityConfigError as exc:
-        logger.error("No capability host built: %s", exc)
-        return CapabilityBuild(host=None, disabled_reason=f"capability config invalid: {exc}")
 
     names = set(config.capabilities)
     db = CapabilitiesDb(config.db_path)
@@ -1812,10 +1792,8 @@ def build_capability_host(
         policy = PolicyTable.from_specs(specs, None)
     host = CapabilityHost(
         capabilities,
-        router=ToolRouter(capabilities, router_config, token_counter, embedder),
         counter=token_counter,
         policy=policy,
-        decoder=ActionDecoder(),
         secrets=secret_registry,
         action_log=ActionLog(db),
         event_sink=event_sink,

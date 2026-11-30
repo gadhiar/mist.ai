@@ -1,18 +1,17 @@
-"""Cross-turn confirmation: the proposal store and the yes-or-no matcher.
+"""Cross-turn confirmation: the proposal store and the `confirmation.decide` tool.
 
 A turn cannot wait for the user's "yes": a session's `TurnController` runs one turn at a time,
 and a typed utterance, or a spoken one addressed to her, that arrives meanwhile cuts that turn
 as `new_input` rather than reaching it (`backend/realtime/turn.py`: `_on_text`, and
 `_ended_step`, where unnamed speech closes silently and cuts nothing). So a call that needs
-confirmation is stored as a proposal, the turn ends, and a later utterance or an
-`action_decision` message resolves it. A spoken "yes" and a button press can race on the main
-loop, so `ProposalStore.pop` is synchronous: whichever runs first takes the proposal, and the
-other finds nothing to run.
+confirmation is stored as a proposal, the turn ends, and a later turn's tool call or an
+`action_decision` message resolves it. The two can race on the main loop, so
+`ProposalStore.pop` is synchronous: whichever runs first takes the proposal, and the other
+finds nothing to run.
 
-On the native tool-call path the model answers for the user: `ConfirmationCapability` offers
-`confirmation.decide`, and its turn context shows the waiting question in ACTIVE NOW. The host
-resolves that call over the same store, so a spoken yes, a button press and the tool call
-still take a proposal at most once between them.
+The model answers for the user: `ConfirmationCapability` offers `confirmation.decide`, and its
+turn context shows the waiting question in ACTIVE NOW. The host resolves that call over the
+same store, so a button press and the tool call take a proposal at most once between them.
 """
 
 from __future__ import annotations
@@ -36,46 +35,17 @@ from .contracts import (
     CapabilityStatus,
     InvocationContext,
     RiskClass,
-    RoutingHints,
     ToolOutcome,
     ToolSpec,
 )
 
 logger = logging.getLogger(__name__)
 
-Decision = Literal["approve", "reject"]
 _Fate = Literal["resolved", "superseded", "expired"]
 
 # How many finished proposal ids the store remembers, so a late `pop` of a resolved id answers
 # None rather than "unknown". An older id is forgotten and then reads as unknown.
 _FINISHED_MEMORY = 1024
-
-_APPROVE = frozenset(
-    {
-        "yes",
-        "yeah",
-        "yep",
-        "sure",
-        "ok",
-        "okay",
-        "confirm",
-        "do it",
-        "go ahead",
-        "please do",
-        # `normalize_utterance` strips a leading "please", so the listed approval "please do"
-        # reaches the matcher as "do". Accepting the residue keeps that phrase approving.
-        "do",
-    }
-)
-_REJECT = frozenset({"no", "nope", "cancel", "stop", "dont", "never mind"})
-_FILLERS = frozenset({"please", "thanks", "thank you", "it", "that", "now"})
-_HEDGES = frozenset(
-    {"but", "wait", "actually", "instead", "only", "except", "not", "hold on"} | _REJECT
-)
-_CONNECTIVES = frozenset({"and", "then", "also"})
-# Every listed phrase has two words, so taking a two-word phrase before a single word is
-# longest-first.
-_PHRASES = frozenset(phrase for phrase in _APPROVE | _REJECT | _FILLERS | _HEDGES if " " in phrase)
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,65 +84,6 @@ class Proposal:
     calls: tuple[ProposedCall, ...]
     summary: str
     expires_at: datetime
-
-
-class DecisionMatcher:
-    """Reads a yes or a no to a live proposal from `normalize_utterance` output.
-
-    It is deliberately narrow. A proposal runs only on an explicit yes, so anything mixed or
-    hedged ("okay, never mind", "yeah but only the lamp") is not a decision; the design has
-    such an utterance supersede the proposal rather than run it.
-    """
-
-    def match(self, normalized: str) -> tuple[Decision, str | None] | None:
-        """Classify `normalized` as an approval, a rejection or neither.
-
-        The text is split left to right into tokens, a listed two-word phrase ("do it", "never
-        mind") counting as one. It approves when every token is an approve word or a filler
-        and one is an approve word, or when the first token is an approve word, the second is
-        "and", "then" or "also", and the rest holds no hedge or negation word. It rejects when
-        every token is a reject word or a filler and one is a reject word.
-
-        Args:
-            normalized: The output of `normalize_utterance`.
-
-        Returns:
-            `(decision, remainder)`, where the remainder is the text after a leading approval
-            and its connective ("yes, and dim them" gives `"dim them"`), or None when nothing
-            follows the connective or there is no connective; or None when the text is not a
-            decision.
-        """
-        tokens = _tokenise(normalized)
-        if not tokens:
-            return None
-        if _all_of(tokens, _APPROVE):
-            return ("approve", None)
-        if _all_of(tokens, _REJECT):
-            return ("reject", None)
-        if len(tokens) >= 2 and tokens[0] in _APPROVE and tokens[1] in _CONNECTIVES:
-            rest = tokens[2:]
-            if not any(token in _HEDGES for token in rest):
-                return ("approve", " ".join(rest) or None)
-        return None
-
-
-def _tokenise(text: str) -> list[str]:
-    words = text.split()
-    tokens: list[str] = []
-    index = 0
-    while index < len(words):
-        pair = " ".join(words[index : index + 2])
-        if pair in _PHRASES:
-            tokens.append(pair)
-            index += 2
-        else:
-            tokens.append(words[index])
-            index += 1
-    return tokens
-
-
-def _all_of(tokens: list[str], words: frozenset[str]) -> bool:
-    return all(t in words or t in _FILLERS for t in tokens) and any(t in words for t in tokens)
 
 
 class ProposalStore:
@@ -257,7 +168,7 @@ class ProposalStore:
         Args:
             session_id: The caller's session; another session's proposal is never returned.
             proposal_id: The proposal the caller means, or None for whatever is live (a
-                spoken decision names no id).
+                `confirmation.decide` call names no id).
 
         Returns:
             The proposal, now removed; or None when nothing is live, when the id was already
@@ -417,10 +328,6 @@ class ConfirmationCapability(Capability):
     def tools(self) -> Sequence[ToolSpec]:
         """Return `confirmation.decide`, pinned so the catalog always offers it."""
         return (self._spec,)
-
-    def routing_hints(self) -> RoutingHints:
-        """Return no keywords: the old router path resolves a yes or no before it routes."""
-        return RoutingHints(keywords=())
 
     async def start(self) -> None:
         """Hold nothing to start; the proposal store belongs to the caller."""

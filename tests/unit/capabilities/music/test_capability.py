@@ -15,9 +15,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from backend.capabilities.config import load_capabilities_config
-from backend.capabilities.contracts import FastIntent, InvocationContext, ToolOutcome
-from backend.capabilities.decoder import DECODE_INSTRUCTIONS
+from backend.capabilities.contracts import InvocationContext, ToolOutcome
 from backend.capabilities.music.capability import (
     CONTROL,
     NOW_PLAYING,
@@ -40,11 +38,10 @@ from backend.capabilities.music.token_store import (
 )
 from backend.capabilities.policy import PolicyTable
 from backend.capabilities.replies import is_brief_sentence
-from backend.capabilities.router import RouterConfig, ToolRouter, count_catalog_tokens
-from backend.capabilities.schema import to_args_schema, to_catalog_line, to_function_schema
+from backend.capabilities.schema import to_function_schema
 from backend.capabilities.secrets import Secret, SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
-from tests.unit.capabilities.fakes import DEFAULT_START, FakeClock
+from tests.unit.capabilities.fakes import DEFAULT_START, FakeClock, undescribed_parameters
 
 COUNTER = ApproximateTokenCounter()
 CLIENT_ID = "fake-client-id-0001"
@@ -217,10 +214,6 @@ async def _invoke(capability: MusicCapability, tool: str, **args: object) -> Too
     return await capability.invoke(tool, validated, _ctx())
 
 
-def _lines(capability: MusicCapability) -> list[str]:
-    return [to_catalog_line(spec, to_args_schema(spec)) for spec in capability.tools()]
-
-
 def _search_params(spotify: FakeSpotify) -> dict[str, str]:
     (request,) = (r for r in spotify.requests if r.url.path.endswith("/search"))
     return dict(request.url.params)
@@ -266,24 +259,24 @@ class TestTools:
 
     def test_arguments_schemas_follow_the_contract(self, tmp_path: Path) -> None:
         capability = _rig(tmp_path).capability
-        play = to_args_schema(_spec(capability, PLAY))
+        play = undescribed_parameters(_spec(capability, PLAY))
         assert play["properties"] == {
             "query": {"type": "string"},
             "kind": {"type": "string", "enum": ["album", "artist", "playlist", "track"]},
             "device": {"type": "string"},
         }
         assert "required" not in play or play["required"] == []
-        control = to_args_schema(_spec(capability, CONTROL))
+        control = undescribed_parameters(_spec(capability, CONTROL))
         assert control["properties"] == {
             "action": {"type": "string", "enum": ["next", "pause", "previous", "resume"]}
         }
         assert control["required"] == ["action"]
-        volume = to_args_schema(_spec(capability, VOLUME))
+        volume = undescribed_parameters(_spec(capability, VOLUME))
         assert volume["properties"] == {
             "level_pct": {"type": "integer", "minimum": 0, "maximum": 100},
             "change": {"type": "string", "enum": ["down", "up"]},
         }
-        assert to_args_schema(_spec(capability, NOW_PLAYING))["properties"] == {}
+        assert undescribed_parameters(_spec(capability, NOW_PLAYING))["properties"] == {}
 
     @pytest.mark.parametrize(
         ("tool", "expected"),
@@ -380,29 +373,9 @@ class TestTools:
     def test_no_is_explicit_hook_exists(self) -> None:
         assert not hasattr(MusicCapability, "is_explicit")
 
-    def test_match_intent_uses_the_music_grammar(self, tmp_path: Path) -> None:
-        capability = _rig(tmp_path).capability
-        assert capability.match_intent("pause") == FastIntent(
-            tool=CONTROL, args={"action": "pause"}
-        )
-        assert capability.match_intent("play some jazz and tell me about coltrane") is None
-
-    def test_catalog_fits_the_per_capability_budget_at_default_config(self, tmp_path: Path) -> None:
-        capability = _rig(tmp_path).capability
-        config = load_capabilities_config({})
-        router_config = RouterConfig(
-            token_budget=config.tool_token_budget,
-            reserved_tokens=COUNTER.count(DECODE_INSTRUCTIONS),
-        )
-        # Registration refuses a capability whose worst case exceeds the budget.
-        router = ToolRouter([capability], router_config, COUNTER, None)
-        worst = count_catalog_tokens(_lines(capability), COUNTER)
-        worst += capability.refine_allowance_tokens
-        assert worst <= router.per_capability_budget()
-
-    def test_arguments_schemas_are_byte_stable(self, tmp_path: Path) -> None:
-        first = [json.dumps(to_args_schema(s)) for s in _rig(tmp_path).capability.tools()]
-        second = [json.dumps(to_args_schema(s)) for s in _rig(tmp_path).capability.tools()]
+    def test_function_schemas_are_byte_stable(self, tmp_path: Path) -> None:
+        first = [json.dumps(to_function_schema(s)) for s in _rig(tmp_path).capability.tools()]
+        second = [json.dumps(to_function_schema(s)) for s in _rig(tmp_path).capability.tools()]
         assert first == second
 
 

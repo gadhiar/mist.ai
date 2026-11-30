@@ -19,20 +19,17 @@ from datetime import UTC, datetime, timedelta
 from pydantic import BaseModel, ConfigDict
 
 from backend.capabilities.contracts import (
-    ActionDecode,
     Capability,
     CapabilityState,
     CapabilityStatus,
     ConfirmPolicy,
-    DecodeReply,
-    FastIntent,
     InvocationContext,
     RiskClass,
-    RoutingHints,
     ToolOutcome,
     ToolSpec,
 )
 from backend.capabilities.power import ModelTier, PowerLevel
+from backend.capabilities.schema import to_function_schema
 from backend.llm.provider import StreamingLLMProvider
 
 DEFAULT_START = datetime(2026, 1, 5, 7, 0, tzinfo=UTC)
@@ -67,6 +64,34 @@ def make_tool_spec(
         default_policy=default_policy,
         summarize=summarize or (lambda args: name),
     )
+
+
+def strip_descriptions(node: object) -> object:
+    """Return `node` with every `description` keyword dropped, keys otherwise in order.
+
+    Under `properties` the keys are field names, not keywords, so a field named `description`
+    stays.
+    """
+    if isinstance(node, list):
+        return [strip_descriptions(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    return {
+        key: (
+            {name: strip_descriptions(prop) for name, prop in value.items()}
+            if key == "properties" and isinstance(value, dict)
+            else strip_descriptions(value)
+        )
+        for key, value in node.items()
+        if key != "description"
+    }
+
+
+def undescribed_parameters(spec: ToolSpec) -> dict[str, object]:
+    """The parameters of `spec`'s function schema with no description: its argument contract."""
+    parameters = strip_descriptions(to_function_schema(spec)["function"]["parameters"])  # type: ignore[index]
+    assert isinstance(parameters, dict)
+    return parameters
 
 
 class FakeClock:
@@ -242,44 +267,12 @@ class RecordingEventSink:
             return [p for p in self.payloads if p.get("type") == event_type]
 
 
-class ScriptedDecode:
-    """A `DecodeFn` that answers from a queue and records every request.
-
-    A queued exception is raised instead of returned. When `gate` is set, each call
-    waits on it first, which lets a test hold a decode open to exercise a timeout.
-    """
-
-    def __init__(
-        self, *replies: DecodeReply | BaseException, gate: asyncio.Event | None = None
-    ) -> None:
-        self._replies: deque[DecodeReply | BaseException] = deque(replies)
-        self.gate = gate
-        self.requests: list[ActionDecode] = []
-
-    def push(self, reply: DecodeReply | BaseException) -> None:
-        self._replies.append(reply)
-
-    async def __call__(self, decode: ActionDecode) -> DecodeReply:
-        self.requests.append(decode)
-        if self.gate is not None:
-            await self.gate.wait()
-        if not self._replies:
-            raise AssertionError(
-                f"ScriptedDecode has no reply left for request {len(self.requests)}"
-            )
-        reply = self._replies.popleft()
-        if isinstance(reply, BaseException):
-            raise reply
-        return reply
-
-
 class FakeCapability(Capability):
     """A minimal `Capability` whose every hook is scripted through attributes.
 
     `invoke` answers from `outcomes` in order, falling back to an ok outcome, and
-    records each call in `invocations`. `match_intent` looks the normalised text up
-    in `intents`. `start` raises `start_error` when set, after waiting on
-    `start_gate` when that is set.
+    records each call in `invocations`. `start` raises `start_error` when set, after
+    waiting on `start_gate` when that is set.
     """
 
     def __init__(
@@ -287,8 +280,6 @@ class FakeCapability(Capability):
         name: str = "fake",
         *,
         tools: Sequence[ToolSpec] | None = None,
-        keywords: Sequence[str] = (),
-        intents: Mapping[str, FastIntent] | None = None,
         description: str = "a fake capability",
     ) -> None:
         self.name = name
@@ -296,10 +287,6 @@ class FakeCapability(Capability):
         self.tool_specs: tuple[ToolSpec, ...] = (
             tuple(tools) if tools is not None else (make_tool_spec(f"{name}.do"),)
         )
-        self.hints = RoutingHints(keywords=tuple(keywords))
-        self.extra_keywords: tuple[str, ...] = ()
-        self.intents: dict[str, FastIntent] = dict(intents or {})
-        self.intent_queries: list[str] = []
         self.outcomes: deque[ToolOutcome | BaseException] = deque()
         self.invocations: list[tuple[str, BaseModel, InvocationContext]] = []
         self.invoke_gate: asyncio.Event | None = None
@@ -313,8 +300,6 @@ class FakeCapability(Capability):
         self.escalate_fn: Callable[[str, BaseModel], bool] | None = None
         self.refine_fn: Callable[[str, dict[str, object]], dict[str, object]] | None = None
         self.ringing = False
-        self.active_replies: dict[str, ToolOutcome] = {}
-        self.active_utterances: list[tuple[str, str]] = []
         self.provider_tool_names: tuple[str, ...] = ()
 
     def set_status(
@@ -330,12 +315,6 @@ class FakeCapability(Capability):
 
     def tools(self) -> Sequence[ToolSpec]:
         return self.tool_specs
-
-    def routing_hints(self) -> RoutingHints:
-        return self.hints
-
-    def dynamic_keywords(self) -> tuple[str, ...]:
-        return self.extra_keywords
 
     async def start(self) -> None:
         if self.start_gate is not None:
@@ -366,10 +345,6 @@ class FakeCapability(Capability):
             return schema
         return self.refine_fn(tool, schema)
 
-    def match_intent(self, text: str) -> FastIntent | None:
-        self.intent_queries.append(text)
-        return self.intents.get(text)
-
     def escalate(self, tool: str, args: BaseModel) -> bool:
         if self.escalate_fn is None:
             return False
@@ -377,10 +352,6 @@ class FakeCapability(Capability):
 
     def active(self) -> bool:
         return self.ringing
-
-    async def on_active_utterance(self, utterance: str, session_id: str) -> ToolOutcome | None:
-        self.active_utterances.append((utterance, session_id))
-        return self.active_replies.get(utterance)
 
     def provider_tools(self) -> tuple[str, ...]:
         return self.provider_tool_names

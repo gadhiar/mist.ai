@@ -33,14 +33,14 @@ import pytest_asyncio
 
 from backend import factories
 from backend.capabilities.config import load_capabilities_config
-from backend.capabilities.contracts import DecodeReply
 from backend.capabilities.host import CapabilityHost
 from backend.capabilities.music.token_store import SpotifyToken, SpotifyTokenStore
 from backend.capabilities.power import PowerLevel
-from backend.capabilities.replies import NoAddress
+from backend.capabilities.replies import NoAddress, reply_for
 from backend.capabilities.secrets import EnvSecretSource, Secret, SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
 from backend.factories import CapabilityBuild, build_capability_host
+from backend.llm.models import ToolCall
 from backend.llm.provider import StreamingLLMProvider
 from tests.unit.capabilities.fakes import (
     DEFAULT_START,
@@ -48,7 +48,6 @@ from tests.unit.capabilities.fakes import (
     FakePower,
     FakeTiers,
     RecordingEventSink,
-    ScriptedDecode,
 )
 from tests.unit.capabilities.mcp.fake_home_assistant import FakeHomeAssistant, connect_refused
 
@@ -58,7 +57,7 @@ HA_TOKEN = "ha-token-for-offline-tests"  # noqa: S105 - a fake token
 ZONE_NAME = "Test/Zone"
 ALLOWED_ORIGIN = "http://tauri.localhost"
 PROVIDER = cast(StreamingLLMProvider, object())
-"""Stands in for the interaction tier: the decode itself is a `ScriptedDecode`."""
+"""Stands in for the interaction tier; no test sends it a request."""
 
 ALL_CAPABILITIES = "alarms,timers,clock,lights,music"
 RING_TIMEOUT_S = 60.0
@@ -67,7 +66,6 @@ ALARM_AT = DEFAULT_START + timedelta(minutes=5)
 
 LIGHTS_REASON = "connection refused"
 MUSIC_REASON = "unreachable"
-ROUTED_LIGHTS_REQUEST = "it is too dark in the bedroom"
 """Routed to lights by the keyword "dark", and matched by no fast-path row."""
 
 SCHEDULER_SLEEP_TASK = "alarm-scheduler-sleep"
@@ -235,11 +233,18 @@ def _read_file(path: str) -> str:
     return Path(path).read_text(encoding="utf-8")
 
 
-def _decoded(*calls: tuple[str, dict[str, object]], also_reply: bool) -> DecodeReply:
-    content = json.dumps(
-        {"calls": [{"tool": tool, "args": args} for tool, args in calls], "also_reply": also_reply}
+def _lights_off() -> ToolCall:
+    return ToolCall(
+        id="lights-call", name="lights.power", arguments={"target": "bedroom", "on": False}
     )
-    return DecodeReply(content=content, finish_reason="stop")
+
+
+def _pause() -> ToolCall:
+    return ToolCall(id="music-call", name="music.control", arguments={"action": "pause"})
+
+
+def _timer(**arguments: object) -> ToolCall:
+    return ToolCall(id="timer-call", name="timers.start", arguments=dict(arguments))
 
 
 def _statuses(host: CapabilityHost) -> dict[str, tuple[str, str | None]]:
@@ -266,9 +271,14 @@ async def _seed_alarm(builder: _Builder) -> None:
     before = builder(capabilities="alarms")
     await before.host.start()
     await before.host.wait_started()
-    resolution = await before.host.pre_llm("seed", "seed-1", "set an alarm for 7:05")
-    assert resolution is not None and resolution.handled
-    assert [r.outcome.status for r in resolution.records] == ["ok"]
+    seeded = await before.host.call(
+        "seed",
+        "seed-1",
+        "set an alarm for 7:05",
+        ToolCall(id="seed-call", name="alarms.set", arguments={"time": "7:05 am"}),
+        call_index=0,
+    )
+    assert [r.outcome.status for r in seeded.records] == ["ok"]
     await before.host.stop()
     await before.build.close()
     builder.builds.remove(before.build)
@@ -330,36 +340,26 @@ class TestOfflineDegradation:
         await start
         await rig.host.wait_started()
         await _until(lambda: _statuses(rig.host)["lights"] == ("unavailable", LIGHTS_REASON))
-        lights = await rig.host.pre_llm("s1", "t1", "turn off the bedroom lights")
-        music = await rig.host.pre_llm("s1", "t2", "pause the music")
-        assert await rig.host.pre_llm("s1", "t3", ROUTED_LIGHTS_REQUEST) is None
-        decode = ScriptedDecode(
-            _decoded(("lights.power", {"target": "bedroom", "on": True}), also_reply=True)
+        lights = await rig.host.call(
+            "s1", "t1", "turn off the bedroom lights", _lights_off(), call_index=0
         )
-        plan = rig.host.plan_turn("s1", ROUTED_LIGHTS_REQUEST, [])
-        routed = await rig.host.run_actions("s1", "t3", ROUTED_LIGHTS_REQUEST, plan, decode)
+        music = await rig.host.call("s1", "t2", "pause the music", _pause(), call_index=0)
         status = (await rig.host.snapshot_events())[0]
         await _advance_to_ring(rig)
 
         assert start_done_in_one_turn
-        assert lights is not None and lights.handled
         assert [(r.tool, r.source, r.outcome.status) for r in lights.records] == [
-            ("lights.power", "fastpath", "unavailable")
-        ]
-        assert lights.reply == f"Lights is unavailable: {LIGHTS_REASON}."
-        assert music is not None and music.handled
-        assert [(r.tool, r.source, r.outcome.status) for r in music.records] == [
-            ("music.control", "fastpath", "unavailable")
-        ]
-        assert music.reply == f"Music is unavailable: {MUSIC_REASON}."
-        assert rig.spotify_requests, "the pause reached the Spotify transport"
-        assert rig.home_assistant.calls == []
-        assert plan.route.capabilities == ("lights",)
-        assert len(decode.requests) == 1
-        assert [(r.tool, r.source, r.outcome.status) for r in routed.records] == [
             ("lights.power", "model", "unavailable")
         ]
-        assert routed.notices == (f"(Lights is unavailable: {LIGHTS_REASON}.)",)
+        assert json.loads(lights.content)["reason"] == LIGHTS_REASON
+        assert reply_for(lights.records) == f"Lights is unavailable: {LIGHTS_REASON}."
+        assert [(r.tool, r.source, r.outcome.status) for r in music.records] == [
+            ("music.control", "model", "unavailable")
+        ]
+        assert json.loads(music.content)["reason"] == MUSIC_REASON
+        assert reply_for(music.records) == f"Music is unavailable: {MUSIC_REASON}."
+        assert rig.spotify_requests, "the pause reached the Spotify transport"
+        assert rig.home_assistant.calls == []
         reasons = {
             entry["name"]: (entry["state"], entry["reason"]) for entry in status["capabilities"]
         }
@@ -372,25 +372,18 @@ class TestOfflineDegradation:
         assert rig.clock.stalled == []
 
     @pytest.mark.asyncio
-    async def test_at_the_off_level_the_fast_path_runs_and_no_decode_is_requested(self, builder):
+    async def test_at_the_off_level_a_timer_runs_and_no_decode_is_available(self, builder):
         rig = builder(level="off", tiers=FakeTiers({}))
         await _started_offline(rig)
-        decode = ScriptedDecode()
 
-        timer = await rig.host.pre_llm("s1", "t1", "set a timer for 10 minutes")
-        assert await rig.host.pre_llm("s1", "t2", ROUTED_LIGHTS_REQUEST) is None
-        plan = rig.host.plan_turn("s1", ROUTED_LIGHTS_REQUEST, [])
-        routed = await rig.host.run_actions("s1", "t2", ROUTED_LIGHTS_REQUEST, plan, decode)
+        timer = await rig.host.call(
+            "s1", "t1", "set a timer for 10 minutes", _timer(minutes=10), call_index=0
+        )
 
-        assert timer is not None and timer.handled
         assert [(r.tool, r.source, r.outcome.status, r.power_level) for r in timer.records] == [
-            ("timers.start", "fastpath", "ok", "off")
+            ("timers.start", "model", "ok", "off")
         ]
         assert rig.host.decode_available() is False
-        assert plan.route.capabilities == ("lights",)
-        assert plan.decode is None
-        assert routed.records == ()
-        assert decode.requests == []
 
     @pytest.mark.asyncio
     async def test_a_ring_no_endpoint_acknowledges_ends_missed_unheard(self, builder):

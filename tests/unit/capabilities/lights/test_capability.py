@@ -1,4 +1,4 @@
-"""Tests for `LightsCapability`: its tools, schema refinement, fast path and outcomes."""
+"""Tests for `LightsCapability`: its tools, schema refinement and outcomes."""
 
 from __future__ import annotations
 
@@ -10,11 +10,8 @@ from collections.abc import Callable
 import pytest
 from pydantic import ValidationError
 
-from backend.capabilities.config import load_capabilities_config
 from backend.capabilities.contracts import CapabilityStatus, InvocationContext, ToolOutcome
-from backend.capabilities.decoder import DECODE_INSTRUCTIONS
 from backend.capabilities.home_registry import HomeEntity, HomeRegistry
-from backend.capabilities.intents import normalize_utterance
 from backend.capabilities.lights.capability import (
     KNOWN_TARGETS_NAMED,
     LightAdjustment,
@@ -35,20 +32,19 @@ from backend.capabilities.lights.home_assistant import (
 from backend.capabilities.mcp.connection import BackoffPolicy, McpConnection
 from backend.capabilities.policy import PolicyTable
 from backend.capabilities.replies import is_brief_sentence, ok_summary, render_read
-from backend.capabilities.router import RouterConfig, ToolRouter, count_catalog_tokens
-from backend.capabilities.schema import (
-    quote_names,
-    to_args_schema,
-    to_catalog_line,
-    to_function_schema,
-)
+from backend.capabilities.schema import quote_names, to_function_schema
 from backend.chat.context_budget import ApproximateTokenCounter
 from backend.errors import (
     CapabilityInvocationError,
     CapabilityUnavailableError,
     McpTransportError,
 )
-from tests.unit.capabilities.fakes import DEFAULT_START, FakeClock
+from tests.unit.capabilities.fakes import (
+    DEFAULT_START,
+    FakeClock,
+    strip_descriptions,
+    undescribed_parameters,
+)
 from tests.unit.capabilities.mcp.fake_home_assistant import (
     DEFAULT_LIVE_CONTEXT,
     LIVE_CONTEXT,
@@ -62,7 +58,6 @@ COUNTER = ApproximateTokenCounter()
 POWER, ADJUST, STATUS = "lights.power", "lights.adjust", "lights.status"
 TARGET_TOOLS = (POWER, ADJUST, STATUS)
 LISTING_TOOLS = (POWER, ADJUST)
-WAKE_WORDS = ("mist", "hey mist", "ok mist", "okay mist")
 MORE = re.compile(
     r", and (\d+) more; or 'all lights'\. Leave out for the room the user is speaking from\.$"
 )
@@ -186,17 +181,16 @@ async def _invoke(
     return await capability.invoke(tool, validated, _ctx(endpoint))
 
 
-def _lines(capability: LightsCapability, refine: bool) -> list[str]:
-    hook: Callable[[str, dict[str, object]], dict[str, object]] | None = (
-        capability.refine_schema if refine else None
-    )
-    return [to_catalog_line(spec, to_args_schema(spec, hook)) for spec in capability.tools()]
+def _served(capability: LightsCapability, tool: str) -> dict[str, object]:
+    """The refined parameters the main pass offers the model."""
+    schema = to_function_schema(_spec(capability, tool), capability.refine_schema)
+    return schema["function"]["parameters"]  # type: ignore[index,return-value]
 
 
 def _refined(capability: LightsCapability, tool: str) -> dict[str, object]:
-    # `to_args_schema` drops descriptions for the decode grammar, so the hook is applied to
-    # its output directly, as a function-schema builder that keeps descriptions would.
-    return capability.refine_schema(tool, to_args_schema(_spec(capability, tool)))
+    # The hook is applied to the undescribed parameters, so the target's description is the
+    # one the hook wrote and the token counts below are the capability's own measure.
+    return capability.refine_schema(tool, undescribed_parameters(_spec(capability, tool)))
 
 
 def _target(capability: LightsCapability, tool: str = POWER) -> dict[str, object]:
@@ -204,10 +198,10 @@ def _target(capability: LightsCapability, tool: str = POWER) -> dict[str, object
 
 
 def _added_tokens(capability: LightsCapability) -> int:
-    """The tokens refinement adds over every lights tool's arguments schema."""
+    """The tokens refinement adds over every lights tool's undescribed parameters."""
     return sum(
         COUNTER.count(json.dumps(_refined(capability, spec.name)))
-        - COUNTER.count(json.dumps(to_args_schema(spec)))
+        - COUNTER.count(json.dumps(undescribed_parameters(spec)))
         for spec in capability.tools()
     )
 
@@ -249,16 +243,6 @@ class TestTools:
             assert spec.ack
             assert len(spec.ack.split()) <= 5
             assert spec.view == "lights"
-
-    def test_static_catalog_lines(self):
-        assert _lines(_capability(), refine=False) == [
-            "lights.power(target?: str, on: true|false): Turn lights on or off.",
-            "lights.adjust(target?: str, brightness_pct?: int 0-100, color?: str, kelvin?: int"
-            " 1000-10000): Change the brightness, color or color temperature of lights.",
-            "lights.status(target?: str): Report which lights are on, to answer a question about"
-            " the lights. Never a step before changing a light; lights.power and lights.adjust"
-            " act directly.",
-        ]
 
     @pytest.mark.parametrize(
         ("tool", "expected"),
@@ -403,7 +387,7 @@ class TestRefinement:
     def test_the_status_target_lists_no_names(self):
         capability = _capability(StubProvider(_catalog("Kitchen", "Attic")))
 
-        assert _refined(capability, STATUS) == to_args_schema(_spec(capability, STATUS))
+        assert _refined(capability, STATUS) == undescribed_parameters(_spec(capability, STATUS))
         served = to_function_schema(_spec(capability, STATUS), capability.refine_schema)
         assert served["function"]["parameters"]["properties"]["target"]["description"] == (
             STATUS_TARGET
@@ -422,7 +406,7 @@ class TestRefinement:
         capability = _capability()
 
         for tool in TARGET_TOOLS:
-            static = to_args_schema(_spec(capability, tool))
+            static = undescribed_parameters(_spec(capability, tool))
             refined = _refined(capability, tool)
             refined_props = {k: v for k, v in refined["properties"].items() if k != "target"}
 
@@ -467,7 +451,7 @@ class TestRefinement:
         capability = _capability(StubProvider(EMPTY_CATALOG))
 
         for tool in TARGET_TOOLS:
-            assert _refined(capability, tool) == to_args_schema(_spec(capability, tool))
+            assert _refined(capability, tool) == undescribed_parameters(_spec(capability, tool))
 
     def test_refinement_follows_the_current_catalog(self):
         provider = StubProvider(_catalog("Kitchen"))
@@ -480,64 +464,32 @@ class TestRefinement:
         assert first == f'{LIST_HEAD}"Kitchen", "Kitchen Light"{LIST_TAIL}'
         assert second == f'{LIST_HEAD}"Study", "Study Light"{LIST_TAIL}'
 
-    def test_the_decode_grammar_still_sees_a_free_string(self):
+    def test_the_target_stays_a_free_string(self):
         capability = _capability()
 
-        assert _lines(capability, refine=True) == _lines(capability, refine=False)
+        for tool in TARGET_TOOLS:
+            served = strip_descriptions(_served(capability, tool))
+            assert served == undescribed_parameters(_spec(capability, tool))
 
-    def test_dynamic_keywords_are_the_catalog_targets(self):
-        capability = _capability()
-        assert capability.dynamic_keywords() == HOME.targets()
-        assert _capability(StubProvider(EMPTY_CATALOG)).dynamic_keywords() == ()
-
-    def test_worst_case_fits_the_per_capability_budget_at_default_config(self):
-        capability = _capability()
-        config = load_capabilities_config({})
-        router_config = RouterConfig(
-            token_budget=config.tool_token_budget,
-            reserved_tokens=COUNTER.count(DECODE_INSTRUCTIONS),
-        )
-        # Registration refuses a capability whose worst case exceeds the budget.
-        router = ToolRouter([capability], router_config, COUNTER, None)
-        static = count_catalog_tokens(_lines(capability, refine=False), COUNTER)
-        worst = static + capability.refine_allowance_tokens
-        assert worst <= router.per_capability_budget()
-
-    def test_arguments_schemas_are_byte_stable(self):
+    def test_function_schemas_are_byte_stable(self):
         capability = _capability()
         first = [
-            json.dumps(to_args_schema(spec, capability.refine_schema))
+            json.dumps(to_function_schema(spec, capability.refine_schema))
             for spec in capability.tools()
         ]
         second = [
-            json.dumps(to_args_schema(spec, capability.refine_schema))
+            json.dumps(to_function_schema(spec, capability.refine_schema))
             for spec in capability.tools()
         ]
         assert first == second
 
 
-class TestFastPath:
-    def test_match_intent_uses_the_providers_catalog(self):
-        capability = _capability()
-        text = normalize_utterance("Turn off the bedroom", WAKE_WORDS)
-        intent = capability.match_intent(text)
-        assert intent is not None
-        assert (intent.tool, dict(intent.args)) == (POWER, {"target": "bedroom", "on": False})
-        assert _capability(StubProvider(EMPTY_CATALOG)).match_intent(text) is None
-
-    def test_a_light_named_music_takes_turn_off_the_music(self):
-        capability = _capability(StubProvider(_catalog("Bedroom", names=("Music",))))
-        intent = capability.match_intent("turn off the music")
-        assert intent is not None
-        assert (intent.tool, dict(intent.args)) == (POWER, {"target": "music", "on": False})
-
+class TestUnknownTarget:
     @pytest.mark.asyncio
-    async def test_an_unknown_target_next_to_a_light_word_gives_invalid_args(self):
+    async def test_an_unknown_target_gives_invalid_args_naming_the_known_ones(self):
         provider = StubProvider()
         capability = _capability(provider)
-        intent = capability.match_intent("turn off the garage lights")
-        assert intent is not None
-        outcome = await _invoke(capability, intent.tool, **intent.args)
+        outcome = await _invoke(capability, POWER, target="garage", on=False)
         assert outcome.status == "invalid_args"
         for known in HOME.targets():
             assert known in outcome.summary
@@ -1039,7 +991,6 @@ class TestOverHomeAssistant:
             await clock.advance(600.0)
 
             assert '"Attic Lamp"' in _target(capability)["description"]
-            assert "Attic Lamp" in capability.dynamic_keywords()
         finally:
             await capability.stop()
 
@@ -1108,7 +1059,7 @@ class TestOverHomeAssistant:
         try:
             await self._wait(lambda: capability.status().state == "available")
             await clock.advance(1.0)
-            assert "Bedroom Lamp" in capability.dynamic_keywords()
+            assert '"Bedroom Lamp"' in _target(capability)["description"]
             server.call_script.append(tool_error("Unable to find a device named Bedroom Lamp"))
             outcome = await _invoke(capability, POWER, target="bedroom lamp", on=True)
             assert outcome.status == "error"
