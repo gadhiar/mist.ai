@@ -27,7 +27,12 @@ if str(_REPO_ROOT) not in sys.path:
 from backend.knowledge.config import Neo4jConfig, SidecarIndexConfig  # noqa: E402
 from backend.llm.models import ToolCall  # noqa: E402
 from backend.memory.fetcher import FetchOutcome  # noqa: E402
-from backend.memory.models import FetchTimings, MemoryResult, MemoryStage  # noqa: E402
+from backend.memory.models import (  # noqa: E402
+    FetchTimings,
+    MemoryRequest,
+    MemoryResult,
+    MemoryStage,
+)
 from backend.vault.sidecar_index import VaultSidecarIndex  # noqa: E402
 from scripts.eval_harness.naturalness import HarnessError, memory, runner  # noqa: E402
 from scripts.eval_harness.naturalness.readonly_graph import (  # noqa: E402
@@ -56,9 +61,9 @@ class FakeFetcher:
     """Records each request and returns an empty outcome, so the turn reaches the model."""
 
     def __init__(self) -> None:
-        self.requests: list[Any] = []
+        self.requests: list[MemoryRequest] = []
 
-    async def fetch_outcome(self, request: Any) -> FetchOutcome:
+    async def fetch_outcome(self, request: MemoryRequest) -> FetchOutcome:
         self.requests.append(request)
         b = request.budget_tokens or 0
         timings = FetchTimings()
