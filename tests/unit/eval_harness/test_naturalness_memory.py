@@ -26,6 +26,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 from backend.knowledge.config import Neo4jConfig, SidecarIndexConfig  # noqa: E402
 from backend.llm.models import ToolCall  # noqa: E402
+from backend.memory.fetcher import FetchOutcome  # noqa: E402
+from backend.memory.models import FetchTimings, MemoryResult, MemoryStage  # noqa: E402
 from backend.vault.sidecar_index import VaultSidecarIndex  # noqa: E402
 from scripts.eval_harness.naturalness import HarnessError, memory, runner  # noqa: E402
 from scripts.eval_harness.naturalness.readonly_graph import (  # noqa: E402
@@ -50,9 +52,52 @@ def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+class FakeFetcher:
+    """Records each request and returns an empty outcome, so the turn reaches the model."""
+
+    def __init__(self) -> None:
+        self.requests: list[Any] = []
+
+    async def fetch_outcome(self, request: Any) -> FetchOutcome:
+        self.requests.append(request)
+        b = request.budget_tokens or 0
+        timings = FetchTimings()
+        stage = MemoryStage(
+            ran=True,
+            skip_reason=None,
+            level=request.serving.level,
+            tier=request.serving.tier,
+            block_version=2,
+            budget_tokens=b,
+            tokens=0,
+            degraded_reason=None,
+            prefetch_reuse="none",
+            reranked=0,
+            suppressed=0,
+            narrative_suppressed=0,
+            timings=timings,
+            candidates=(),
+        )
+        return FetchOutcome(
+            result=MemoryResult(
+                items=(),
+                block_text=None,
+                tokens=0,
+                budget_tokens=b,
+                degraded=False,
+                degraded_reason=None,
+                timings=timings,
+                reranked=0,
+                suppressed=0,
+                narrative_suppressed=0,
+                stage=stage,
+            )
+        )
+
+
 class FakeReadPath:
     def __init__(self) -> None:
-        self.fetcher = object()
+        self.fetcher = FakeFetcher()
         self.closed = 0
 
     async def aclose(self) -> None:
@@ -122,8 +167,10 @@ class TestReadPath:
     ) -> None:
         builder = FakeBuilder()
         before = (_digest(vault["index"]), _digest(vault["events"]))
-        code, _ = _run(vault, *_stores(vault), builder=builder)
+        code, provider = _run(vault, *_stores(vault), builder=builder)
         assert code == 0
+        assert len(provider.calls) == 2  # each of S2's two turns got past the fetch
+        assert len(builder.read_path.fetcher.requests) == 2
         assert len(builder.calls) == 1
         config, kwargs = builder.calls[0]
         assert kwargs["graph_executor"] is None
@@ -148,7 +195,7 @@ class TestReadPath:
         assert builder.read_path.closed == 1
         assert (_digest(vault["index"]), _digest(vault["events"])) == before
         meta = _meta(vault)
-        assert meta["memory"] == "built, not attached"
+        assert meta["memory"] == "attached"
         assert meta["event_store"] == "copy, read path only"
         assert meta["profile"] == "on"
 
