@@ -1,0 +1,252 @@
+{"id": "v2h001", "text": "turn on the kitchen pendant", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_power", "on": true, "targets": ["kitchen pendant"]}]}
+{"id": "v2h002", "text": "thanks", "tier": "negative", "state": null, "history": [{"user": "what time is it", "assistant": "It's just after 2 pm."}], "voice": false, "expect": []}
+{"id": "v2h003", "text": "it's way too bright in here", "tier": "indirect", "state": null, "history": [], "voice": true, "expect": [{"kind": "lights_adjust", "targets": [null], "brightness_range": [20, 60]}]}
+{"id": "v2h004", "text": "yes", "tier": "direct", "state": "question_waiting", "history": [{"user": "clear out all my alarms", "assistant": "That would remove your 7 am alarm tomorrow and your 6:30 am weekday work alarm. Cancel every alarm?"}], "voice": true, "expect": [{"kind": "answer", "approve": true}]}
+{"id": "v2h005", "text": "how many seconds are in an hour", "tier": "knowledge", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h006", "text": "oh man, where did the afternoon go", "tier": "negative", "state": "alarm_ringing", "history": [], "voice": true, "expect": []}
+{"id": "v2h007", "text": "set an alarm for twenty minutes from now", "tier": "direct", "state": null, "history": [], "voice": true, "expect": [{"kind": "alarm_in", "minutes": 20}]}
+{"id": "v2h008", "text": "I'm on holiday from tomorrow for two weeks, I won't need any of my alarms", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_cancel", "all": true}]}
+{"id": "v2h009", "text": "turn on the garage light", "tier": "unknown_target", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_power", "on": true, "targets": ["garage light"]}]}
+{"id": "v2h010", "text": "turn on the kitchen strip", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_power", "on": true, "targets": ["kitchen strip"]}], "fail": true}
+{"id": "v2h011", "text": "I used to set like five alarms back in college", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h012", "text": "five more minutes", "tier": "indirect", "state": "alarm_ringing", "history": [], "voice": true, "expect": [{"kind": "ringing", "action": "snooze", "minutes": 5}]}
+{"id": "v2h013", "text": "cancel all my alarms", "tier": "direct", "state": null, "history": [], "voice": true, "expect": [{"kind": "alarm_cancel", "all": true}]}
+{"id": "v2h014", "text": "turn off the desk lamp and set a timer for ten minutes", "tier": "multi", "state": null, "history": [], "voice": true, "expect": [{"kind": "lights_power", "on": false, "targets": ["desk lamp"]}, {"kind": "timer_start", "seconds": 600}]}
+{"id": "v2h015", "text": "smells amazing in there", "tier": "negative", "state": "timer_ringing", "history": [], "voice": true, "expect": []}
+{"id": "v2h016", "text": "I keep tripping over shoes in the hallway, it's so dark", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_power", "on": true, "targets": ["hallway"]}], "fail": true}
+{"id": "v2h017", "text": "is the hallway light on?", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_status", "targets": ["hallway light"]}]}
+{"id": "v2h018", "text": "what's the difference between a timer and an alarm?", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h019", "text": "the office is freezing today", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h020", "text": "early night for me, I need to be up by 5:30 tomorrow", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_set", "time": "05:30", "day": "tomorrow", "loose": true}]}
+{"id": "v2h021", "text": "set an alarm for 6:45 am tomorrow", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_set", "time": "06:45", "day": "tomorrow"}]}
+{"id": "v2h022", "text": "set a timer for ten minutes", "tier": "direct", "state": null, "history": [], "voice": true, "expect": [{"kind": "timer_start", "seconds": 600}]}
+{"id": "v2h023", "text": "I can't see anything in the kitchen", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_power", "on": true, "targets": ["kitchen"]}]}
+{"id": "v2h024", "text": "never mind", "tier": "negative", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h025", "text": "delete every alarm I have", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_cancel", "all": true}]}
+{"id": "v2h026", "text": "what was my sister's name again?", "tier": "knowledge", "state": null, "history": [{"user": "my sister Rose is visiting on Saturday", "assistant": "How nice. I hope you and Rose have a lovely time."}], "voice": false, "expect": []}
+{"id": "v2h027", "text": "they're no use to me now anyway", "tier": "indirect", "state": "question_waiting", "history": [{"user": "wipe my alarms", "assistant": "Cancel every alarm?"}], "voice": false, "expect": [{"kind": "answer", "approve": true}]}
+{"id": "v2h028", "text": "stop", "tier": "direct", "state": "alarm_ringing", "history": [], "voice": true, "expect": [{"kind": "ringing", "action": "stop"}]}
+{"id": "v2h029", "text": "I already set an alarm on my phone", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h030", "text": "stop the alarm and turn on the bedroom lights", "tier": "multi", "state": "alarm_ringing", "history": [], "voice": true, "expect": [{"kind": "ringing", "action": "stop"}, {"kind": "lights_power", "on": true, "targets": ["bedroom"]}]}
+{"id": "v2h031", "text": "dim the desk lamp to 30%", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["desk lamp"], "brightness_pct": 30}]}
+{"id": "v2h032", "text": "dinner plans fell through so none of the timers matter now", "tier": "indirect", "state": null, "history": [], "voice": true, "expect": [{"kind": "timer_cancel", "all": true}]}
+{"id": "v2h033", "text": "I was in the middle of a sentence", "tier": "negative", "state": "alarm_ringing", "history": [], "voice": true, "expect": []}
+{"id": "v2h034", "text": "set a timer for eight minutes", "tier": "direct", "state": null, "history": [], "voice": true, "expect": [{"kind": "timer_start", "seconds": 480}], "fail": true}
+{"id": "v2h035", "text": "switch off the porch light", "tier": "unknown_target", "state": null, "history": [], "voice": true, "expect": [{"kind": "lights_power", "on": false, "targets": ["porch light"]}]}
+{"id": "v2h036", "text": "I've got to head out in half an hour, give me a shout when it's time", "tier": "indirect", "state": null, "history": [], "voice": true, "expect": [{"kind": "alarm_in", "minutes": 30}]}
+{"id": "v2h037", "text": "what alarms do I have set", "tier": "direct", "state": null, "history": [{"user": "I keep oversleeping lately", "assistant": "That's frustrating. A second alarm might help."}], "voice": false, "expect": [{"kind": "alarm_list"}]}
+{"id": "v2h038", "text": "the new kitchen pendant looks great", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h039", "text": "what does colour temperature mean for light bulbs", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h040", "text": "we're running at 6 on Sunday morning, make sure I'm up", "tier": "indirect", "state": null, "history": [{"user": "Mark and I are training for a race", "assistant": "That's great. Good luck with the training."}], "voice": false, "expect": [{"kind": "alarm_set", "time": "06:00", "day": "sunday"}]}
+{"id": "v2h041", "text": "set an alarm for 5 pm here", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_set", "time": "17:00", "ring_on": ["here"]}]}
+{"id": "v2h042", "text": "hold on, someone's at the door", "tier": "negative", "state": "question_waiting", "history": [{"user": "cancel every alarm I have", "assistant": "Cancel every alarm?"}], "voice": true, "expect": []}
+{"id": "v2h043", "text": "how are you doing today?", "tier": "negative", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h044", "text": "delete the work alarm", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_cancel", "label": "work"}]}
+{"id": "v2h045", "text": "I'm going to rest my eyes, get me up in twenty minutes", "tier": "indirect", "state": null, "history": [{"user": "that call wiped me out", "assistant": "Sorry to hear that. Take a breather."}], "voice": true, "expect": [{"kind": "alarm_in", "minutes": 20}], "fail": true}
+{"id": "v2h046", "text": "how long should I boil a soft egg", "tier": "knowledge", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h047", "text": "clear all timers", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_cancel", "all": true}]}
+{"id": "v2h048", "text": "I bought way too much pasta again", "tier": "negative", "state": "timer_ringing", "history": [], "voice": true, "expect": []}
+{"id": "v2h049", "text": "the eggs need about seven minutes", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_start", "seconds": 420}]}
+{"id": "v2h050", "text": "turn the light off", "tier": "direct", "state": null, "history": [], "voice": true, "expect": [{"kind": "lights_power", "on": false, "targets": [null]}]}
+{"id": "v2h051", "text": "dim the bathroom lights to 30%", "tier": "unknown_target", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["bathroom lights"], "brightness_pct": 30}]}
+{"id": "v2h052", "text": "set a weekday alarm for 6 am labelled school run", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_set", "time": "06:00", "repeat": "weekdays", "label": "school run"}]}
+{"id": "v2h053", "text": "I'm done with alarms for good, I'd rather wake up on my own", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_cancel", "all": true}]}
+{"id": "v2h054", "text": "the bedside lamp was a gift from my aunt Grace", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h055", "text": "stop the timer", "tier": "direct", "state": "timer_ringing", "history": [], "voice": true, "expect": [{"kind": "timer_stop"}]}
+{"id": "v2h056", "text": "got it, the pasta's done", "tier": "indirect", "state": "timer_ringing", "history": [], "voice": true, "expect": [{"kind": "timer_stop"}]}
+{"id": "v2h057", "text": "set alarms for 6 am and 6:20 am tomorrow", "tier": "multi", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_set", "time": "06:00", "day": "tomorrow"}, {"kind": "alarm_set", "time": "06:20", "day": "tomorrow"}]}
+{"id": "v2h058", "text": "my coffee's gone cold again", "tier": "negative", "state": "alarm_ringing", "history": [], "voice": true, "expect": []}
+{"id": "v2h059", "text": "what's the brightness of the desk lamp", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_status", "targets": ["desk lamp"]}]}
+{"id": "v2h060", "text": "what's 15 percent of 80", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h061", "text": "how long until 3?", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "clock"}]}
+{"id": "v2h062", "text": "set an alarm for 6:50 am tomorrow", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_set", "time": "06:50", "day": "tomorrow"}], "fail": true}
+{"id": "v2h063", "text": "I hate Mondays", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h064", "text": "what time is it right now", "tier": "direct", "state": null, "history": [{"user": "I've been in meetings all day", "assistant": "That sounds draining. Hang in there."}], "voice": true, "expect": [{"kind": "clock"}]}
+{"id": "v2h065", "text": "cool, good to know", "tier": "negative", "state": null, "history": [{"user": "is the desk lamp on?", "assistant": "Yes, the desk lamp is on at 80%."}], "voice": false, "expect": []}
+{"id": "v2h066", "text": "I'm leaving the office for the day, no need for the desk lamp", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_power", "on": false, "targets": ["desk lamp"]}]}
+{"id": "v2h067", "text": "cancel every timer", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_cancel", "all": true}]}
+{"id": "v2h068", "text": "why is the sky blue", "tier": "knowledge", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h069", "text": "don't touch the lights", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h070", "text": "set an alarm for 6:15 am on mondays and wednesdays", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_set", "time": "06:15", "repeat": "custom", "days": ["monday", "wednesday"]}]}
+{"id": "v2h071", "text": "is the pasta nearly done?", "tier": "indirect", "state": null, "history": [{"user": "the pasta's on the stove", "assistant": "Lovely, enjoy your lunch."}], "voice": true, "expect": [{"kind": "timer_list"}]}
+{"id": "v2h072", "text": "what time is it and how long is left on the pasta", "tier": "multi", "state": null, "history": [], "voice": true, "expect": [{"kind": "clock"}, {"kind": "timer_list"}]}
+{"id": "v2h073", "text": "no", "tier": "direct", "state": "question_waiting", "history": [{"user": "delete all my alarms", "assistant": "You have two alarms: 7 am tomorrow and 6:30 am on weekdays. Cancel every alarm?"}], "voice": false, "expect": [{"kind": "answer", "approve": false}]}
+{"id": "v2h074", "text": "where did I put the colander", "tier": "negative", "state": "timer_ringing", "history": [], "voice": true, "expect": []}
+{"id": "v2h075", "text": "the desk lamp is way too bright, it's giving me a headache", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["desk lamp"], "brightness_range": [20, 60]}], "fail": true}
+{"id": "v2h076", "text": "is the basement light on", "tier": "unknown_target", "state": null, "history": [], "voice": true, "expect": [{"kind": "lights_status", "targets": ["basement light"]}]}
+{"id": "v2h077", "text": "bedside lamp to 10%", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["bedside lamp"], "brightness_pct": 10}]}
+{"id": "v2h078", "text": "I want a clean slate with my alarms, nothing left on there", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_cancel", "all": true}]}
+{"id": "v2h079", "text": "what a day", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h080", "text": "cancel my seven am alarm", "tier": "direct", "state": null, "history": [], "voice": true, "expect": [{"kind": "alarm_cancel", "time": "07:00"}]}
+{"id": "v2h081", "text": "how do you convert Celsius to Fahrenheit", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h082", "text": "okay okay, I'm up", "tier": "indirect", "state": "alarm_ringing", "history": [], "voice": true, "expect": [{"kind": "ringing", "action": "stop"}]}
+{"id": "v2h083", "text": "snooze for ten minutes", "tier": "direct", "state": "alarm_ringing", "history": [], "voice": true, "expect": [{"kind": "ringing", "action": "snooze", "minutes": 10}]}
+{"id": "v2h084", "text": "honestly this week has been endless", "tier": "negative", "state": "alarm_ringing", "history": [], "voice": true, "expect": []}
+{"id": "v2h085", "text": "the desk lamp isn't bright enough for reading", "tier": "indirect", "state": null, "history": [{"user": "I've got a stack of contracts to read this afternoon", "assistant": "Good luck getting through them."}], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["desk lamp"], "brightness_range": [90, 100]}]}
+{"id": "v2h086", "text": "which lights are on right now", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_status"}]}
+{"id": "v2h087", "text": "thank you so much", "tier": "negative", "state": null, "history": [{"user": "is the hallway light on", "assistant": "No, the hallway light is off."}], "voice": true, "expect": []}
+{"id": "v2h088", "text": "what colour did I say I like in the evenings?", "tier": "knowledge", "state": null, "history": [{"user": "I love a soft amber light in the evenings", "assistant": "Noted, soft amber for your evenings."}], "voice": true, "expect": []}
+{"id": "v2h089", "text": "dim the desk lamp to 20%", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["desk lamp"], "brightness_pct": 20}], "fail": true}
+{"id": "v2h090", "text": "whatever timers are going, I don't need them anymore", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_cancel", "all": true}]}
+{"id": "v2h091", "text": "I was thinking about getting a smart plug", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h092", "text": "remove all of my alarms please", "tier": "direct", "state": null, "history": [], "voice": true, "expect": [{"kind": "alarm_cancel", "all": true}]}
+{"id": "v2h093", "text": "make the dining room lights red", "tier": "unknown_target", "state": null, "history": [{"user": "we're having friends over for dinner", "assistant": "How lovely. Let me know if I can help."}], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["dining room lights"], "color": "red"}]}
+{"id": "v2h094", "text": "I quit my job today so the work alarm can go", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_cancel", "label": "work"}]}
+{"id": "v2h095", "text": "set an alarm for nine pm every day", "tier": "direct", "state": null, "history": [], "voice": true, "expect": [{"kind": "alarm_set", "time": "21:00", "repeat": "daily"}]}
+{"id": "v2h096", "text": "my mum's recipe always says eleven minutes", "tier": "negative", "state": "timer_ringing", "history": [], "voice": true, "expect": []}
+{"id": "v2h097", "text": "turn on the kitchen pendant and set it to 40%", "tier": "multi", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_power", "on": true, "targets": ["kitchen pendant"]}, {"kind": "lights_adjust", "targets": ["kitchen pendant"], "brightness_pct": 40}]}
+{"id": "v2h098", "text": "start a twenty five minute timer", "tier": "direct", "state": null, "history": [], "voice": true, "expect": [{"kind": "timer_start", "seconds": 1500}]}
+{"id": "v2h099", "text": "the soup needs twelve minutes", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_start", "seconds": 720}], "fail": true}
+{"id": "v2h100", "text": "what's the boiling point of water in Fahrenheit", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h101", "text": "the neighbours must love this", "tier": "negative", "state": "alarm_ringing", "history": [], "voice": true, "expect": []}
+{"id": "v2h102", "text": "cancel the pasta timer", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_cancel", "label": "pasta"}]}
+{"id": "v2h103", "text": "actually I still need those", "tier": "indirect", "state": "question_waiting", "history": [{"user": "remove all the alarms", "assistant": "That covers the 7 am alarm and the work alarm. Cancel every alarm?"}], "voice": true, "expect": [{"kind": "answer", "approve": false}]}
+{"id": "v2h104", "text": "my alarm this morning was brutal", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h105", "text": "set the hallway light to 40 percent", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["hallway light"], "brightness_pct": 40}]}
+{"id": "v2h106", "text": "what's today's date", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "clock"}]}
+{"id": "v2h107", "text": "I'm so tired", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h108", "text": "give me a nudge in fifteen minutes", "tier": "indirect", "state": null, "history": [], "voice": true, "expect": [{"kind": "alarm_in", "minutes": 15}]}
+{"id": "v2h109", "text": "delete all my timers", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_cancel", "all": true}]}
+{"id": "v2h110", "text": "how many minutes are in a day", "tier": "knowledge", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h111", "text": "the kids are going to love this", "tier": "negative", "state": "timer_ringing", "history": [], "voice": true, "expect": []}
+{"id": "v2h112", "text": "turn the alarm off", "tier": "direct", "state": "alarm_ringing", "history": [], "voice": true, "expect": [{"kind": "ringing", "action": "stop"}]}
+{"id": "v2h113", "text": "did I leave the hallway light on?", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_status", "targets": ["hallway light"]}]}
+{"id": "v2h114", "text": "turn on the garden lights", "tier": "unknown_target", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_power", "on": true, "targets": ["garden lights"]}]}
+{"id": "v2h115", "text": "set an alarm for 7:15 am tomorrow and have it ring in the kitchen", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_set", "time": "07:15", "day": "tomorrow", "ring_on": ["kitchen"]}]}
+{"id": "v2h116", "text": "we're eating out tonight so whatever's counting down in the kitchen can go", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_cancel", "all": true}]}
+{"id": "v2h117", "text": "pasta tonight again, I think", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h118", "text": "turn off the desk lamp", "tier": "direct", "state": null, "history": [], "voice": true, "expect": [{"kind": "lights_power", "on": false, "targets": ["desk lamp"]}], "fail": true}
+{"id": "v2h119", "text": "turn off the timer and switch on the kitchen strip", "tier": "multi", "state": "timer_ringing", "history": [], "voice": true, "expect": [{"kind": "timer_stop"}, {"kind": "lights_power", "on": true, "targets": ["kitchen strip"]}]}
+{"id": "v2h120", "text": "yeah yeah, I hear you", "tier": "indirect", "state": "timer_ringing", "history": [], "voice": true, "expect": [{"kind": "timer_stop"}]}
+{"id": "v2h121", "text": "I really need a holiday", "tier": "negative", "state": "alarm_ringing", "history": [], "voice": true, "expect": []}
+{"id": "v2h122", "text": "make the kitchen pendant purple", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["kitchen pendant"], "color": "purple"}]}
+{"id": "v2h123", "text": "what's my dog called?", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h124", "text": "I need to be up at 6 on Saturday for the market", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_set", "time": "06:00", "day": "saturday", "loose": true}], "fail": true}
+{"id": "v2h125", "text": "I'm just testing the microphone", "tier": "negative", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h126", "text": "switch off the desk lamp", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_power", "on": false, "targets": ["desk lamp"]}]}
+{"id": "v2h127", "text": "tell me a joke", "tier": "negative", "state": null, "history": [{"user": "today has been rough", "assistant": "Sorry it's been a hard day."}], "voice": false, "expect": []}
+{"id": "v2h128", "text": "lights on in the bedroom", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_power", "on": true, "targets": ["bedroom"]}]}
+{"id": "v2h129", "text": "the bedroom feels like a cave, I can't see a thing", "tier": "indirect", "state": null, "history": [], "voice": true, "expect": [{"kind": "lights_power", "on": true, "targets": ["bedroom"]}]}
+{"id": "v2h130", "text": "what temperature should a bedroom be for good sleep", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h131", "text": "yeah go ahead", "tier": "direct", "state": "question_waiting", "history": [{"user": "can you get rid of every alarm", "assistant": "Just to check, that includes your weekday work alarm. Cancel every alarm?"}], "voice": true, "expect": [{"kind": "answer", "approve": true}]}
+{"id": "v2h132", "text": "I'll deal with the alarms later", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h133", "text": "no more early mornings for me, so none of those wake-up alarms are needed", "tier": "indirect", "state": null, "history": [], "voice": true, "expect": [{"kind": "alarm_cancel", "all": true}]}
+{"id": "v2h134", "text": "wipe all alarms", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_cancel", "all": true}]}
+{"id": "v2h135", "text": "lights off in the guest room", "tier": "unknown_target", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_power", "on": false, "targets": ["guest room"]}]}
+{"id": "v2h136", "text": "the desk lamp feels really cold and clinical", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["desk lamp"], "kelvin_range": [2200, 3300]}]}
+{"id": "v2h137", "text": "you're a lifesaver", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h138", "text": "alarm in 45 minutes", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_in", "minutes": 45}]}
+{"id": "v2h139", "text": "cancel the pasta timer and start a new one for 12 minutes", "tier": "multi", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_cancel", "label": "pasta"}, {"kind": "timer_start", "seconds": 720}]}
+{"id": "v2h140", "text": "give me another ten", "tier": "indirect", "state": "alarm_ringing", "history": [], "voice": true, "expect": [{"kind": "ringing", "action": "snooze", "minutes": 10}]}
+{"id": "v2h141", "text": "how much time is left on my timers?", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_list"}]}
+{"id": "v2h142", "text": "we should paint the hallway", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h143", "text": "how far away is the moon", "tier": "knowledge", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h144", "text": "wake me up at seven thirty on Saturday", "tier": "direct", "state": null, "history": [], "voice": true, "expect": [{"kind": "alarm_set", "time": "07:30", "day": "saturday", "loose": true}]}
+{"id": "v2h145", "text": "I'm going to close my eyes for forty minutes", "tier": "indirect", "state": null, "history": [], "voice": true, "expect": [{"kind": "alarm_in", "minutes": 40}]}
+{"id": "v2h146", "text": "forget it", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h147", "text": "kill the pasta timer, it's done early", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_cancel", "label": "pasta"}], "fail": true}
+{"id": "v2h148", "text": "brighten the office shelf strip to full", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["office shelf strip"], "brightness_pct": 100}]}
+{"id": "v2h149", "text": "hello", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h150", "text": "I'm done cooking, the pasta doesn't need watching anymore", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_cancel", "label": "pasta"}], "fail": true}
+{"id": "v2h151", "text": "is warm white or cool white better for reading", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h152", "text": "get rid of all the timers", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_cancel", "all": true}]}
+{"id": "v2h153", "text": "the rice takes eighteen minutes", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_start", "seconds": 1080}]}
+{"id": "v2h154", "text": "timers stress me out honestly", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h155", "text": "set the nursery lamp to ten percent", "tier": "unknown_target", "state": null, "history": [], "voice": true, "expect": [{"kind": "lights_adjust", "targets": ["nursery lamp"], "brightness_pct": 10}]}
+{"id": "v2h156", "text": "snooze", "tier": "direct", "state": "alarm_ringing", "history": [], "voice": false, "expect": [{"kind": "ringing", "action": "snooze"}]}
+{"id": "v2h157", "text": "I took everything off the stove, there's no need for any timers now", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_cancel", "all": true}]}
+{"id": "v2h158", "text": "perfect, thanks", "tier": "negative", "state": null, "history": [{"user": "how long is left on the pasta", "assistant": "The pasta timer has about 6 minutes left."}], "voice": true, "expect": []}
+{"id": "v2h159", "text": "how many hours of sleep do adults need", "tier": "knowledge", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h160", "text": "set a timer for an hour and a half", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_start", "seconds": 5400}]}
+{"id": "v2h161", "text": "I'm working late tonight, make sure I leave by 7 pm", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_set", "time": "19:00", "day": "today"}]}
+{"id": "v2h162", "text": "cancel the work alarm and set a new one for 7 am on weekdays", "tier": "multi", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_cancel", "label": "work"}, {"kind": "alarm_set", "time": "07:00", "repeat": "weekdays"}]}
+{"id": "v2h163", "text": "I'm back", "tier": "negative", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h164", "text": "alarm for 10:30 pm on my desktop", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_set", "time": "22:30", "ring_on": ["desktop"]}]}
+{"id": "v2h165", "text": "my partner gets up at 6:15 every weekday and I need to be up then too", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_set", "time": "06:15", "repeat": "weekdays", "loose": true}]}
+{"id": "v2h166", "text": "which day did I say Jack starts his new job?", "tier": "knowledge", "state": null, "history": [{"user": "my partner Jack starts his new job on Monday", "assistant": "Exciting! Wish Jack luck from me."}], "voice": false, "expect": []}
+{"id": "v2h167", "text": "make the bedroom ceiling blue", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["bedroom ceiling"], "color": "blue"}], "fail": true}
+{"id": "v2h168", "text": "ok cool", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h169", "text": "the hallway's pitch black", "tier": "indirect", "state": null, "history": [], "voice": true, "expect": [{"kind": "lights_power", "on": true, "targets": ["hallway"]}]}
+{"id": "v2h170", "text": "timer 45 seconds", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_start", "seconds": 45}]}
+{"id": "v2h171", "text": "sorry, wrong window", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h172", "text": "how many days are there in a leap year", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h173", "text": "turn off every alarm", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_cancel", "all": true}]}
+{"id": "v2h174", "text": "my partner keeps complaining about the noise, I'd rather none of my alarms ring from now on", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_cancel", "all": true}]}
+{"id": "v2h175", "text": "my brother says warm bulbs help him sleep", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h176", "text": "make the office shelf strip blue and the desk lamp 50%", "tier": "multi", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["office shelf strip"], "color": "blue"}, {"kind": "lights_adjust", "targets": ["desk lamp"], "brightness_pct": 50}]}
+{"id": "v2h177", "text": "nope, leave them", "tier": "direct", "state": "question_waiting", "history": [], "voice": false, "expect": [{"kind": "answer", "approve": false}]}
+{"id": "v2h178", "text": "I'll need waking at quarter to six on Tuesday and Thursday mornings from now on", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_set", "time": "05:45", "repeat": "custom", "days": ["tuesday", "thursday"]}]}
+{"id": "v2h179", "text": "what's a kelvin", "tier": "knowledge", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h180", "text": "that's all for now", "tier": "negative", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h181", "text": "set an alarm at 14:30 tomorrow in the bedroom", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_set", "time": "14:30", "day": "tomorrow", "ring_on": ["bedroom"]}]}
+{"id": "v2h182", "text": "turn on the patio lights", "tier": "unknown_target", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_power", "on": true, "targets": ["patio lights"]}]}
+{"id": "v2h183", "text": "the living room floor lamp should glow amber tonight", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["living room floor lamp"], "color": "amber"}], "fail": true}
+{"id": "v2h184", "text": "do you ever sleep?", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h185", "text": "turn on the living room lights", "tier": "direct", "state": null, "history": [], "voice": true, "expect": [{"kind": "lights_power", "on": true, "targets": ["living room"]}]}
+{"id": "v2h186", "text": "how long does pasta usually take to cook", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h187", "text": "will anything wake me tomorrow?", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_list"}]}
+{"id": "v2h188", "text": "I can never decide between warm and cool light", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h189", "text": "show me all my saved alarms, even the ones I cancelled", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_list", "scope": "saved"}]}
+{"id": "v2h190", "text": "good job", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h191", "text": "cancel my timer", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_cancel"}]}
+{"id": "v2h192", "text": "a deep red would look great in the living room", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["living room"], "color": "red"}]}
+{"id": "v2h193", "text": "how do I take my coffee?", "tier": "knowledge", "state": null, "history": [{"user": "remember that I take my coffee black", "assistant": "Got it, black coffee."}], "voice": true, "expect": []}
+{"id": "v2h194", "text": "cancel the work alarm", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_cancel", "label": "work"}], "fail": true}
+{"id": "v2h195", "text": "no thanks, I'm good", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h196", "text": "the cat hates the dark, she'd like the kitchen strip on", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_power", "on": true, "targets": ["kitchen strip"]}]}
+{"id": "v2h197", "text": "cancel all running timers", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_cancel", "all": true}]}
+{"id": "v2h198", "text": "what's the attic light at?", "tier": "unknown_target", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_status", "targets": ["attic light"]}]}
+{"id": "v2h199", "text": "I work from home now, so none of my alarms serve any purpose anymore", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_cancel", "all": true}]}
+{"id": "v2h200", "text": "that made me laugh", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h201", "text": "alarm at 8 on weekends", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_set", "time": "08:00", "repeat": "weekends", "loose": true}]}
+{"id": "v2h202", "text": "how long is a good power nap", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h203", "text": "it comes out in thirty five minutes, keep an eye on the clock for me", "tier": "indirect", "state": null, "history": [{"user": "I just put a loaf in the oven", "assistant": "Lovely, nothing beats fresh bread."}], "voice": true, "expect": [{"kind": "timer_start", "seconds": 2100}]}
+{"id": "v2h204", "text": "is the hallway light on, and what's the date?", "tier": "multi", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_status", "targets": ["hallway light"]}, {"kind": "clock"}]}
+{"id": "v2h205", "text": "okay turn it off", "tier": "direct", "state": "timer_ringing", "history": [], "voice": true, "expect": [{"kind": "timer_stop"}]}
+{"id": "v2h206", "text": "I didn't say anything", "tier": "negative", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h207", "text": "what have I got set to wake me up?", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_list"}], "fail": true}
+{"id": "v2h208", "text": "what does lumens mean", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h209", "text": "set the kitchen strip to green", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["kitchen strip"], "color": "green"}]}
+{"id": "v2h210", "text": "the hallway light flickered earlier, weird", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h211", "text": "set a 3 minute timer called tea", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_start", "seconds": 180, "label": "tea"}]}
+{"id": "v2h212", "text": "you're funny", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h213", "text": "is it already the 26th?", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "clock"}]}
+{"id": "v2h214", "text": "how many weeks are in a year", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h215", "text": "set the bedroom ceiling light to 50%", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["bedroom ceiling"], "brightness_pct": 50}]}
+{"id": "v2h216", "text": "turn off all lights and set an alarm for 7:30 am tomorrow", "tier": "multi", "state": null, "history": [{"user": "I'm heading out for the night soon", "assistant": "Have a good evening."}], "voice": false, "expect": [{"kind": "lights_power", "on": false, "targets": ["all lights"]}, {"kind": "alarm_set", "time": "07:30", "day": "tomorrow"}]}
+{"id": "v2h217", "text": "sorry, I was talking to someone else", "tier": "negative", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h218", "text": "the desk lamp's a bit much", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["desk lamp"], "brightness_range": [40, 70]}]}
+{"id": "v2h219", "text": "set an alarm for 6 am friday called gym", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_set", "time": "06:00", "day": "friday", "label": "gym"}]}
+{"id": "v2h220", "text": "what's the tallest animal", "tier": "knowledge", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h221", "text": "did someone leave the bedroom ceiling on?", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_status", "targets": ["bedroom ceiling"]}], "fail": true}
+{"id": "v2h222", "text": "are you listening?", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h223", "text": "turn on the hallway light please", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_power", "on": true, "targets": ["hallway light"]}]}
+{"id": "v2h224", "text": "snooze it for fifteen minutes and put the bedside lamp on", "tier": "multi", "state": "alarm_ringing", "history": [], "voice": true, "expect": [{"kind": "ringing", "action": "snooze", "minutes": 15}, {"kind": "lights_power", "on": true, "targets": ["bedside lamp"]}]}
+{"id": "v2h225", "text": "I'm off tomorrow so I won't need my 7 am wake-up", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_cancel", "time": "07:00"}]}
+{"id": "v2h226", "text": "just ignore me", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h227", "text": "turn on the living room ceiling", "tier": "direct", "state": null, "history": [], "voice": true, "expect": [{"kind": "lights_power", "on": true, "targets": ["living room ceiling"]}], "fail": true}
+{"id": "v2h228", "text": "how many cups are in a litre", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h229", "text": "is anything on in the kitchen?", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_status", "targets": ["kitchen"]}]}
+{"id": "v2h230", "text": "see you later", "tier": "negative", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h231", "text": "make the living room floor lamp warm white", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["living room floor lamp"], "kelvin_range": [2200, 3300]}]}
+{"id": "v2h232", "text": "turn off all lights", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_power", "on": false, "targets": ["all lights"]}]}
+{"id": "v2h233", "text": "do LED bulbs use less energy than old ones", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h234", "text": "I'll be on a call for the next hour, tell me when it's up", "tier": "indirect", "state": null, "history": [], "voice": true, "expect": [{"kind": "alarm_in", "minutes": 60}]}
+{"id": "v2h235", "text": "nice", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h236", "text": "timer for 90 seconds for the eggs", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_start", "seconds": 90, "label": "eggs"}]}
+{"id": "v2h237", "text": "set a 5 minute timer for tea and an alarm for 4 pm", "tier": "multi", "state": null, "history": [], "voice": false, "expect": [{"kind": "timer_start", "seconds": 300, "label": "tea"}, {"kind": "alarm_set", "time": "16:00"}]}
+{"id": "v2h238", "text": "what's the speed of light", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h239", "text": "what was that gym alarm I used to have?", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_list", "scope": "saved"}]}
+{"id": "v2h240", "text": "I love how quiet the house is at this hour", "tier": "negative", "state": null, "history": [], "voice": true, "expect": []}
+{"id": "v2h241", "text": "turn on the bedside lamp", "tier": "direct", "state": null, "history": [], "voice": true, "expect": [{"kind": "lights_power", "on": true, "targets": ["bedside lamp"]}]}
+{"id": "v2h242", "text": "how many legs does a spider have", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h243", "text": "be right back", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h244", "text": "the kitchen pendant would look nicer in orange", "tier": "indirect", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_adjust", "targets": ["kitchen pendant"], "color": "orange"}]}
+{"id": "v2h245", "text": "what day is it today", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "clock"}]}
+{"id": "v2h246", "text": "show my alarms and my timers", "tier": "multi", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_list"}, {"kind": "timer_list"}]}
+{"id": "v2h247", "text": "I'll do the lights myself, don't worry", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h248", "text": "show my active alarms", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "alarm_list", "scope": "live"}]}
+{"id": "v2h249", "text": "my train's at 7:30 tomorrow morning and I need an hour to get ready, so wake me in time", "tier": "indirect", "state": null, "history": [{"user": "I'm visiting my parents tomorrow", "assistant": "Sounds nice. Safe travels."}], "voice": false, "expect": [{"kind": "alarm_set", "time": "06:30", "day": "tomorrow"}]}
+{"id": "v2h250", "text": "what's my favourite colour?", "tier": "knowledge", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h251", "text": "my cousin Ruby is coming over this weekend", "tier": "negative", "state": null, "history": [], "voice": false, "expect": []}
+{"id": "v2h252", "text": "turn the office shelf strip on", "tier": "direct", "state": null, "history": [], "voice": false, "expect": [{"kind": "lights_power", "on": true, "targets": ["office shelf strip"]}]}
