@@ -104,7 +104,7 @@ async def test_context_built_is_marked_on_the_controllers_clock_and_judged_by_th
     await h.settle()
 
     (m,) = h.outbound.of("turn_metrics")
-    assert m.timings["context_built"] == m.timings["request_sent"] + 300
+    assert m.timings["context_built"] - m.timings["stt_final"] == 300
     assert m.budget.model_extra["context_build_ms"] == 0
     assert m.over_budget == judge_over_budget(m.timings, BUDGET_PRESETS["floor"], tool=False)
     assert "context_build_ms" in m.over_budget
@@ -280,9 +280,9 @@ async def test_client_connected_names_the_session(monkeypatch, caplog):
     with caplog.at_level(logging.INFO, logger=SERVER_LOGGER):
         ws = await run_endpoint(monkeypatch, None, [])
 
-    (record,) = [
+    (record,) = (
         r
         for r in caplog.records
         if r.name == SERVER_LOGGER and r.getMessage().startswith("Client connected:")
-    ]
+    )
     assert f"session={ws.handshake_session_id}" in record.getMessage()
