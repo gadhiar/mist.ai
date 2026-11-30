@@ -10,9 +10,13 @@ builder's arguments and every request; the window and fallback tests run the rea
 from __future__ import annotations
 
 import asyncio
+import builtins
 import functools
 import hashlib
 import json
+import os
+import shutil
+import sqlite3
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -260,13 +264,49 @@ def _run(tmp_path: Path, stores: Stores, builder: Any, **flags: str) -> tuple[in
 
 
 class TestCopiesAndBuilder:
-    def test_only_copies_of_the_three_stores_are_opened(self, tmp_path, stores) -> None:
+    def test_only_copies_of_the_three_stores_are_opened(
+        self, tmp_path, stores, monkeypatch
+    ) -> None:
         before = stores.digests()
         builder = SpyBuilder()
+        originals = (stores.index, stores.sidecar, stores.event_store)
+        names = {str(p.resolve()) for p in originals} | {p.resolve().as_uri() for p in originals}
+        connected: list[str] = []
+        opened: list[str] = []
+        copied: list[Path] = []
+        copying = False
+        real_connect, real_open, real_copyfile = sqlite3.connect, builtins.open, shutil.copyfile
+
+        def connect(database, *args, **kwargs):
+            connected.append(str(database))
+            return real_connect(database, *args, **kwargs)
+
+        def open_(file, *args, **kwargs):
+            if not copying and isinstance(file, str | os.PathLike):
+                opened.append(str(Path(file).resolve()))
+            return real_open(file, *args, **kwargs)
+
+        def copyfile(source, dest, *args, **kwargs):
+            nonlocal copying
+            copied.append(Path(source).resolve())
+            copying = True
+            try:
+                return real_copyfile(source, dest, *args, **kwargs)
+            finally:
+                copying = False
+
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        monkeypatch.setattr(builtins, "open", open_)
+        monkeypatch.setattr(shutil, "copyfile", copyfile)
 
         code, _, _ = _run(tmp_path, stores, builder)
 
         assert code == 0
+        # The byte copy is the one read of an original; no store is opened on one, in any mode.
+        assert set(copied) == {p.resolve() for p in originals}
+        assert connected
+        assert [d for d in connected if any(name in d for name in names)] == []
+        assert [f for f in opened if f in names] == []
         call = builder.calls[0]
         opened = {
             "index": Path(call["config"].memory.index_path),
