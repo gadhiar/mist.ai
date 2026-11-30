@@ -790,11 +790,17 @@ class World:
     distractor_log: list[tuple[str, dict]] = field(default_factory=list)
     _calls: int = 0
 
-    async def call(self, name: str, args: dict, *, utterance: str = "") -> str:
-        """Run one native tool call through the host, as the chat handler does; its content."""
+    async def call(
+        self, name: str, args: dict, *, utterance: str = "", turn_id: str = "turn"
+    ) -> str:
+        """Run one native tool call through the host, as the chat handler does; its content.
+
+        `turn_id` defaults to the case's turn. The seed passes its own, as an earlier turn: the
+        host refuses a `confirmation.decide` from the turn whose call is waiting.
+        """
         self._calls += 1
         call = ToolCall(id=f"call-{self._calls}", name=name, arguments=dict(args))
-        result = await self.host.call(SESSION, "turn", utterance, call, call_index=self._calls)
+        result = await self.host.call(SESSION, turn_id, utterance, call, call_index=self._calls)
         return result.content
 
     async def close(self) -> None:
@@ -873,7 +879,7 @@ async def build_world(*, discovery: bool = False) -> World:
 
 
 async def _seed(world: World, name: str, args: dict, *, statuses: Sequence[str] = ("ok",)) -> None:
-    content = await world.call(name, args, utterance="seed")
+    content = await world.call(name, args, utterance="seed", turn_id="seed")
     status = json.loads(content).get("status")
     if status not in statuses:
         raise HarnessError(f"seeding {name} {args} returned {content}")

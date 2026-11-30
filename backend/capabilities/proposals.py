@@ -17,6 +17,7 @@ same store, so a button press and the tool call take a proposal at most once bet
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import uuid
 from collections import OrderedDict
@@ -58,6 +59,8 @@ class ProposedCall:
         args: The validated arguments; approval runs exactly these.
         summary: The tool's `summarize` output ("turn off the bedroom lights").
         risk: Shown with the proposal.
+        call_index: The call's place among its turn's tool calls, the order the model listed
+            them in; None when the path that held it gave no place.
     """
 
     capability: str
@@ -65,6 +68,7 @@ class ProposedCall:
     args: BaseModel
     summary: str
     risk: RiskClass
+    call_index: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,13 +78,17 @@ class Proposal:
     Attributes:
         proposal_id: Names the proposal in `action_decision` and `action_resolved`.
         session_id: Only this session may resolve it.
-        calls: Run in this order on approval.
-        summary: The call summaries joined with ", then ".
+        turn_id: The turn whose calls it holds. Only a later turn, which starts with the
+            user's words, may answer it, and only that turn's held calls join it.
+        calls: Ordered by `call_index`, calls with none last in arrival order; run in this
+            order on approval.
+        summary: The call summaries joined with ", then ", in that order.
         expires_at: Aware UTC; after it the proposal can no longer be approved.
     """
 
     proposal_id: str
     session_id: str
+    turn_id: str
     calls: tuple[ProposedCall, ...]
     summary: str
     expires_at: datetime
@@ -124,15 +132,32 @@ class ProposalStore:
         self._finished: OrderedDict[str, tuple[str, _Fate]] = OrderedDict()
         self._closed = False
 
-    def put(self, session_id: str, calls: Sequence[ProposedCall]) -> Proposal:
-        """Store a turn's calls as one proposal, superseding the session's live one.
+    def joins(self, session_id: str, turn_id: str) -> bool:
+        """Return True when a put from `turn_id` would join the session's live proposal.
+
+        It joins when the live proposal is that turn's own and its deadline has not passed.
+        The host asks this before it supersedes, so a held call never supersedes the
+        proposal of its own turn.
+        """
+        live = self.live(session_id)
+        return live is not None and live.turn_id == turn_id
+
+    def put(self, session_id: str, turn_id: str, calls: Sequence[ProposedCall]) -> Proposal:
+        """Store a turn's held calls, joining that turn's live proposal or superseding another.
+
+        A put from the turn that owns the live proposal (`joins`) inserts `calls` at their
+        `call_index` places. The joined proposal keeps its id, `expires_at` and its one timer,
+        and replaces the live object under that id. Any other put supersedes the session's
+        live proposal with a new one.
 
         Args:
             session_id: The session that must resolve it.
-            calls: The turn's calls that need confirmation, in the order they were chosen.
+            turn_id: The turn the calls belong to.
+            calls: The calls that need confirmation. They are ordered by `call_index`, with
+                calls that have none last, in the order they arrived.
 
         Returns:
-            The new proposal.
+            The joined or the new proposal.
 
         Raises:
             CapabilityInvocationError: The store is closed; nothing changed and no timer started.
@@ -144,14 +169,22 @@ class ProposalStore:
         if not calls:
             raise ValueError("a proposal needs at least one call")
         loop = asyncio.get_running_loop()
+        if self.joins(session_id, turn_id):
+            live = self._live[session_id]
+            ordered = _in_call_order((*live.calls, *calls))
+            joined = dataclasses.replace(live, calls=ordered, summary=_joined_summary(ordered))
+            self._live[session_id] = joined
+            return joined
         previous = self._live.pop(session_id, None)
         if previous is not None:
             self._finish(previous, "superseded")
+        ordered = _in_call_order(calls)
         proposal = Proposal(
             proposal_id=uuid.uuid4().hex,
             session_id=session_id,
-            calls=tuple(calls),
-            summary=", then ".join(call.summary for call in calls),
+            turn_id=turn_id,
+            calls=ordered,
+            summary=_joined_summary(ordered),
             expires_at=self._clock.now() + self._ttl,
         )
         self._live[session_id] = proposal
@@ -248,8 +281,11 @@ class ProposalStore:
 
     async def _expire_after_ttl(self, proposal: Proposal) -> None:
         await self._clock.sleep(self._ttl_s)
-        if self._live.get(proposal.session_id) is proposal:
-            self._expire(proposal)
+        # By id, not identity: a join replaces the live object under the same id, and the
+        # timer must expire that joined object, not the one it was started with.
+        live = self._live.get(proposal.session_id)
+        if live is not None and live.proposal_id == proposal.proposal_id:
+            self._expire(live)
 
     def _expire(self, proposal: Proposal) -> None:
         del self._live[proposal.session_id]
@@ -276,6 +312,18 @@ class ProposalStore:
                 "proposal expiry callback failed",
                 exc_info=(type(error), error, error.__traceback__),
             )
+
+
+def _in_call_order(calls: Sequence[ProposedCall]) -> tuple[ProposedCall, ...]:
+    """Order calls by `call_index`, calls with none last.
+
+    The sort is stable, so ties and calls with no place keep their arrival order.
+    """
+    return tuple(sorted(calls, key=lambda call: (call.call_index is None, call.call_index or 0)))
+
+
+def _joined_summary(calls: Sequence[ProposedCall]) -> str:
+    return ", then ".join(call.summary for call in calls)
 
 
 CONFIRMATION = "confirmation"

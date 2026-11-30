@@ -900,9 +900,9 @@ class TestConcurrency:
         other = await rig.host.invoke(
             _call("lights.power", target="b"), _ctx("model", session=OTHER), None
         )
-        second = await rig.host.invoke(
-            _call("lights.power", "call-2", target="c"), _ctx("model", call_id="call-2"), None
-        )
+        # From a later turn, so it supersedes the first rather than joining it.
+        later = replace(_ctx("model", call_id="call-2"), turn_id="turn-2")
+        second = await rig.host.invoke(_call("lights.power", "call-2", target="c"), later, None)
 
         mine = rig.host.drain_events(SESSION)
         theirs = rig.host.drain_events(OTHER)
