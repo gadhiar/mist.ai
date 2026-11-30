@@ -1032,6 +1032,23 @@ class _PassEmitter:
             return text
         return text + self._put(segment, piece_text)
 
+    def leading_opener_length(self, text: str) -> int:
+        """The length of a stock opener that starts the turn at the head of `text`, else 0.
+
+        On a `tts` turn `_stream_llm_pass` cuts that opener off as its own segment before it
+        cuts the first clause. The emitter then holds and drops it, and the first clause is
+        measured from the answer's start, as `SpeechSegmenter` measures the first Token, so the
+        first Token and the first TTS segment still end at the same character. Measured with the
+        opener in place, the clause would be cut too early in the answer, and the segmenter would
+        wait for the end of the sentence. Always 0 without a gate.
+        """
+        if self._filler is None or self._first_seen or self._state.emitted:
+            return 0
+        head = SentenceBoundaryDetector().feed_segments(text)
+        if head and self._filler.is_opener(head[0]):
+            return len(head[0])
+        return 0
+
     @staticmethod
     def _is_whole_sentence(piece_text: str) -> bool:
         """False for a first clause cut at a comma, semicolon, colon or dash.
@@ -2295,6 +2312,15 @@ class ConversationHandler:
             if first_clause_min_chars is not None and not state.emitted:
                 clause_buffer += content
                 while not state.emitted:
+                    # A leading stock opener is its own segment, so the first clause is
+                    # measured from the answer, as the TTS segmenter measures it.
+                    opener = emitter.leading_opener_length(clause_buffer)
+                    if opener:
+                        token = emitter.emit(clause_buffer[:opener])
+                        clause_buffer = clause_buffer[opener:]
+                        if token is not None:
+                            tokens.append(token)
+                        continue
                     cut = find_clause_boundary(clause_buffer, first_clause_min_chars)
                     if cut is None:
                         return tokens

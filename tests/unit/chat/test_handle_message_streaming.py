@@ -643,10 +643,20 @@ class TestFillerBackstop:
         assert _token_pairs(tokens) == [("Paris is the capital of France.", 1)]
         assert complete.final_response == "".join(t.text for t in tokens)
 
-    @pytest.mark.asyncio
-    async def test_opener_split_off_the_first_clause_on_a_tts_turn(self):
-        reply = "Great question! The capital of France, as it happens, is Paris."
-        handler = _filler_handler([ScriptedPass(chunks=[reply])])
+    # On a tts turn the opener sits inside the first 40 characters, so the first clause must be
+    # measured from the answer's start: its commas at 22 and 37 are too early, and the first
+    # Token is the whole first sentence of the answer.
+    TTS_REPLY = (
+        "Great question! The capital of France, as it happens, is Paris and has been for "
+        "centuries. It sits on the Seine."
+    )
+    TTS_ANSWER_TOKENS = [
+        "The capital of France, as it happens, is Paris and has been for centuries.",
+        " It sits on the Seine.",
+    ]
+
+    @staticmethod
+    async def _tts_turn(handler: ConversationHandler) -> tuple[list[Token], Complete | None]:
         scope = handler.open_turn(
             TurnRequest(
                 session_id="s-filler-tts", user_text="Capital?", origin="voice", channel="tts"
@@ -659,12 +669,49 @@ class TestFillerBackstop:
                 tokens.append(event)
             elif isinstance(event, Complete):
                 complete = event
-        assert [t.text for t in tokens] == [
-            "The capital of France, as it happens,",
-            " is Paris.",
-        ]
+        return tokens, complete
+
+    @pytest.mark.asyncio
+    async def test_opener_cut_before_the_first_clause_on_a_tts_turn(self):
+        reply = self.TTS_REPLY
+        chunks = [reply[i : i + 7] for i in range(0, len(reply), 7)]
+        handler = _filler_handler([ScriptedPass(chunks=chunks)])
+
+        tokens, complete = await self._tts_turn(handler)
+
+        assert [t.text for t in tokens] == self.TTS_ANSWER_TOKENS
         assert complete is not None
-        assert complete.final_response == "The capital of France, as it happens, is Paris."
+        assert complete.final_response == "".join(self.TTS_ANSWER_TOKENS)
+
+    @pytest.mark.asyncio
+    async def test_first_tts_segment_ends_where_the_first_token_ends_after_an_opener(self):
+        from backend.realtime.budget import SegmenterConfig
+        from backend.realtime.segmenter import SpeechSegmenter
+
+        reply = self.TTS_REPLY
+        chunks = [reply[i : i + 7] for i in range(0, len(reply), 7)]
+        handler = _filler_handler([ScriptedPass(chunks=chunks)])
+        min_chars = handler.config.llm.voice_first_segment_min_chars
+        tokens, _ = await self._tts_turn(handler)
+
+        segmenter = SpeechSegmenter(SegmenterConfig(first_segment_min_chars=min_chars))
+        first_feed = segmenter.feed(tokens[0].text, tokens[0].is_error)
+
+        assert [s.segment.text for s in first_feed] == [tokens[0].text]
+        assert first_feed[0].segment.end_char == len(tokens[0].text)
+
+    @pytest.mark.asyncio
+    async def test_tts_turn_without_the_backstop_is_unchanged(self):
+        reply = self.TTS_REPLY
+        handler = _filler_handler([ScriptedPass(chunks=[reply])], backstop=False)
+
+        tokens, _ = await self._tts_turn(handler)
+
+        assert [t.text for t in tokens] == [
+            "Great question! The capital of France, as it happens,",
+            " is Paris and has been for centuries.",
+            " It sits on the Seine.",
+        ]
 
     @pytest.mark.asyncio
     async def test_opener_emitted_by_finish_when_its_pass_ends_in_a_tool_call(self):
