@@ -218,6 +218,33 @@ def test_the_system_prompt_is_the_handlers_static_text() -> None:
     asyncio.run(check())
 
 
+def test_the_seeded_question_is_answered_from_the_case_turn() -> None:
+    async def check() -> str:
+        world = await h.build_world()
+        try:
+            await h.seed_world(world, "question_waiting")
+            return await world.call("confirmation.decide", {"approve": True})
+        finally:
+            await world.close()
+
+    assert json.loads(asyncio.run(check()))["status"] == "ok"
+
+
+def test_a_decide_in_the_turn_that_held_the_call_is_refused() -> None:
+    async def check() -> tuple[str, str]:
+        world = await h.build_world()
+        try:
+            await h.seed_world(world, None)
+            held = await world.call(h.ALARMS_CANCEL, {"all": True})
+            return held, await world.call("confirmation.decide", {"approve": True})
+        finally:
+            await world.close()
+
+    held, decided = asyncio.run(check())
+    assert json.loads(held)["status"] == "pending_confirmation"
+    assert json.loads(decided)["status"] == "invalid_args"
+
+
 def test_one_world_every_tool_reads_and_changes() -> None:
     case = h.parse_case(
         _line(

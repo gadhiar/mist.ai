@@ -823,7 +823,9 @@ class CapabilityHost(CapabilityTurnPort):
 
         The proposal is popped before any await, so a racing spoken decision or
         `confirmation.decide` call runs it at most once. A proposal of another session is
-        never resolved.
+        never resolved. The user's own answer carries no turn guard. An approval runs each call
+        under its capability's call lock (`_resolve`), so it waits for a call of that
+        capability already running.
 
         Returns:
             On a resolved proposal, `handled` true, the records of an approval, the templated
@@ -889,10 +891,11 @@ class CapabilityHost(CapabilityTurnPort):
         """Return the name of the capability that owns the call's tool, or a meta-tool key.
 
         The key is the owning capability, not the name's prefix (alarms owns `timers.start`).
-        `confirmation.decide`, direct or through `use_tool`, takes the capability of the
-        session's waiting calls, since approving runs them. `use_tool` takes the owner of the
-        tool it names. `find_tools`, a `use_tool` that names no registered tool, and a
-        `confirmation.decide` with nothing waiting take `FIND_TOOLS`, as none runs a
+        `confirmation.decide`, direct or through `use_tool`, takes a key of its own,
+        `CONFIRM_TOOL`: a yes runs each waiting call under that call's own capability lock
+        (`_resolve`), so the decide must hold none of them, and a proposal may join calls of
+        several capabilities. `use_tool` takes the owner of the tool it names. `find_tools`
+        and a `use_tool` that names no registered tool take `FIND_TOOLS`, as neither runs a
         capability. None when `owns` rejects the name.
         """
         name: str | None = call.name
@@ -902,8 +905,7 @@ class CapabilityHost(CapabilityTurnPort):
         elif call.name == FIND_TOOLS:
             return FIND_TOOLS
         if name == CONFIRM_TOOL:
-            live = self._proposals.live(session_id)
-            return FIND_TOOLS if live is None else live.calls[0].capability
+            return CONFIRM_TOOL
         found = None if name is None else self._tools.get(name)
         if found is not None:
             return found[0].name
@@ -999,23 +1001,30 @@ class CapabilityHost(CapabilityTurnPort):
     ) -> ToolCallResult:
         """Answer `confirmation.decide` by resolving the session's live proposal.
 
-        Invalid arguments leave the question waiting. The proposal is popped before any
-        await, as in `decide`, so the call, a spoken yes and a button press take it at most
-        once between them. The approved calls' records are returned with their results in
-        `data`; the status is the first failing call's, so a failed call is not reported ok.
+        Invalid arguments leave the question waiting. So does a decide from the turn that
+        created the proposal: the question is asked at the end of that turn, so the user
+        cannot have answered it yet, and only a later turn, which starts with the user's
+        words, may approve or reject it. The refusal runs and records nothing. Otherwise the
+        proposal is popped before any await, as in `decide`, so the call, a spoken yes and a
+        button press take it at most once between them. The approved calls' records are
+        returned with their results in `data`; the status is the first failing call's, so a
+        failed call is not reported ok.
         """
         (spec,) = self._confirmation.tools()
         args, error = _validate(spec, call.arguments)
-        proposal = None if args is None else self._proposals.pop(session_id, None)
+        # `joins` reads the live proposal with no await before the pop, so the check and the
+        # pop see the same proposal.
+        unanswered = args is not None and self._proposals.joins(session_id, turn_id)
+        proposal = None if args is None or unanswered else self._proposals.pop(session_id, None)
         if args is None or proposal is None:
-            summary = (
-                f"Invalid details for {CONFIRM_TOOL}: {error}."
-                if args is None
-                else NOTHING_WAITING_SUMMARY
-            )
-            outcome = ToolOutcome(
-                status="invalid_args", summary=summary, reason=error or "nothing waiting"
-            )
+            if args is None:
+                summary, reason = f"Invalid details for {CONFIRM_TOOL}: {error}.", error
+            elif unanswered:
+                summary = "The user has not answered yet, so nothing was done."
+                reason = "asked this turn"
+            else:
+                summary, reason = NOTHING_WAITING_SUMMARY, "nothing waiting"
+            outcome = ToolOutcome(status="invalid_args", summary=summary, reason=reason)
             return ToolCallResult(outcome.to_llm_json(), (), tuple(self.drain_events(session_id)))
         approved = isinstance(args, ConfirmArgs) and args.approve
         decision: Literal["approve", "reject"] = "approve" if approved else "reject"
@@ -1338,16 +1347,27 @@ class CapabilityHost(CapabilityTurnPort):
         slots: list[ActionRecord | None],
         received: float,
     ) -> None:
-        """Bundle a turn's held calls into one proposal and fill their pending records.
+        """Put a turn's held calls in its proposal and fill their pending records.
+
+        `call` and `invoke` hand over one call at a time, so a turn's held calls arrive one
+        `_propose` at a time, and with two owners in whichever order scheduling gives. A call
+        from the turn that owns the live proposal joins it at its `call_index` place: the
+        proposal keeps its id, so every held call's record names that one id, and the joined
+        proposal's `action_proposed` is buffered again, carrying every call. A call from any
+        other turn supersedes the live proposal. `_supersede_live` and `put` run with no await
+        between them, so the read of the live proposal and its successor stay atomic on the
+        loop.
 
         Once `stop` has closed the store, `put` refuses: each held call is then recorded with
         the outcome `_outcome_for_error` gives that refusal, and no `action_proposed` is
         buffered.
         """
-        self._supersede_live(session_id)
+        turn_id = waiting[0][2].turn_id
+        self._supersede_live(session_id, turn_id)
         try:
             proposal = self._proposals.put(
                 session_id,
+                turn_id,
                 [
                     ProposedCall(
                         capability=ready.capability.name,
@@ -1355,8 +1375,9 @@ class CapabilityHost(CapabilityTurnPort):
                         args=ready.args,
                         summary=ready.summary,
                         risk=ready.spec.risk,
+                        call_index=ctx.call_index,
                     )
-                    for _, ready, _ in waiting
+                    for _, ready, ctx in waiting
                 ],
             )
         except CapabilityInvocationError as exc:
@@ -1384,6 +1405,12 @@ class CapabilityHost(CapabilityTurnPort):
     ) -> tuple[tuple[ActionRecord, ...], dict[str, object], str]:
         """Reject a popped proposal, or run each of its calls in order with source `proposal`.
 
+        Each call runs under its capability's call lock, the lock a direct `call` of that
+        capability holds, one call at a time, so a joined call never runs beside a direct call
+        of its own capability. The lock order has no cycle: a decide holds the `CONFIRM_TOOL`
+        key's lock (by tool) or none (by button), then the session's lock, then at most one
+        capability lock; a direct `call` holds one capability lock and takes nothing more.
+
         Returns:
             The records (none for a rejection), the `action_resolved` payload and the reply.
         """
@@ -1402,9 +1429,13 @@ class CapabilityHost(CapabilityTurnPort):
                 now=self._clock.now(),
                 endpoint=self._endpoint(proposal.session_id),
             )
-            processed = await self._decide_and_run(
-                _Ready(capability, spec, call.args, call.summary), ctx, received
+            lock = self._call_locks.setdefault(
+                (proposal.session_id, call.capability), asyncio.Lock()
             )
+            async with lock:
+                processed = await self._decide_and_run(
+                    _Ready(capability, spec, call.args, call.summary), ctx, received
+                )
             if isinstance(processed, _Ready):
                 # `PolicyTable.decide` never confirms source `proposal`; re-proposing an
                 # approved call would stop it from ever running.
@@ -1414,7 +1445,13 @@ class CapabilityHost(CapabilityTurnPort):
         result = tuple(records)
         return result, _resolved_payload(proposal, "approved", result), reply_for(result)
 
-    def _supersede_live(self, session_id: str) -> None:
+    def _supersede_live(self, session_id: str, turn_id: str) -> None:
+        """Supersede the live proposal unless `turn_id` owns it, by the rule `put` joins by.
+
+        A pop that finds the proposal past its deadline expires it instead, and announces that.
+        """
+        if self._proposals.joins(session_id, turn_id):
+            return
         proposal = self._proposals.pop(session_id, None)
         if proposal is None:
             return

@@ -766,12 +766,248 @@ class TestConfirmationDecide:
         assert rig.host.turn_context(SESSION) is not None
 
     @pytest.mark.asyncio
-    async def test_owner_is_the_waiting_proposals_capability_else_the_read_only_key(self):
+    async def test_owner_is_the_confirm_key_whether_or_not_a_question_waits(self):
         rig = _rig(_lights(), _music())
+        wrapped = _call(USE_TOOL, tool=CONFIRM_TOOL, arguments={"approve": True})
 
-        assert rig.host.owner(_decide(True), SESSION) == FIND_TOOLS
+        assert rig.host.owner(_decide(True), SESSION) == CONFIRM_TOOL
         await _propose_power(rig)
-        assert rig.host.owner(_decide(True), SESSION) == "lights"
+        assert rig.host.owner(_decide(True), SESSION) == CONFIRM_TOOL
+        assert rig.host.owner(wrapped, SESSION) == CONFIRM_TOOL
+
+
+# -- A held action needs the user's reply --------------------------------------------------------
+
+STOP = make_tool_spec(
+    "music.stop",
+    EmptyArgs,
+    risk="physical",
+    default_policy="confirm",
+    summarize=lambda args: "stop the music",
+)
+
+
+NOT_ANSWERED_SUMMARY = "The user has not answered yet, so nothing was done."
+
+
+def _held_music() -> FakeCapability:
+    return FakeCapability("music", tools=(PLAY, STOP))
+
+
+def _power(call_id: str = "c-power") -> ToolCall:
+    return _call("lights.power", call_id, target="bedroom")
+
+
+def _stop(call_id: str = "c-stop") -> ToolCall:
+    return _call("music.stop", call_id)
+
+
+async def _hold_both(rig: Rig) -> tuple[ToolCallResult, ToolCallResult]:
+    """Hold lights.power (place 2) and then music.stop (place 1) in turn-1, one after the other."""
+    power = await rig.host.call(SESSION, "turn-1", "lights and music", _power(), call_index=2)
+    stop = await rig.host.call(SESSION, "turn-1", "lights and music", _stop(), call_index=1)
+    return power, stop
+
+
+def _of_type(result: ToolCallResult | DecisionResult, kind: str) -> list[dict[str, object]]:
+    return [event for event in result.events if event["type"] == kind]
+
+
+class TestSameTurnDecide:
+    @pytest.mark.asyncio
+    async def test_a_yes_from_the_turn_that_asked_is_refused_and_a_later_yes_runs_it(self):
+        rig = _rig(_lights())
+        proposal_id = await _propose_power(rig)
+
+        refused = await rig.host.call(SESSION, "turn-1", "x", _decide(True), call_index=2)
+
+        content = _content(refused)
+        assert content["status"] == "invalid_args"
+        assert content["summary"] == NOT_ANSWERED_SUMMARY
+        assert refused.records == ()
+        assert _of_type(refused, "action_resolved") == []
+        assert rig.caps["lights"].invocations == []
+        assert rig.host.stats()["proposals"]["approved"] == 0
+        assert "turn off the bedroom lights" in (rig.host.turn_context(SESSION) or "")
+
+        approved = await rig.host.call(SESSION, "turn-2", "yes", _decide(True), call_index=1)
+
+        assert _content(approved)["status"] == "ok"
+        assert len(rig.caps["lights"].invocations) == 1
+        (resolved,) = _of_type(approved, "action_resolved")
+        assert (resolved["proposal_id"], resolved["decision"]) == (proposal_id, "approved")
+
+    @pytest.mark.asyncio
+    async def test_a_no_from_the_turn_that_asked_is_refused_too(self):
+        rig = _rig(_lights())
+        await _propose_power(rig)
+
+        refused = await rig.host.call(SESSION, "turn-1", "x", _decide(False), call_index=2)
+
+        assert _content(refused)["summary"] == NOT_ANSWERED_SUMMARY
+        assert rig.host.stats()["proposals"]["rejected"] == 0
+        assert rig.host.turn_context(SESSION) is not None
+
+
+class TestHeldCallsJoin:
+    @pytest.mark.asyncio
+    async def test_two_held_calls_of_one_turn_join_one_proposal_in_call_order(self):
+        rig = _rig(_lights(), _held_music())
+
+        power, stop = await _hold_both(rig)
+
+        assert _content(power)["status"] == _content(stop)["status"] == "pending_confirmation"
+        proposal_id = _content(power)["proposal_id"]
+        assert _content(stop)["proposal_id"] == proposal_id
+        assert _of_type(stop, "action_resolved") == []
+        assert rig.host.stats()["proposals"]["superseded"] == 0
+        (resent,) = _of_type(stop, "action_proposed")
+        assert resent["proposal_id"] == proposal_id
+        assert [call["tool"] for call in resent["calls"]] == ["music.stop", "lights.power"]
+        assert resent["summary"] == "stop the music, then turn off the bedroom lights"
+        assert rig.host.turn_context(SESSION) == (
+            "MIST asked: stop the music, then turn off the bedroom lights. "
+            f"Waiting for the user's yes or no ({CONFIRM_TOOL})."
+        )
+
+        approved = await rig.host.call(SESSION, "turn-2", "yes", _decide(True), call_index=1)
+
+        assert [(r.tool, r.outcome.status) for r in approved.records] == [
+            ("music.stop", "ok"),
+            ("lights.power", "ok"),
+        ]
+        (resolved,) = _of_type(approved, "action_resolved")
+        assert (resolved["proposal_id"], resolved["decision"]) == (proposal_id, "approved")
+
+    @pytest.mark.asyncio
+    async def test_concurrent_held_calls_join_in_call_order_not_completion_order(self):
+        rig = _rig(_lights(), _held_music())
+        music_lock = rig.host._call_locks.setdefault((SESSION, "music"), asyncio.Lock())
+        await music_lock.acquire()
+
+        async def power_then_free_music() -> ToolCallResult:
+            try:
+                return await rig.host.call(SESSION, "turn-1", "x", _power(), call_index=2)
+            finally:
+                music_lock.release()
+
+        # music.stop is listed first but finishes second: it waits on its owner's lock.
+        stop, power = await asyncio.wait_for(
+            asyncio.gather(
+                rig.host.call(SESSION, "turn-1", "x", _stop(), call_index=1),
+                power_then_free_music(),
+            ),
+            2.0,
+        )
+
+        assert _content(stop)["proposal_id"] == _content(power)["proposal_id"]
+        (resent,) = _of_type(stop, "action_proposed")
+        assert [call["tool"] for call in resent["calls"]] == ["music.stop", "lights.power"]
+        approved = await rig.host.call(SESSION, "turn-2", "yes", _decide(True), call_index=1)
+        assert [r.tool for r in approved.records] == ["music.stop", "lights.power"]
+
+    @pytest.mark.asyncio
+    async def test_a_no_from_a_later_turn_runs_neither(self):
+        rig = _rig(_lights(), _held_music())
+        power, _stop_result = await _hold_both(rig)
+
+        declined = await rig.host.call(SESSION, "turn-2", "no", _decide(False), call_index=1)
+
+        assert declined.records == ()
+        assert rig.caps["lights"].invocations == []
+        assert rig.caps["music"].invocations == []
+        (resolved,) = _of_type(declined, "action_resolved")
+        assert (resolved["proposal_id"], resolved["decision"]) == (
+            _content(power)["proposal_id"],
+            "rejected",
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_held_call_from_a_later_turn_supersedes(self):
+        rig = _rig(_lights(), _held_music())
+        power = await rig.host.call(SESSION, "turn-1", "x", _power(), call_index=1)
+
+        stop = await rig.host.call(SESSION, "turn-2", "x", _stop(), call_index=1)
+
+        first, second = _content(power)["proposal_id"], _content(stop)["proposal_id"]
+        assert first != second
+        assert [(e["type"], e["proposal_id"]) for e in stop.events] == [
+            ("action_resolved", first),
+            ("action_proposed", second),
+        ]
+        assert stop.events[0]["decision"] == "superseded"
+        assert rig.host.stats()["proposals"]["superseded"] == 1
+        assert "bedroom" not in (rig.host.turn_context(SESSION) or "")
+
+    @pytest.mark.asyncio
+    async def test_a_joined_proposal_keeps_its_expiry_and_expires_once(self):
+        rig = _rig(_lights(), _held_music())
+        ttl = HostSettings().proposal_ttl_s
+        power = await rig.host.call(SESSION, "turn-1", "x", _power(), call_index=2)
+        await rig.clock.advance(10)
+        await rig.host.call(SESSION, "turn-1", "x", _stop(), call_index=1)
+
+        await rig.clock.advance(ttl - 10)
+        await rig.clock.advance(ttl * 2)
+
+        (expired,) = rig.sink.of_type("action_resolved")
+        assert (expired["proposal_id"], expired["decision"]) == (
+            _content(power)["proposal_id"],
+            "expired",
+        )
+        assert rig.host.stats()["proposals"]["expired"] == 1
+        assert rig.host.turn_context(SESSION) is None
+
+
+class TestConfirmLocks:
+    @pytest.mark.asyncio
+    async def test_a_yes_on_a_joined_proposal_finishes(self):
+        rig = _rig(_lights(), _held_music())
+        await _hold_both(rig)
+
+        approved = await asyncio.wait_for(
+            rig.host.call(SESSION, "turn-2", "yes", _decide(True), call_index=1), 2.0
+        )
+
+        assert [r.tool for r in approved.records] == ["music.stop", "lights.power"]
+
+    @pytest.mark.asyncio
+    async def test_a_yes_waits_while_a_joined_capabilitys_lock_is_held(self):
+        rig = _rig(_lights(), _held_music())
+        await _hold_both(rig)
+        lights_lock = rig.host._call_locks.setdefault((SESSION, "lights"), asyncio.Lock())
+        await lights_lock.acquire()
+
+        answer = asyncio.create_task(
+            rig.host.call(SESSION, "turn-2", "yes", _decide(True), call_index=1)
+        )
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+        assert not answer.done()
+        assert rig.caps["lights"].invocations == []
+        lights_lock.release()
+        approved = await asyncio.wait_for(answer, 2.0)
+        assert [r.tool for r in approved.records] == ["music.stop", "lights.power"]
+
+    @pytest.mark.asyncio
+    async def test_the_button_waits_while_a_joined_capabilitys_lock_is_held(self):
+        rig = _rig(_lights(), _held_music())
+        power, _stop_result = await _hold_both(rig)
+        proposal_id = _content(power)["proposal_id"]
+        assert isinstance(proposal_id, str)
+        lights_lock = rig.host._call_locks.setdefault((SESSION, "lights"), asyncio.Lock())
+        await lights_lock.acquire()
+
+        tapped = asyncio.create_task(rig.host.decide(SESSION, proposal_id, "approve"))
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+        assert not tapped.done()
+        assert rig.caps["lights"].invocations == []
+        lights_lock.release()
+        decided = await asyncio.wait_for(tapped, 2.0)
+        assert [r.tool for r in decided.records] == ["music.stop", "lights.power"]
 
 
 # -- turn_context --------------------------------------------------------------------------------

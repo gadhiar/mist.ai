@@ -127,10 +127,10 @@ class TestReplyFor:
     async def test_joined_summary_matches_the_proposal_summary(self):
         store = ProposalStore(FakeClock(), 60.0, lambda proposal: None)
         calls = [
-            ProposedCall(r.capability, r.tool, EmptyArgs(), r.args_summary, r.risk)
-            for r in (PENDING, PLAY_JAZZ)
+            ProposedCall(r.capability, r.tool, EmptyArgs(), r.args_summary, r.risk, index)
+            for index, r in enumerate((PENDING, PLAY_JAZZ), start=1)
         ]
-        proposal = store.put("session-1", calls)
+        proposal = store.put("session-1", "turn-1", calls)
         store.pop("session-1", proposal.proposal_id)
 
         assert reply_for([PENDING, PLAY_JAZZ]) == f"Should I {proposal.summary}? Say yes or no."

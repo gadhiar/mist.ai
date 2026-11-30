@@ -1861,8 +1861,10 @@ class ConversationHandler:
         A call whose `host.owner` is not None is a capability call and runs through
         `_run_capability_call`; any other call goes to the knowledge dispatch, which answers an
         unknown name with its not-found sentinel. Calls are grouped by that owner key, never by
-        a tool-name prefix: each capability is one group, a meta-tool call joins the capability
-        it touches, and the knowledge calls together are one group (they share
+        a tool-name prefix: each capability is one group, a `use_tool` call joins the
+        capability it names, `confirmation.decide` is a group of its own (the host runs each
+        approved call under its capability's lock), and the knowledge calls together are
+        one group (they share
         `scope.tool_call_index`, which the trace reads). Groups run concurrently, so a slow
         capability does not hold up another; a group's calls run one after another in call
         order, so two calls to one capability (a cancel and a set) cannot race. `call_index` is
