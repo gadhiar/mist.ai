@@ -28,11 +28,12 @@ from backend.capabilities.contracts import (
     ToolCallResult,
     ToolOutcome,
 )
-from backend.chat.context_budget import ContextBudgetPlanner
+from backend.chat.context_budget import ContextBudgetPlanner, TurnDeltaPart
 from backend.chat.conversation_handler import (
     KNOWLEDGE_TOOL_SCHEMAS,
     ConversationHandler,
     _capability_tool_events,
+    _render_turn_delta,
 )
 from backend.chat.stream_events import Complete, StreamEvent, Token, WSEvent
 from backend.chat.turn_scope import TurnRequest, TurnScope
@@ -527,6 +528,95 @@ class TestPrefixFingerprint:
         tools_json = json.dumps(KNOWLEDGE_TOOL_SCHEMAS, sort_keys=True)
         expected = hashlib.sha256(tools_json.encode("utf-8")).hexdigest()
         assert self._fingerprint(handler)["tool schemas"] == expected
+
+
+# --- ACTIVE NOW -----------------------------------------------------------------
+
+ACTIVE = "Timer: 9 minutes left.\nMIST asked: turn off the porch lights."
+
+
+class TestActiveNow:
+    """The host's `turn_context` is the `active` delta block, `=== ACTIVE NOW ===`."""
+
+    @pytest.mark.asyncio
+    async def test_the_block_is_in_the_final_user_message_of_every_pass(self):
+        host = FakeHost(context=ACTIVE)
+        handler, provider, _store = make_handler(
+            [ScriptedPass(tool_calls=[call("timers.start")]), ScriptedPass(chunks=["Done."])],
+            host=host,
+        )
+
+        await collect(handler)
+
+        finals = [
+            next(m["content"] for m in reversed(r.messages) if m["role"] == "user")
+            for r in provider.calls
+        ]
+        assert len(finals) == 2
+        assert all(f"=== ACTIVE NOW ===\n{ACTIVE}" in final for final in finals)
+        assert host.context_reads == ["s1"]
+
+    @pytest.mark.asyncio
+    async def test_there_is_no_block_when_the_host_has_nothing_active(self):
+        host = FakeHost(context=None)
+        handler, provider, _store = make_handler([ScriptedPass(chunks=["Hi."])], host=host)
+
+        await collect(handler, "hi")
+
+        assert host.context_reads == ["s1"]
+        assert all("ACTIVE NOW" not in str(m["content"]) for m in provider.calls[0].messages)
+
+    def test_it_follows_the_live_advisory_and_precedes_the_spoken_register(self):
+        parts = [
+            TurnDeltaPart(kind="register", text="Be brief.", prunable=False),
+            TurnDeltaPart(kind="active", text=ACTIVE, prunable=False),
+            TurnDeltaPart(kind="live_advisory", text="Use a tool.", prunable=False),
+        ]
+
+        _messages, delta_text = _render_turn_delta(parts, "hello", "user_prefix")
+
+        assert delta_text == (
+            "=== LIVE DATA ADVISORY ===\nUse a tool.\n\n"
+            f"=== ACTIVE NOW ===\n{ACTIVE}\n\n"
+            "=== SPOKEN REPLY ===\nBe brief."
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_planner_charges_it_whole_and_the_prompt_carries_it_unpruned(self):
+        long_active = " ".join(f"Timer {n}: {n} minutes left." for n in range(200))
+        host = FakeHost(context=long_active)
+        handler, provider, _store = make_handler(
+            [ScriptedPass(chunks=["Hi."])], host=host, planner=True
+        )
+
+        await collect(handler, "hi")
+
+        planner = handler._budget_planner
+        assert isinstance(planner, SpyPlanner)
+        assert planner.delta_parts == [
+            [TurnDeltaPart(kind="active", text=long_active, prunable=False)]
+        ]
+        assert f"=== ACTIVE NOW ===\n{long_active}" in provider.calls[0].messages[-1]["content"]
+
+    def test_an_active_part_takes_its_whole_size_from_the_retrieval_budget(self):
+        planner = ContextBudgetPlanner(build_test_config().context_budget)
+        active = TurnDeltaPart(kind="active", text=" ".join(["minutes left"] * 300), prunable=False)
+
+        def _plan(parts: list[TurnDeltaPart]) -> Any:
+            return planner.plan(
+                persona_text=None,
+                static_text="static",
+                retrieval_result=None,
+                history=[],
+                tools=None,
+                max_output_tokens=400,
+                delta_parts=parts,
+            )
+
+        without, with_active = _plan([]), _plan([active])
+
+        assert with_active.retrieval_budget < without.retrieval_budget
+        assert with_active.history_budget == without.history_budget
 
 
 # --- Dispatch -----------------------------------------------------------------

@@ -777,12 +777,15 @@ SPOKEN_REGISTER_TEXT = (
 )
 
 # `register` goes last, next to the user's words it shapes the answer to.
+# `active` (what the capabilities have running, and any question MIST is
+# waiting on) goes just before it, the live state the reply may act on.
 _DELTA_ORDER: tuple[str, ...] = (
     "clock",
     "interruption",
     "retrieval",
     "memory",
     "live_advisory",
+    "active",
     "register",
 )
 
@@ -792,6 +795,7 @@ _DELTA_LABELS: dict[str, str] = {
     "retrieval": "=== RETRIEVED CONTEXT ===",
     "memory": "=== MEMORY ===",
     "live_advisory": "=== LIVE DATA ADVISORY ===",
+    "active": "=== ACTIVE NOW ===",
     "register": "=== SPOKEN REPLY ===",
 }
 
@@ -4397,8 +4401,9 @@ class ConversationHandler:
              session's full history (`stable_window` moves its start only
              in steps), raw user text as stored.
           3. Delta and user text: the interruption note, retrieval context,
-             live-data advisory and, on a voice turn on `tts`, the
-             spoken-reply register as labelled blocks in the final user
+             live-data advisory, the host's ACTIVE NOW text (when a host is
+             attached and `turn_context` is not None) and, on a voice turn on
+             `tts`, the spoken-reply register as labelled blocks in the final user
              message ahead of the user's words (`delta_placement`
              `user_prefix`), or as one system message directly before it
              (`system_tail`). Nothing else follows the history.
@@ -4518,6 +4523,12 @@ class ConversationHandler:
                     prunable=False,
                 )
             )
+        # What the capabilities have running, and any question MIST is waiting
+        # on. It changes from turn to turn, so it goes in the delta, never the
+        # prefix, and is charged whole: the planner never prunes it.
+        active_text = host.turn_context(session.session_id) if host is not None else None
+        if active_text is not None:
+            whole_parts.append(TurnDeltaPart(kind="active", text=active_text, prunable=False))
         if origin == "voice" and channel == "tts":
             whole_parts.append(
                 TurnDeltaPart(kind="register", text=SPOKEN_REGISTER_TEXT, prunable=False)

@@ -390,7 +390,9 @@ class TurnDeltaPart:
     prefix so that typed and spoken turns share one cached prefix.
     """
 
-    kind: Literal["clock", "interruption", "retrieval", "memory", "live_advisory", "register"]
+    kind: Literal[
+        "clock", "interruption", "retrieval", "memory", "live_advisory", "active", "register"
+    ]
     text: str
     prunable: bool
 
