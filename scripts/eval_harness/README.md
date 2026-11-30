@@ -249,6 +249,39 @@ research (see Section 6 of the research note):
 
 llama.cpp build pin: **>= b8670** (required for Gemma 4 MoE).
 
+## Memory runners
+
+These runners measure the memory read path (ADR-043) rather than a model backend. Each module's
+docstring is the full contract; this section says what each one is for and how to start it.
+
+### The answer probes, memory on and off (`memory_answer_run.py`)
+
+Asks `tests/fixtures/memory_recall/answer_probes.jsonl` through the real conversation handler
+on a noisy eval graph, once with the memory read path attached and once with
+`MIST_MEMORY_ENABLED=false`, three runs per arm at temperature 0, each probe a new voice
+conversation that is never committed. Before the turns it wipes the target, writes
+`facts.jsonl` and `noise_facts.jsonl` as entities and typed edges through `GraphStore`, builds
+the memory index from that graph (`mist_admin.rebuild_fact_index`) and the vault sidecar from
+`vault_notes.jsonl` and the injection probes' seed notes.
+
+The target must be a disposable eval endpoint: the run refuses it otherwise, with the
+extraction retrieval runner's refusal, before it connects. It needs the eval Neo4j and the
+conversation model's llama-server, so it runs on the GPU host:
+
+```bash
+MIST_EVAL_ISOLATION=1 python -m scripts.eval_harness.memory_answer_run \
+    --target bolt://mist-neo4j-eval:7687 --out runs/memory-answers
+```
+
+The output is one run file per arm and run, `memory_answers-<arm>-run<n>.jsonl`, in the shape
+`memory_answers.py --run` scores (`probe_id`, `answer`, `tool_calls`, plus `memory`: the fetch's
+timings and degraded reason from the turn's trace), and `memory_answer_run.json` with the counts.
+Score each run file separately:
+
+```bash
+python scripts/eval_harness/memory_answers.py --run runs/memory-answers/memory_answers-on-run1.jsonl
+```
+
 ## Not in scope for V1
 
 - Batch inference (one request at a time).
