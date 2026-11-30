@@ -478,8 +478,8 @@ class ContextBudgetConfig:
       `backend.chat.context_budget`: `stable_window` (the default) or
       `sliding_window`.
     - `turn_delta_max_tokens` is the token cap for the per-turn delta (the
-      context that varies every turn: retrieval or memory, advisory,
-      interruption note, clock). The planner reserves it whole on every
+      context that varies every turn: clock, interruption, retrieval, memory,
+      active and register). The planner reserves it whole on every
       turn, so the history budget does not move when the delta does.
     - `delta_placement` is where that delta goes: `user_prefix`, ahead of
       the user's words in the final user message, or `system_tail`, a system
