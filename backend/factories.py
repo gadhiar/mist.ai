@@ -1021,8 +1021,9 @@ def build_curation_scheduler(
 
     Args:
         config: Knowledge subsystem configuration.
-        event_store: Event store backing SelfReflectionJob, and (D3) the
-            scheduler's run recorder. When None, `SelfReflectionJob.run`
+        event_store: Event store backing SelfReflectionJob, the
+            `capability_skills` job (registered only when a store is given),
+            and (D3) the scheduler's run recorder. When None, `SelfReflectionJob.run`
             returns zero counts on its FIRST line and no internal knowledge is
             derived from conversation history at all -- the job is inert, not
             merely idle -- AND every job's result is logged and discarded
@@ -1048,6 +1049,10 @@ def build_curation_scheduler(
             advancing its `last_run`, so it runs once the deferral ends. None,
             as with no gaming mode configured, never defers.
     """
+    from backend.knowledge.curation.capability_skills import (
+        CapabilitySkillFold,
+        CapabilitySkillJob,
+    )
     from backend.knowledge.curation.centrality import CentralityAnalyzer
     from backend.knowledge.curation.community import CommunityDetector
     from backend.knowledge.curation.confidence_decay import ConfidenceDecayJob
@@ -1079,6 +1084,22 @@ def build_curation_scheduler(
         executor=executor,
         config=skill_config,
     )
+
+    # MIST's skills from her recorded capability use. Enabled whatever
+    # `SKILL_DERIVATION_ENABLED` says, since a rebuild writes the same nodes
+    # regardless; with no event store nothing records a capability action, so
+    # there is nothing to fold and the job is not registered.
+    capability_skill_jobs: list[tuple[JobConfig, CapabilitySkillJob]] = []
+    if event_store is not None:
+        capability_skill_jobs.append(
+            (
+                JobConfig(name="capability_skills", interval_seconds=86400),
+                CapabilitySkillJob(
+                    CapabilitySkillFold(event_store, ontology_version=config.ontology_version),
+                    executor,
+                ),
+            )
+        )
 
     return CurationScheduler(
         jobs=[
@@ -1121,6 +1142,7 @@ def build_curation_scheduler(
                 ),
                 skill_job,
             ),
+            *capability_skill_jobs,
         ],
         # D3: the same store, in its second role. Job results were discarded by
         # `_loop` entirely until 2026-08-03; they now land in

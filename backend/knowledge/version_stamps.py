@@ -204,6 +204,15 @@ CODE_REVISIONS: tuple[CodeRevision, ...] = (
             "turn with no actions renders as before. New turns only."
         ),
     ),
+    CodeRevision(
+        extraction_version="2026-11-06-r6",
+        code_identity="ci1-35fff6518b91c68a583dfbc815351c85d78a3bcfb2c3d3a455f08293f552235c",
+        date="2026-11-29",
+        reason=(
+            "Stage 9 leaves capability skill ids alone (mist-model-driven-capabilities T15). "
+            "New turns only."
+        ),
+    ),
 )
 
 
