@@ -103,18 +103,18 @@ class CommitResult:
 
 @dataclass(slots=True)
 class StreamTurnState:
-    """Mutable accumulator threaded through both LLM passes of one streaming turn.
+    """Mutable accumulator threaded through every LLM pass of one streaming turn.
 
     Async generators cannot `return` a value (PEP 525 forbids `return expr`
     inside one), so `ConversationHandler._stream_llm_pass` communicates its
     result by mutating an instance of this class rather than returning one.
 
     `emitted` is the turn-wide concatenation of every Token piece yielded so
-    far, across both passes -- it becomes `Complete.final_response` verbatim
+    far, across every pass -- it becomes `Complete.final_response` verbatim
     (T3/v2 contract: final_response is exactly what was streamed, not a
     separately post-filtered copy of it).
 
-    The `pass_*` dicts are keyed by pass_num (1 or 2) and reconstruct what
+    The `pass_*` dicts are keyed by pass_num (1 to `_MAX_TOOL_ROUNDS` + 1) and reconstruct what
     the pre-streaming code carried in a single `LLMResponse` per pass, built
     from what actually streamed and passed the slop gate. A pass's keys are
     written only when the pass finishes, so a cancelled pass leaves none.
@@ -207,7 +207,7 @@ class TurnScope:
 
     @property
     def generated_text(self) -> str:
-        """Every Token piece the stream has yielded so far, across both passes."""
+        """Every Token piece the stream has yielded so far, across every pass."""
         return self.stream.emitted
 
     async def wait_tools(self, timeout_s: float) -> bool:

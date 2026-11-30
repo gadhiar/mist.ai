@@ -162,7 +162,6 @@ class TestErrors:
             pytest.param("CapabilityInvocationError", "CapabilityError", id="invocation"),
             pytest.param("CapabilityStoreError", "CapabilityError", id="store"),
             pytest.param("TimeParseError", "CapabilityError", id="time-parse"),
-            pytest.param("ActionDecodeError", "CapabilityError", id="action-decode"),
             pytest.param("SecretMissingError", "CapabilityError", id="secret-missing"),
             pytest.param("McpError", "CapabilityError", id="mcp"),
             pytest.param("McpTransportError", "McpError", id="mcp-transport"),

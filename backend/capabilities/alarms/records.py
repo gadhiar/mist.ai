@@ -152,7 +152,6 @@ _SELECT_LIVE = (
 )
 _SELECT_PENDING = f"{_SELECT_LIVE} WHERE o.state IN ('scheduled', 'snoozed')"
 _SELECT_ONE_LIVE = f"{_SELECT_LIVE} WHERE o.id = ?"
-_SELECT_TAG_IDENTITIES = "SELECT kind, identity FROM alarm_records WHERE category = 'tagged'"
 
 _INSERT_RECORD = (
     "INSERT INTO alarm_records (id, kind, category, identity, label, wall_time, days, "
@@ -401,7 +400,6 @@ class AlarmRecords:
             raise ValueError(f"max_events must be a positive integer: {max_events!r}")
         self._db = db
         self._max_events = max_events
-        self._tags: dict[str, set[str]] = {"alarm": set(), "timer": set()}
         # Quarantined rows per table: printable id -> fingerprint of the row as SQL returned it,
         # or None for an id set aside before any read saw its row (see `quarantine`).
         self._held: dict[_Table, dict[str, str | None]] = {"record": {}, "occurrence": {}}
@@ -409,7 +407,7 @@ class AlarmRecords:
         self._seen: dict[_Table, dict[str, str]] = {"record": {}, "occurrence": {}}
 
     def migrate(self) -> None:
-        """Create or upgrade the tables and load the tag labels, on the calling thread.
+        """Create or upgrade the tables, on the calling thread.
 
         Raises:
             CapabilityStoreError: The database cannot be opened, migrated or read; the message
@@ -417,22 +415,8 @@ class AlarmRecords:
         """
         try:
             self._db.migrate(_COMPONENT, _STEPS)
-            # `CapabilitiesDb` has no public synchronous read, and `tag_labels` must be right from
-            # the first sync call, so the load uses its locked call directly, as `migrate` does.
-            rows = self._db._call(lambda conn: _fetch_rows(conn, _SELECT_TAG_IDENTITIES, ()))
         except (sqlite3.Error, CapabilityStoreError) as exc:
             raise CapabilityStoreError(f"alarm records cannot migrate: {exc}") from exc
-        tags: dict[str, set[str]] = {"alarm": set(), "timer": set()}
-        for kind, identity in rows:
-            try:
-                kind_text = _decode_text(kind, "kind")
-                identity_text = _decode_text(identity, "identity")
-            except ValueError:
-                continue  # A damaged row is quarantined by the first read that meets it.
-            prefix = f"{kind_text}:tagged:"
-            if kind_text in tags and identity_text.startswith(prefix):
-                tags[kind_text].add(identity_text[len(prefix) :])
-        self._tags = tags
 
     async def arm(
         self, request: ArmRequest, *, at: datetime, tz: tzinfo, source: EventSource
@@ -556,8 +540,6 @@ class AlarmRecords:
         occurrence = _decode_live(written.row)
         self._forget("record", [occurrence.record.record_id])
         self._forget("occurrence", [occurrence.occurrence_id, *written.moved])
-        if category == "tagged":
-            self._tags[request.kind].add(identity.split(":", 2)[2])
         return ArmResult(occurrence, written.created_record, written.already_set, written.moved)
 
     async def find_tag(self, kind: AlarmKind, label: str) -> AlarmRecord | None:
@@ -577,14 +559,6 @@ class AlarmRecords:
         for row in found:
             return self._admit_record(row)
         return None
-
-    def tag_labels(self, kind: AlarmKind) -> frozenset[str]:
-        """Return the normalised labels of the tagged records of `kind`, synchronously.
-
-        For the synchronous fast-path grammar. They are held in memory: `migrate` loads them and
-        each committed arm of a tagged record adds its own.
-        """
-        return frozenset(self._tags.get(kind, ()))
 
     async def snapshot(self) -> tuple[int, list[Occurrence]]:
         """Return `rev` and every live occurrence, read together in one read transaction.

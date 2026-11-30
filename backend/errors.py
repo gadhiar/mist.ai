@@ -36,7 +36,6 @@ Hierarchy:
         +-- CapabilityInvocationError
         +-- CapabilityStoreError
         +-- TimeParseError
-        +-- ActionDecodeError
         +-- SecretMissingError
         +-- McpError
         |   +-- McpTransportError
@@ -248,10 +247,6 @@ class CapabilityStoreError(CapabilityError):
 
 class TimeParseError(CapabilityError):
     """A spoken time or duration could not be parsed; the message names the input."""
-
-
-class ActionDecodeError(CapabilityError):
-    """The constrained action decode produced output that does not parse or validate."""
 
 
 class SecretMissingError(CapabilityError):
