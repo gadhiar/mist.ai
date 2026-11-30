@@ -79,9 +79,11 @@ class PowerGate:
         tiers: The provider of each model tier; a turn needs the `interaction` one.
         refusal: The text every turn is refused with while the tier has no provider, read at
             each refusal.
-        spoken_commands_at_off: `MIST_VOICE_SPOKEN_COMMANDS_AT_OFF`, on by Raj's ruling of
-            7 Nov (A23). It keeps voice open while the tier has no provider, so the refusal is
-            spoken; the name is kept from when voice took commands then.
+        spoken_commands_at_off: Whether voice stays open while the tier has no provider, so
+            the refusal is spoken; it takes effect only with STT and TTS both on the CPU
+            (`spoken_commands_allowed`). On by default, by Raj's ruling of 7 Nov (A23). No
+            environment variable sets it: `backend/server.py` builds the gate with the default,
+            and only tests pass it. The name is kept from when voice took commands then.
     """
 
     def __init__(

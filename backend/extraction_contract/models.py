@@ -119,7 +119,9 @@ class TurnAction(BaseModel):
         arguments: The tool's redacted `args_summary`, at most about 300
             characters; "" for an `invalid_args` action, whose recorded
             arguments can be the model's raw text.
-        status: An `OutcomeStatus` value, or "not_run".
+        status: The `OutcomeStatus` value the action recorded. A call past the
+            turn's tool round limit records no action, so "not_run", which only
+            its tool result carries, never reaches this field.
     """
 
     tool: str
