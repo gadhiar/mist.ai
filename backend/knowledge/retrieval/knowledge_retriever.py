@@ -45,20 +45,6 @@ _VALID_INTENTS: frozenset[str] = frozenset(
     {"identity", "live", "factual", "relational", "historical", "hybrid"}
 )
 
-# Static keyword -> MCP tool mapping for live intent routing.
-_LIVE_TOOL_MAP: dict[str, str] = {
-    "linear": "mcp__linear__list_issues",
-    "ticket": "mcp__linear__get_issue",
-    "issue": "mcp__linear__list_issues",
-    "sprint": "mcp__linear__list_cycles",
-    "github": "mcp__github__search_code",
-    "pr": "mcp__github__list_pull_requests",
-    "pull request": "mcp__github__list_pull_requests",
-    "commit": "mcp__github__list_commits",
-    "branch": "mcp__github__create_branch",
-    "repo": "mcp__github__get_file_contents",
-}
-
 
 class KnowledgeRetriever:
     """Retrieves relevant knowledge from graph and vector stores.
@@ -235,12 +221,10 @@ class KnowledgeRetriever:
                 },
                 intent=intent,
                 requires_mcp=False,
-                suggested_tools=(),
             )
 
         if intent == "live":
             # Early return for live queries
-            suggested = self._map_live_tools(query)
             total_time = (time.time() - start_time) * 1000
             return RetrievalResult(
                 query=query,
@@ -259,7 +243,6 @@ class KnowledgeRetriever:
                 },
                 intent=intent,
                 requires_mcp=True,
-                suggested_tools=suggested,
             )
 
         # Generate embedding once for reuse across vector + vault backends
@@ -898,27 +881,6 @@ class KnowledgeRetriever:
 
         sorted_keys = sorted(scores, key=lambda k_: scores[k_], reverse=True)
         return [fact_map[k_] for k_ in sorted_keys]
-
-    # -- Live intent ----------------------------------------------------------
-
-    @staticmethod
-    def _map_live_tools(query: str) -> tuple[str, ...]:
-        """Map query keywords to suggested MCP tool names.
-
-        Args:
-            query: User's natural language query.
-
-        Returns:
-            Tuple of MCP tool name strings matching keywords in the query.
-        """
-        query_lower = query.lower()
-        tools: list[str] = []
-        seen: set[str] = set()
-        for keyword, tool in _LIVE_TOOL_MAP.items():
-            if keyword in query_lower and tool not in seen:
-                tools.append(tool)
-                seen.add(tool)
-        return tuple(tools)
 
     # -- Existing graph helpers (unchanged) -----------------------------------
 
