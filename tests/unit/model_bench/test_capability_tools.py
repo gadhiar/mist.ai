@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,6 +21,7 @@ from backend.chat.conversation_handler import (
 from scripts.model_bench.capability_tools import harness as h
 
 PACKAGE = Path(h.__file__).parent
+REPO_ROOT = Path(__file__).resolve().parents[3]
 GOOD_LINE = {
     "id": "x1",
     "text": "Give me a ten minute heads-up.",
@@ -529,6 +532,21 @@ def test_the_summary_and_decision_lines(capsys: pytest.CaptureFixture[str]) -> N
     gate = [line for line in lines if line.startswith("D-gate:")]
     assert gate and "heldout-v2" in gate[0]
     assert not any(line.startswith("D-gate:") for line in h.decisions({"heldout": summary}))
+
+
+def test_python_dash_m_still_runs_the_harness() -> None:
+    # The entry point guards its call so the repository's import walks can import it; this
+    # pins that `python -m` still reaches `harness.main` behind the guard.
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.model_bench.capability_tools", "--help"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--self-test" in result.stdout
 
 
 def test_the_self_test_runs_on_the_scripted_transport(capsys: pytest.CaptureFixture[str]) -> None:
