@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from .catalog import ToolSurface
 
 RiskClass = Literal["read", "reversible", "physical"]
-ConfirmPolicy = Literal["allow", "confirm_inferred", "confirm", "deny"]
+ConfirmPolicy = Literal["allow", "confirm", "deny"]
 CallSource = Literal["model", "fastpath", "proposal"]
 OutcomeStatus = Literal[
     "ok", "invalid_args", "pending_confirmation", "unavailable", "error", "denied"

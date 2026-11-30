@@ -103,7 +103,7 @@ POWER = make_tool_spec(
     "lights.power",
     TargetArgs,
     risk="physical",
-    default_policy="confirm_inferred",
+    default_policy="confirm",
     summarize=_power_summary,
 )
 ADJUST = make_tool_spec("lights.adjust", AdjustArgs, summarize=lambda args: "adjust the lights")
@@ -111,7 +111,7 @@ PLAY = make_tool_spec(
     "music.play",
     EmptyArgs,
     risk="physical",
-    default_policy="confirm_inferred",
+    default_policy="confirm",
     summarize=lambda args: "play jazz",
 )
 CONTROL = make_tool_spec("music.control", EmptyArgs, summarize=lambda args: "pause the music")
@@ -352,18 +352,7 @@ class TestPipeline:
         assert rig.caps["vault"].invocations == []
 
     @pytest.mark.asyncio
-    async def test_confirm_inferred_runs_a_fastpath_call(self):
-        rig = _rig(_lights())
-
-        record = await rig.host.invoke(
-            _call("lights.power", target="bedroom"), _ctx("fastpath"), None
-        )
-
-        assert record.outcome.status == "ok"
-        assert len(rig.caps["lights"].invocations) == 1
-
-    @pytest.mark.asyncio
-    async def test_confirm_inferred_proposes_a_model_call(self):
+    async def test_confirm_proposes_a_model_call_with_its_summary_and_event(self):
         rig = _rig(_lights())
 
         record = await rig.host.invoke(_call("lights.power", target="bedroom"), _ctx("model"), None)

@@ -138,14 +138,10 @@ FIXTURE_SPECS: tuple[ToolSpec, ...] = (
     make_tool_spec("timers.cancel", TimersCancelArgs),
     make_tool_spec("timers.stop", EmptyArgs),
     make_tool_spec("clock.now", EmptyArgs, risk="read"),
-    make_tool_spec(
-        "lights.power", LightsPowerArgs, risk="physical", default_policy="confirm_inferred"
-    ),
-    make_tool_spec(
-        "lights.adjust", LightsAdjustArgs, risk="physical", default_policy="confirm_inferred"
-    ),
+    make_tool_spec("lights.power", LightsPowerArgs, risk="physical"),
+    make_tool_spec("lights.adjust", LightsAdjustArgs, risk="physical"),
     make_tool_spec("lights.status", LightsStatusArgs, risk="read"),
-    make_tool_spec("music.play", MusicPlayArgs, risk="physical", default_policy="confirm_inferred"),
+    make_tool_spec("music.play", MusicPlayArgs, risk="physical"),
     make_tool_spec("music.control", MusicControlArgs),
     make_tool_spec("music.volume", MusicVolumeArgs),
     make_tool_spec("music.now_playing", EmptyArgs, risk="read"),

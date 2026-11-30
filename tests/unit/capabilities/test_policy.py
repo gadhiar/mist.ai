@@ -18,7 +18,7 @@ class CancelArgs(BaseModel):
     all: bool | None = None
 
 
-LIGHTS_POWER = make_tool_spec("lights.power", risk="physical", default_policy="confirm_inferred")
+LIGHTS_POWER = make_tool_spec("lights.power", risk="physical", default_policy="confirm")
 ALARMS_CANCEL = make_tool_spec("alarms.cancel", CancelArgs)
 CLOCK_NOW = make_tool_spec("clock.now", risk="read")
 SPECS = (LIGHTS_POWER, ALARMS_CANCEL, CLOCK_NOW)
@@ -57,13 +57,11 @@ class TestOverridesFile:
 
     def test_file_overrides_apply(self, tmp_path):
         path = tmp_path / "policy.yaml"
-        path.write_text("lights.power: confirm\nclock.now: deny\n", encoding="utf-8")
+        path.write_text("lights.power: allow\nclock.now: deny\n", encoding="utf-8")
 
         table = PolicyTable.from_specs(SPECS, str(path))
 
-        assert (
-            table.decide(LIGHTS_POWER, EmptyArgs(), _ctx("fastpath"), FakeCapability()) == "confirm"
-        )
+        assert table.decide(LIGHTS_POWER, EmptyArgs(), _ctx("model"), FakeCapability()) == "allow"
         assert table.decide(CLOCK_NOW, EmptyArgs(), _ctx("model"), FakeCapability()) == "deny"
 
     def test_unknown_tool_names_are_ignored_with_one_warning(self, tmp_path, caplog):
@@ -121,9 +119,59 @@ class TestOverridesFile:
 
         table = PolicyTable.from_specs(SPECS, str(path))
 
-        assert (
-            table.decide(LIGHTS_POWER, EmptyArgs(), _ctx("fastpath"), FakeCapability()) == "allow"
+        assert table.decide(LIGHTS_POWER, EmptyArgs(), _ctx("model"), FakeCapability()) == "confirm"
+        assert table.decide(CLOCK_NOW, EmptyArgs(), _ctx("model"), FakeCapability()) == "allow"
+
+
+class TestRetiredMode:
+    """The retired mode told a grammar match from a model call; every call is a model call now."""
+
+    @pytest.mark.parametrize("source", ["model", "fastpath"])
+    def test_a_file_naming_it_loads_as_confirm(self, tmp_path, source):
+        path = tmp_path / "policy.yaml"
+        path.write_text("clock.now: confirm_inferred\n", encoding="utf-8")
+
+        table = PolicyTable.from_specs(SPECS, str(path))
+
+        assert table.decide(CLOCK_NOW, EmptyArgs(), _ctx(source), FakeCapability()) == "confirm"
+
+    def test_a_file_naming_it_logs_one_warning_with_the_mode_and_its_successor(
+        self, tmp_path, caplog
+    ):
+        path = tmp_path / "policy.yaml"
+        path.write_text(
+            "clock.now: confirm_inferred\nalarms.cancel: confirm_inferred\n", encoding="utf-8"
         )
+
+        with caplog.at_level(logging.WARNING, logger="backend.capabilities.policy"):
+            PolicyTable.from_specs(SPECS, str(path))
+
+        (warning,) = (r for r in caplog.records if r.levelno == logging.WARNING)
+        message = warning.getMessage()
+        assert "'confirm_inferred'" in message
+        assert "'confirm'" in message
+        assert "alarms.cancel" in message
+        assert "clock.now" in message
+
+    def test_a_spec_default_naming_it_loads_as_confirm_with_one_warning(self, caplog):
+        spec = make_tool_spec("fake.do", default_policy="confirm_inferred")  # type: ignore[arg-type]
+
+        with caplog.at_level(logging.WARNING, logger="backend.capabilities.policy"):
+            table = PolicyTable.from_specs([spec], None)
+
+        assert table.decide(spec, EmptyArgs(), _ctx("fastpath"), FakeCapability()) == "confirm"
+        (warning,) = (r for r in caplog.records if r.levelno == logging.WARNING)
+        assert "'confirm_inferred'" in warning.getMessage()
+        assert "fake.do" in warning.getMessage()
+
+    def test_current_modes_log_nothing(self, tmp_path, caplog):
+        path = tmp_path / "policy.yaml"
+        path.write_text("clock.now: confirm\nlights.power: allow\n", encoding="utf-8")
+
+        with caplog.at_level(logging.WARNING, logger="backend.capabilities.policy"):
+            PolicyTable.from_specs(SPECS, str(path))
+
+        assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
 
 
 class TestDecisionBySource:
@@ -132,15 +180,12 @@ class TestDecisionBySource:
         [
             pytest.param("allow", "model", "allow", id="allow-model"),
             pytest.param("allow", "fastpath", "allow", id="allow-fastpath"),
-            pytest.param("confirm_inferred", "fastpath", "allow", id="inferred-fastpath"),
-            pytest.param("confirm_inferred", "model", "confirm", id="inferred-model"),
             pytest.param("confirm", "fastpath", "confirm", id="confirm-fastpath"),
             pytest.param("confirm", "model", "confirm", id="confirm-model"),
             pytest.param("deny", "model", "deny", id="deny-model"),
             pytest.param("deny", "fastpath", "deny", id="deny-fastpath"),
             pytest.param("deny", "proposal", "deny", id="deny-proposal"),
             pytest.param("allow", "proposal", "allow", id="allow-proposal"),
-            pytest.param("confirm_inferred", "proposal", "allow", id="inferred-proposal"),
             pytest.param("confirm", "proposal", "allow", id="confirm-proposal"),
         ],
     )
