@@ -1,4 +1,4 @@
-"""Tests for `DecisionMatcher` and `ProposalStore`: cross-turn confirmation of tool calls."""
+"""Tests for `ProposalStore`: cross-turn confirmation of tool calls."""
 
 from __future__ import annotations
 
@@ -9,17 +9,11 @@ from datetime import timedelta
 import pytest
 import pytest_asyncio
 
-from backend.capabilities.intents import normalize_utterance
-from backend.capabilities.proposals import DecisionMatcher, Proposal, ProposalStore, ProposedCall
+from backend.capabilities.proposals import Proposal, ProposalStore, ProposedCall
 from backend.errors import CapabilityInvocationError
 from tests.unit.capabilities.fakes import DEFAULT_START, EmptyArgs, FakeClock
 
-WAKE_WORDS = ("mist", "hey mist", "ok mist", "okay mist")
 TTL_S = 60.0
-
-
-def _match(raw: str):
-    return DecisionMatcher().match(normalize_utterance(raw, WAKE_WORDS))
 
 
 def _call(summary: str, capability: str = "lights", tool: str = "lights.power") -> ProposedCall:
@@ -30,111 +24,6 @@ def _call(summary: str, capability: str = "lights", tool: str = "lights.power") 
 
 LIGHTS_OFF = _call("turn off the bedroom lights")
 PLAY_JAZZ = _call("play jazz", capability="music", tool="music.play")
-
-
-class TestDecisionMatcher:
-    @pytest.mark.parametrize("raw", ["yes please", "Yes.", "OK, do it", "go ahead", "ok MIST, yes"])
-    def test_approves(self, raw):
-        assert _match(raw) == ("approve", None)
-
-    @pytest.mark.parametrize("raw", ["no thanks", "never mind", "Don't."])
-    def test_rejects(self, raw):
-        assert _match(raw) == ("reject", None)
-
-    @pytest.mark.parametrize(
-        ("raw", "remainder"),
-        [("yes, and dim them", "dim them"), ("yes then play jazz", "play jazz")],
-    )
-    def test_approves_with_remainder(self, raw, remainder):
-        assert _match(raw) == ("approve", remainder)
-
-    @pytest.mark.parametrize(
-        "raw",
-        [
-            "okay, never mind",
-            "yeah but only the lamp",
-            "ok what's the weather",
-            "yes and don't touch the lamp",
-            "thanks",
-            "no, play jazz instead",
-            "what time is it",
-        ],
-    )
-    def test_not_a_decision(self, raw):
-        assert _match(raw) is None
-
-    def test_please_do_is_one_approve_phrase(self):
-        assert DecisionMatcher().match("please do it") == ("approve", None)
-
-    def test_also_connective_approves_with_remainder(self):
-        assert DecisionMatcher().match("sure also play jazz") == ("approve", "play jazz")
-
-    def test_connective_with_nothing_after_it_approves_without_remainder(self):
-        assert DecisionMatcher().match("yes and") == ("approve", None)
-
-    def test_do_alone_approves_because_normalising_please_do_leaves_it(self):
-        assert DecisionMatcher().match("do") == ("approve", None)
-
-    def test_hold_on_in_the_remainder_is_a_hedge(self):
-        assert DecisionMatcher().match("yes and hold on") is None
-
-    def test_empty_text_is_not_a_decision(self):
-        assert DecisionMatcher().match("") is None
-
-    def test_fillers_alone_are_not_a_decision(self):
-        assert DecisionMatcher().match("thank you") is None
-
-
-class TestDesignPhrasesEndToEnd:
-    """Every phrase the Design lists, run through `normalize_utterance` first, as the host will.
-
-    Normalisation strips leading and trailing courtesies, so a listed phrase that starts or ends
-    with one ("please do") reaches the matcher changed; these tests catch that class.
-    """
-
-    @pytest.mark.parametrize(
-        "raw",
-        [
-            "yes",
-            "yeah",
-            "yep",
-            "sure",
-            "ok",
-            "okay",
-            "confirm",
-            "do it",
-            "go ahead",
-            "please do",
-            "Please do.",
-            "yes please",
-            "OK, do it",
-        ],
-    )
-    def test_listed_approval(self, raw):
-        assert _match(raw) == ("approve", None)
-
-    @pytest.mark.parametrize(
-        "raw", ["no", "nope", "cancel", "stop", "dont", "Don't", "never mind", "no thanks"]
-    )
-    def test_listed_rejection(self, raw):
-        assert _match(raw) == ("reject", None)
-
-    @pytest.mark.parametrize(
-        ("raw", "remainder"),
-        [
-            ("yes, and dim them", "dim them"),
-            ("yes then play jazz", "play jazz"),
-            ("okay also play jazz", "play jazz"),
-        ],
-    )
-    def test_listed_approval_with_remainder(self, raw, remainder):
-        assert _match(raw) == ("approve", remainder)
-
-    @pytest.mark.parametrize(
-        "raw", ["okay, never mind", "yeah but only the lamp", "ok what's the weather", "thanks"]
-    )
-    def test_listed_non_decision(self, raw):
-        assert _match(raw) is None
 
 
 class _Expiries:

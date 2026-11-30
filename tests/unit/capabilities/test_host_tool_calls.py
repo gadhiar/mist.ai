@@ -1,14 +1,12 @@
 """Tests for the capability host's tool-call port: the surface, ownership and `call`.
 
 The chat turn reads `tool_surface()` once per turn, sends a call to `call` when `owner` names a
-key for it, and groups calls by that key. These tests build the host with no router and no
-decoder, as the tool-call path needs neither.
+key for it, and groups calls by that key.
 """
 
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import time
 from dataclasses import dataclass
@@ -28,11 +26,9 @@ from backend.capabilities.catalog import (
 )
 from backend.capabilities.contracts import DecisionResult, ToolCallResult, ToolOutcome
 from backend.capabilities.db import CapabilitiesDb
-from backend.capabilities.decoder import ActionDecoder
 from backend.capabilities.host import CapabilityHost, HostSettings
 from backend.capabilities.policy import PolicyTable
 from backend.capabilities.proposals import CONFIRM_TOOL, CONFIRMATION, ConfirmationCapability
-from backend.capabilities.router import RouterConfig, ToolRouter
 from backend.capabilities.schema import to_function_schema
 from backend.capabilities.secrets import Secret, SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
@@ -44,7 +40,6 @@ from tests.unit.capabilities.fakes import (
     FakeCapability,
     FakeClock,
     RecordingEventSink,
-    ScriptedDecode,
     make_tool_spec,
 )
 
@@ -139,17 +134,6 @@ def _rig(
     return rig
 
 
-def _routed_lights() -> tuple[FakeCapability, ToolRouter]:
-    """A lights capability with short tools, which the router's per-capability budget admits."""
-    lights = FakeCapability(
-        "lights",
-        tools=(make_tool_spec("lights.power", TargetArgs, default_policy="confirm"),),
-        keywords=("lights",),
-    )
-    config = RouterConfig(token_budget=1200, reserved_tokens=100)
-    return lights, ToolRouter([lights], config, COUNTER, None)
-
-
 def _call(name: str, call_id: str = "call-1", **arguments: object) -> ToolCall:
     return ToolCall(id=call_id, name=name, arguments=dict(arguments))
 
@@ -184,64 +168,6 @@ async def _rows(db: CapabilitiesDb) -> list[tuple[object, ...]]:
 
 def _content(result: ToolCallResult) -> dict[str, object]:
     return json.loads(result.content)
-
-
-# -- The old path, optional ----------------------------------------------------------------------
-
-
-class TestWithoutRouterOrDecoder:
-    def test_router_and_decoder_default_to_none(self):
-        parameters = inspect.signature(CapabilityHost.__init__).parameters
-
-        assert parameters["router"].default is None
-        assert parameters["decoder"].default is None
-
-    def test_plan_turn_with_none_attached_routes_nothing(self):
-        rig = _rig(_lights())
-
-        plan = rig.host.plan_turn(SESSION, "turn off the lights", [])
-
-        assert plan.route.capabilities == ()
-        assert plan.offered == frozenset()
-        assert plan.decode is None
-
-    def test_plan_turn_with_a_router_and_no_decoder_builds_no_decode(self):
-        lights, router = _routed_lights()
-        rig = _rig(lights, router=router)
-
-        plan = rig.host.plan_turn(SESSION, "turn off the lights", [])
-
-        assert plan.decode is None
-        assert plan.offered == frozenset()
-
-    @pytest.mark.asyncio
-    async def test_run_actions_with_none_attached_runs_nothing(self):
-        rig = _rig(_lights())
-        decode = ScriptedDecode()
-        plan = rig.host.plan_turn(SESSION, "turn off the lights", [])
-
-        result = await rig.host.run_actions(SESSION, "turn-1", "turn off the lights", plan, decode)
-
-        assert result.records == ()
-        assert result.also_reply is True
-        assert decode.requests == []
-        assert rig.caps["lights"].invocations == []
-
-    def test_record_turn_with_no_router_is_a_no_op(self):
-        rig = _rig(_lights())
-
-        rig.host.record_turn(SESSION, ["lights"])
-
-        assert rig.host.plan_turn(SESSION, "and again", []).route.capabilities == ()
-
-    def test_a_host_with_both_still_routes_as_before(self):
-        lights, router = _routed_lights()
-        rig = _rig(lights, router=router, decoder=ActionDecoder())
-
-        plan = rig.host.plan_turn(SESSION, "turn off the lights", [])
-
-        assert plan.route.capabilities == ("lights",)
-        assert plan.decode is not None
 
 
 # -- The tool surface ----------------------------------------------------------------------------

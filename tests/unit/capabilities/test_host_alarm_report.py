@@ -5,7 +5,6 @@ given, and the turn endpoint every `InvocationContext` carries (T23).
 from __future__ import annotations
 
 import dataclasses
-import json
 import logging
 from datetime import datetime, timedelta
 from typing import Literal
@@ -15,14 +14,8 @@ import pytest_asyncio
 
 from backend.capabilities.action_log import ActionLog
 from backend.capabilities.alarms.records import ReportOutcome, ReportResult
-from backend.capabilities.contracts import (
-    DecodeReply,
-    FastIntent,
-    InvocationContext,
-    ToolOutcome,
-)
+from backend.capabilities.contracts import InvocationContext, ToolOutcome
 from backend.capabilities.db import CapabilitiesDb
-from backend.capabilities.decoder import ActionDecoder
 from backend.capabilities.events import (
     AlarmActionResultEvent,
     AlarmReportMessage,
@@ -30,7 +23,6 @@ from backend.capabilities.events import (
 )
 from backend.capabilities.host import AlarmControl, CapabilityHost, HostSettings
 from backend.capabilities.policy import PolicyTable
-from backend.capabilities.router import RouterConfig, ToolRouter
 from backend.capabilities.secrets import Secret, SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
 from backend.errors import CapabilityStoreError, CapabilityUnavailableError
@@ -40,7 +32,6 @@ from tests.unit.capabilities.fakes import (
     FakeCapability,
     FakeClock,
     RecordingEventSink,
-    ScriptedDecode,
     make_tool_spec,
 )
 
@@ -119,18 +110,13 @@ def _rig(
     **host_options: object,
 ) -> Rig:
     counter = ApproximateTokenCounter()
-    router = ToolRouter(
-        list(capabilities), RouterConfig(token_budget=1200, reserved_tokens=100), counter, None
-    )
     specs = [spec for capability in capabilities for spec in capability.tools()]
     clock = FakeClock(settle_timeout_s=0.3)
     secrets = SecretRegistry()
     host = CapabilityHost(
         list(capabilities),
-        router=router,
         counter=counter,
         policy=PolicyTable.from_specs(specs, None),
-        decoder=ActionDecoder(),
         secrets=secrets,
         action_log=ActionLog(CapabilitiesDb(":memory:")),
         event_sink=RecordingEventSink(),
@@ -354,24 +340,24 @@ class TestAlarmReport:
 class TestTurnEndpoint:
     @staticmethod
     def _lights() -> FakeCapability:
-        return FakeCapability(
-            "lights", intents={"lights on": FastIntent(tool="lights.do", args={})}
-        )
+        return FakeCapability("lights")
 
     @staticmethod
     def _ctx(endpoint: str | None = None) -> InvocationContext:
         return InvocationContext("s1", "t1", "lights on", "c1", "model", T0, endpoint)
 
     @pytest.mark.asyncio
-    async def test_the_default_turn_endpoint_is_desktop_on_a_fast_path_call(self):
+    async def test_the_default_turn_endpoint_is_desktop_on_a_model_call(self):
         lights = self._lights()
         rig = _rig(lights)
 
-        resolution = await rig.host.pre_llm("s1", "t1", "lights on")
+        result = await rig.host.call(
+            "s1", "t1", "lights on", ToolCall(id="c1", name="lights.do", arguments={}), call_index=0
+        )
 
-        assert resolution is not None and resolution.handled
+        assert [r.outcome.status for r in result.records] == ["ok"]
         [(_, _, ctx)] = lights.invocations
-        assert (ctx.source, ctx.endpoint) == ("fastpath", "desktop")
+        assert (ctx.source, ctx.endpoint) == ("model", "desktop")
 
     @pytest.mark.asyncio
     async def test_a_configured_turn_endpoint_fills_every_call(self):
@@ -381,11 +367,12 @@ class TestTurnEndpoint:
                 make_tool_spec("lights.do"),
                 make_tool_spec("lights.all_off", default_policy="confirm"),
             ],
-            intents={"lights on": FastIntent(tool="lights.do", args={})},
         )
         rig = _rig(lights, turn_endpoint="room")
 
-        await rig.host.pre_llm("s1", "t1", "lights on")
+        await rig.host.call(
+            "s1", "t1", "lights on", ToolCall(id="c0", name="lights.do", arguments={}), call_index=0
+        )
         await rig.host.invoke(ToolCall(id="c1", name="lights.do", arguments={}), self._ctx(), None)
         pending = await rig.host.invoke(
             ToolCall(id="c2", name="lights.all_off", arguments={}), self._ctx(), None
@@ -394,7 +381,7 @@ class TestTurnEndpoint:
         await rig.host.decide("s1", pending.outcome.proposal_id, "approve")
 
         assert [(ctx.source, ctx.endpoint) for _, _, ctx in lights.invocations] == [
-            ("fastpath", "room"),
+            ("model", "room"),
             ("model", "room"),
             ("proposal", "room"),
         ]
@@ -430,24 +417,22 @@ class TestSessionEndpoint:
                 make_tool_spec("lights.do"),
                 make_tool_spec("lights.all_off", default_policy="confirm"),
             ],
-            intents={"lights on": FastIntent(tool="lights.do", args={})},
         )
-
-    @staticmethod
-    def _decode(tool: str) -> ScriptedDecode:
-        content = json.dumps({"calls": [{"tool": tool, "args": {}}], "also_reply": False})
-        return ScriptedDecode(DecodeReply(content=content, finish_reason="stop"))
 
     async def _every_path(self, rig: Rig, lights: FakeCapability, session: str) -> list[object]:
-        """Run one call on the fast path, the model path and the proposal path."""
-        await rig.host.pre_llm(session, "t1", "lights on")
-        plan = rig.host.plan_turn(session, "lights", [])
-        await rig.host.run_actions(session, "t2", "lights", plan, self._decode("lights.do"))
-        plan = rig.host.plan_turn(session, "lights", [])
-        held = await rig.host.run_actions(
-            session, "t3", "lights", plan, self._decode("lights.all_off")
+        """Run one call on the model path and one on the proposal path."""
+        await rig.host.call(
+            session, "t1", "lights", ToolCall(id="c1", name="lights.do", arguments={}), call_index=0
         )
-        (proposal_id,) = {r.outcome.proposal_id for r in held.records}
+        held = await rig.host.call(
+            session,
+            "t2",
+            "lights",
+            ToolCall(id="c2", name="lights.all_off", arguments={}),
+            call_index=0,
+        )
+        (record,) = held.records
+        proposal_id = record.outcome.proposal_id
         assert proposal_id is not None
         await rig.host.decide(session, proposal_id, "approve")
         return [(ctx.source, ctx.endpoint) for _, _, ctx in lights.invocations]
@@ -465,11 +450,7 @@ class TestSessionEndpoint:
 
         sources = await self._every_path(rig, lights, "s-bedside")
 
-        assert sources == [
-            ("fastpath", "bedside"),
-            ("model", "bedside"),
-            ("proposal", "bedside"),
-        ]
+        assert sources == [("model", "bedside"), ("proposal", "bedside")]
         assert set(asked) == {"s-bedside"}
 
     @pytest.mark.parametrize(
@@ -482,7 +463,7 @@ class TestSessionEndpoint:
 
         sources = await self._every_path(rig, lights, "s-gone")
 
-        assert sources == [("fastpath", expected), ("model", expected), ("proposal", expected)]
+        assert sources == [("model", expected), ("proposal", expected)]
 
     @pytest.mark.asyncio
     async def test_invoke_gives_a_context_with_no_endpoint_the_sessions(self):

@@ -34,19 +34,8 @@ _REPEAT_DAYS: dict[str, frozenset[int]] = {
 _CUSTOM: RepeatKind = "custom"
 _WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
-_PRESET_PHRASES: dict[str, RepeatKind] = {
-    "every day": "daily",
-    "every weekday": "weekdays",
-    "weekdays": "weekdays",
-    "on weekends": "weekends",
-}
-_DAY = "(?:" + "|".join(_WEEKDAYS) + ")"
-# "every <weekday>[ <weekday>]... [and <weekday>]": the commas of "every monday, tuesday and
-# friday" are spaces by the time the text arrives, so the list is space-separated.
-_WEEKDAY_LIST = re.compile(rf"every ({_DAY}(?: {_DAY})*)(?: and ({_DAY}))?")
-
 _RELATIVE = re.compile(r"in (\d{1,4}|an?) (minutes?|hours?)")
-# Minutes follow a colon or a space: T3's normaliser turns "seven thirty pm" into "7 30 pm".
+# Minutes follow a colon or a space, so "7 30 pm" reads as 7:30 pm.
 _MERIDIEM = re.compile(r"(\d{1,2})(?:[: ](\d{2}))? ?(am|pm)")
 _CLOCK = re.compile(r"(\d{1,2})[: ](\d{2})")
 _BARE_HOUR = re.compile(r"\d{1,2}")
@@ -224,37 +213,6 @@ def next_occurrence(rule: RepeatRule, after: datetime, tz: tzinfo) -> datetime:
         if instant > after:
             return instant
     raise AssertionError(f"no occurrence of {rule} within 8 days of {after.isoformat()}")
-
-
-def parse_repeat(text: str, *, hour: int, minute: int) -> RepeatRule | None:
-    """Read a spoken repeat phrase as the rule it names, or None when it names none.
-
-    The phrases: "every day", "every weekday", "weekdays" and "on weekends" are the presets;
-    "every <weekday>[ <weekday>]... [and <weekday>]" ("every monday and thursday", "every
-    monday wednesday and friday") is `custom` with the days named. The whole of `text` must be the
-    phrase, so "every day at 7am" is None: a caller such as a fast-path grammar splits the time
-    from the repeat before calling. `text` is expected in `normalize_utterance` form; case,
-    commas and extra space are tolerated as well.
-
-    The phrase holds no time, so the caller passes the time it read separately as `hour` and
-    `minute`. Both are required, with no default: a caller that forgot the time would otherwise
-    arm a midnight alarm, where a missing argument fails at the call.
-
-    Raises:
-        ValueError: `hour` or `minute` is out of range, as in `RepeatRule`.
-    """
-    phrase = normalise_time_text(text.replace(",", " "))
-    preset = _PRESET_PHRASES.get(phrase)
-    if preset is not None:
-        return RepeatRule(kind=preset, hour=hour, minute=minute)
-    match = _WEEKDAY_LIST.fullmatch(phrase)
-    if match is None:
-        return None
-    names = match.group(1).split()
-    if match.group(2) is not None:
-        names.append(match.group(2))
-    days = frozenset(_WEEKDAYS.index(name) for name in names)
-    return RepeatRule(kind=_CUSTOM, hour=hour, minute=minute, days=days)
 
 
 def _is_int_in(value: object, limit: int) -> bool:

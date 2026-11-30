@@ -2,13 +2,12 @@
 
 A target is a light's name or alias, or an area holding a light, as Home Assistant reported them
 (`HomeSnapshot.of_domain("light")`). The capability resolves a call's free-string target here
-and writes the targets into its tools' target description; the fast path and the router read
-them too until they are removed.
+and writes the targets into its tools' target description.
 
 Matching ignores case, apostrophes, punctuation and spacing, and reads number words as digits,
-so "Kid's Lamp" matches "kids lamp" and "Bedroom Two" matches "bedroom 2", the forms the fast
-path hands over. The key is this module's own: it does not strip courtesies or rewrite times as
-the utterance normaliser does, since a name is not an utterance.
+so "Kid's Lamp" matches "kids lamp" and "Bedroom Two" matches "bedroom 2", forms a model may
+pass. The key is this module's own: it does not strip courtesies or rewrite times, since a name
+is not an utterance.
 """
 
 from __future__ import annotations
@@ -116,7 +115,7 @@ class LightCatalog:
         """Return the targets and `ALL_LIGHTS`, sorted as `targets`; empty with no light.
 
         These are what the tools' target description names. `targets` leaves `ALL_LIGHTS`
-        out, since the fast path and the router read it as the home's own names.
+        out, since it lists the home's own names only.
         """
         return _unique((*self.targets(), ALL_LIGHTS)) if self.lights else ()
 

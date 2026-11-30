@@ -19,11 +19,9 @@ from backend.capabilities import host as host_module
 from backend.capabilities.action_log import ActionLog
 from backend.capabilities.contracts import ToolOutcome, ToolSpec
 from backend.capabilities.db import CapabilitiesDb
-from backend.capabilities.decoder import ActionDecoder
 from backend.capabilities.events import AlarmStateEvent, CapabilitiesStatusEvent
 from backend.capabilities.host import AlarmControl, CapabilityHost, HostSettings
 from backend.capabilities.policy import PolicyTable
-from backend.capabilities.router import RouterConfig, ToolRouter
 from backend.capabilities.secrets import Secret, SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
 from backend.errors import (
@@ -184,9 +182,6 @@ def _rig(
     clock: FakeClock | None = None,
 ) -> Rig:
     counter = ApproximateTokenCounter()
-    router = ToolRouter(
-        list(capabilities), RouterConfig(token_budget=1200, reserved_tokens=100), counter, None
-    )
     specs = [spec for capability in capabilities for spec in capability.tools()]
     sink = RecordingEventSink()
     clock = clock or FakeClock(settle_timeout_s=0.3)
@@ -194,10 +189,8 @@ def _rig(
     db = CapabilitiesDb(":memory:")
     host = CapabilityHost(
         list(capabilities),
-        router=router,
         counter=counter,
         policy=PolicyTable.from_specs(specs, None),
-        decoder=ActionDecoder(),
         secrets=secrets,
         action_log=ActionLog(db),
         event_sink=sink,

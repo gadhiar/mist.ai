@@ -1,7 +1,7 @@
 """`MusicCapability`: MIST's music contract over the Spotify Web API client.
 
 The tools (`music.play`, `music.control`, `music.volume`, `music.now_playing`), their argument
-rules, the fast path and the spoken summaries belong to MIST; `SpotifyApi` only carries the
+rules and the spoken summaries belong to MIST; `SpotifyApi` only carries the
 calls. Two Spotify behaviours shape the code here:
 
 - A player command with no active device fails with `no_active_device`, which is the normal
@@ -28,14 +28,11 @@ from ..clock import Clock
 from ..contracts import (
     Capability,
     CapabilityStatus,
-    FastIntent,
     InvocationContext,
-    RoutingHints,
     ToolOutcome,
     ToolSpec,
 )
 from ..replies import SPOKEN_WORDS_MAX, ok_summary, render_read
-from .intents import match_music_intent
 from .spotify_api import (
     SEARCH_KINDS,
     PlaybackState,
@@ -171,9 +168,9 @@ class _NoFallbackDeviceError(SpotifyApiError):
 class MusicCapability(Capability):
     """Plays, controls and reports Spotify playback through `SpotifyApi`.
 
-    `music.play` runs without confirmation by default, whether the model or the fast path chose
-    it: starting playback is cheap to undo, and asking first made every request take two turns.
-    A policy override can still set it to confirm.
+    `music.play` runs without confirmation by default: starting playback is cheap to undo, and
+    asking first made every request take two turns. A policy override can still set it to
+    confirm.
     """
 
     name = "music"
@@ -256,18 +253,6 @@ class MusicCapability(Capability):
         """Return `music.play`, `music.control`, `music.volume` and `music.now_playing`."""
         return self._tools
 
-    def routing_hints(self) -> RoutingHints:
-        """Return no keywords beyond the router's music floor, and a few exemplars."""
-        return RoutingHints(
-            keywords=(),
-            exemplars=(
-                "play some jazz",
-                "pause the music",
-                "turn the volume up",
-                "what song is this",
-            ),
-        )
-
     async def start(self) -> None:
         """Note a missing token file, so the status says so before any call."""
         store = self._token_store
@@ -287,10 +272,6 @@ class MusicCapability(Capability):
         if now - failure.at < timedelta(seconds=RECHECK_AFTER_S):
             return CapabilityStatus(self.name, "unavailable", failure.reason, now)
         return CapabilityStatus(self.name, "degraded", failure.reason, now)
-
-    def match_intent(self, text: str) -> FastIntent | None:
-        """Match the music fast-path rows."""
-        return match_music_intent(text)
 
     async def invoke(self, tool: str, args: BaseModel, ctx: InvocationContext) -> ToolOutcome:
         """Run the call against Spotify and render the outcome.
