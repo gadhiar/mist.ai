@@ -45,9 +45,11 @@ from backend.memory.index_db import open_index, open_reader
 from backend.memory.models import (
     Candidate,
     FactRow,
+    FetchTimings,
     MemoryCandidate,
     MemoryRequest,
     MemoryResult,
+    MemoryStage,
     NeedTrace,
     NoteSource,
     ServingProfile,
@@ -55,6 +57,7 @@ from backend.memory.models import (
     fact_key,
 )
 from backend.memory.need_gate import NeedDecision, context_text
+from backend.memory.ranking import ScoredCandidate
 from backend.memory.rerank import NullReranker
 from backend.memory.sources import (
     ENTITY_POOL,
@@ -2774,6 +2777,178 @@ async def test_a_turn_without_a_dated_phrase_does_not_read_the_window(
 
     assert window.calls == []
     assert all(NOTE_WINDOW_POOL not in fused.candidate.ranks for fused in outcome.fused)
+
+
+# -- repack -----------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_fetch_whose_stage_two_ran_keeps_what_its_block_was_built_from(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    fact_index.upsert([_fact(f"Survey Office {n}") for n in range(3)])
+    request = _request("which survey office")
+
+    outcome = await _fetcher(index, executors).fetch_outcome(request)
+
+    packing = outcome.packing
+    assert packing is not None
+    assert packing.request == request
+    assert packing.window is None and packing.max_items is None
+    assert {
+        item.candidate.item_id for item in packing.items if isinstance(item, ScoredCandidate)
+    } == {scored.candidate.item_id for scored in outcome.selected}
+
+
+@pytest.mark.parametrize("case", ["off", "zero-budget", "index-rebuilding", "blank-query"])
+@pytest.mark.asyncio
+async def test_a_fetch_without_a_stage_two_keeps_no_packing(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors, case: str
+) -> None:
+    fact_index.upsert([_fact("Tidewater Survey")])
+    state = "index_rebuilding" if case == "index-rebuilding" else None
+    request = {
+        "off": _request("tidewater survey", serving=ServingProfile("off", "top")),
+        "zero-budget": _request("tidewater survey", budget=0),
+        "index-rebuilding": _request("tidewater survey"),
+        "blank-query": _request("   "),
+    }[case]
+
+    outcome = await _fetcher(index, executors, index_state=lambda: state).fetch_outcome(request)
+
+    if case == "blank-query":
+        # A blank query still runs stage 2, over no pools: what it packed is kept.
+        assert outcome.packing is not None and outcome.result.block_text is None
+    else:
+        assert outcome.packing is None
+
+
+@pytest.mark.asyncio
+async def test_repack_rebuilds_the_block_at_a_lower_budget_without_a_search(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    rows = [_fact(f"Survey Office {n}") for n in range(4)]
+    fact_index.upsert(rows)
+    index.script(*rows)
+    embedder = FakeEmbedder()
+    reranker = FakeReranker()
+    fetcher = _fetcher(index, executors, embedder=embedder, reranker=reranker)
+    outcome = await fetcher.fetch_outcome(_request("which survey office"))
+    assert len(outcome.result.items) == 4
+    searches, embeddings, reranks = list(index.calls), list(embedder.calls), list(reranker.calls)
+    # Room for the block without its last item line, so the last item no longer fits.
+    lines = outcome.result.block_text.splitlines()  # type: ignore[union-attr]
+    budget = FakeTokenCounter().count("\n".join(lines[:-2] + lines[-1:]))
+
+    repacked = fetcher.repack(outcome, budget)
+
+    assert (index.calls, embedder.calls, reranker.calls) == (searches, embeddings, reranks)
+    assert repacked.budget_tokens == repacked.stage.budget_tokens == budget
+    assert 0 < len(repacked.items) < len(outcome.result.items)
+    assert repacked.tokens <= budget
+    assert repacked.block_text is not None
+    assert repacked.tokens == FakeTokenCounter().count(repacked.block_text)
+    dispositions = [c.disposition for c in repacked.stage.candidates]
+    assert dispositions.count("injected") == len(repacked.items)
+    assert "dropped_budget" in dispositions
+    # The stage keeps the fetch's own record: its timings and how it used a prefetch.
+    assert repacked.timings == outcome.result.timings
+    assert repacked.stage.prefetch_reuse == outcome.result.stage.prefetch_reuse
+    assert [item.item_id for item in repacked.items] == [
+        item.item_id for item in outcome.result.items[: len(repacked.items)]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_repack_never_raises_the_budget_the_request_set(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    rows = [_fact(f"Survey Office {n}") for n in range(4)]
+    fact_index.upsert(rows)
+    index.script(*rows)
+    fetcher = _fetcher(index, executors)
+    outcome = await fetcher.fetch_outcome(_request("which survey office", budget=40))
+
+    repacked = fetcher.repack(outcome, 5000)
+
+    assert repacked.budget_tokens == 40
+    assert repacked.block_text == outcome.result.block_text
+
+
+def test_repack_without_packing_returns_the_result_unchanged(
+    index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    outcome = FetchOutcome(result=_empty_result())
+
+    assert _fetcher(index, executors).repack(outcome, 10) is outcome.result
+
+
+@pytest.mark.asyncio
+async def test_a_dated_request_keeps_its_windows_wording_after_a_repack(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    row = _fact("Survey Office North")
+    fact_index.upsert([row])
+    index.script(row)
+    fetcher = _fetcher(index, executors, session_window=StaticWindow([_window_note(rank=1)]))
+    outcome = await fetcher.fetch_outcome(_request(_YESTERDAY))
+    assert outcome.packing is not None and outcome.packing.window is not None
+    assert outcome.result.block_text is not None
+    note_lines = [line for line in outcome.result.block_text.splitlines() if "Order soil" in line]
+    assert len(note_lines) == 1
+
+    repacked = fetcher.repack(outcome, outcome.result.tokens)
+
+    assert repacked.block_text == outcome.result.block_text
+    assert note_lines[0] in repacked.block_text
+
+
+@pytest.mark.asyncio
+async def test_a_band_turns_repack_keeps_its_cut(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    config = _band_input(fact_index, index, entries=2)
+    fetcher = _band_fetcher(index, executors, config)
+    outcome = await fetcher.fetch_outcome(_request(_BAND_QUERY))
+    assert outcome.packing is not None and outcome.packing.max_items == 1
+
+    repacked = fetcher.repack(outcome, outcome.result.budget_tokens)
+
+    assert repacked.block_text == outcome.result.block_text
+    assert repacked.block_text is not None and PARTIAL_LINE in repacked.block_text
+    assert repacked.stage.need == outcome.result.stage.need
+
+
+def _empty_result() -> MemoryResult:
+    stage = MemoryStage(
+        ran=False,
+        skip_reason="off",
+        level="off",
+        tier="top",
+        block_version=2,
+        budget_tokens=0,
+        tokens=0,
+        degraded_reason=None,
+        prefetch_reuse="none",
+        reranked=0,
+        suppressed=0,
+        narrative_suppressed=0,
+        timings=FetchTimings(),
+        candidates=(),
+    )
+    return MemoryResult(
+        items=(),
+        block_text=None,
+        tokens=0,
+        budget_tokens=0,
+        degraded=False,
+        degraded_reason=None,
+        timings=FetchTimings(),
+        reranked=0,
+        suppressed=0,
+        narrative_suppressed=0,
+        stage=stage,
+    )
 
 
 # -- helpers ----------------------------------------------------------------------------------

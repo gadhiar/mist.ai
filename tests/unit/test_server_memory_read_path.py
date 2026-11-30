@@ -17,6 +17,7 @@ import pytest
 
 from backend import server
 from backend.errors import MemoryConfigError, MemoryIndexError, MemoryRerankError
+from backend.memory.models import ServingProfile
 from backend.realtime.degraded import DirectResponder
 from tests.unit.test_server_health_wiring import (  # noqa: F401 -- the fixture
     FakeIdleDispatcher,
@@ -70,15 +71,29 @@ class FakeDispatcher:
 
 
 def fake_read_path(recorder: Recorder) -> SimpleNamespace:
-    return SimpleNamespace(runtime=FakeMemoryRuntime(recorder), loader=FakeLoader(recorder))
+    return SimpleNamespace(
+        fetcher=SimpleNamespace(name="fetcher"),
+        runtime=FakeMemoryRuntime(recorder),
+        loader=FakeLoader(recorder),
+    )
 
 
 def note_path_for(session_id: str, first_utterance: str, first_day: str) -> str | None:
     return None
 
 
-def handler(**overrides: object) -> SimpleNamespace:
+def handler(recorder: Recorder | None = None, **overrides: object) -> SimpleNamespace:
+    """The live handler's fields the read path is built from; `attached` records each attach."""
+    attached: list[tuple[object, object]] = []
+
+    def attach_memory_read_path(fetcher: object, serving: object) -> None:
+        attached.append((fetcher, serving))
+        if recorder is not None:
+            recorder.add("attach")
+
     fields: dict[str, object] = {
+        "attached": attached,
+        "attach_memory_read_path": attach_memory_read_path,
         "event_store": SimpleNamespace(name="event-store"),
         "graph_store": SimpleNamespace(
             connection=SimpleNamespace(name="connection"),
@@ -159,11 +174,14 @@ async def test_returns_none_with_one_warning(recorder, caplog, runtime, knowledg
     assert result is None
     assert recorder.calls == []
     assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+    live = runtime.conversation_handler
+    if live is not None:
+        assert live.attached == []
 
 
 @pytest.mark.asyncio
-async def test_builds_off_the_loop_publishes_starts_then_listens(recorder):
-    live = handler()
+async def test_builds_off_the_loop_publishes_starts_listens_then_attaches(recorder):
+    live = handler(recorder)
     dispatcher = FakeDispatcher(recorder)
     sidecar = SimpleNamespace(name="sidecar")
     loop_thread = threading.current_thread()
@@ -171,7 +189,10 @@ async def test_builds_off_the_loop_publishes_starts_then_listens(recorder):
     result = await start(runtime_for(live), dispatcher=dispatcher, sidecar=sidecar)
 
     assert result is recorder.read_path
-    assert recorder.calls == ["build", "request_load", "start", "listener"]
+    assert recorder.calls == ["build", "request_load", "start", "listener", "attach"]
+    [(fetcher, serving)] = live.attached
+    assert fetcher is recorder.read_path.fetcher
+    assert serving() == ServingProfile("full", "top")
     assert recorder.threads["build"] is not loop_thread
     assert recorder.threads["request_load"] is not loop_thread
     assert server._memory_read_path is recorder.read_path
@@ -189,6 +210,34 @@ async def test_builds_off_the_loop_publishes_starts_then_listens(recorder):
     await dispatcher.listeners[0](SimpleNamespace())
 
     assert recorder.read_path.runtime.dirty == 1
+
+
+@pytest.mark.asyncio
+async def test_the_attached_resolver_reads_the_power_level_at_each_call(recorder):
+    live = handler(recorder)
+    levels = iter(["full", "low", "off"])
+
+    await server._start_memory_read_path(
+        runtime_for(live),
+        config(),
+        level=lambda: next(levels),
+        vault_sidecar=None,
+        dispatcher=None,
+    )
+
+    [(_, serving)] = live.attached
+    assert [serving().level for _ in range(3)] == ["full", "low", "off"]
+
+
+@pytest.mark.asyncio
+async def test_a_read_path_without_a_runtime_is_still_attached(recorder):
+    recorder.read_path.runtime = None
+    live = handler(recorder)
+
+    await start(runtime_for(live))
+
+    assert recorder.calls == ["build", "request_load", "attach"]
+    assert live.attached[0][0] is recorder.read_path.fetcher
 
 
 @pytest.mark.asyncio
@@ -242,13 +291,15 @@ async def test_an_index_or_reranker_error_logs_one_error_and_returns_none(
         raise error("cannot build")
 
     monkeypatch.setattr(server, "build_memory_read_path", build)
+    live = handler()
 
     with caplog.at_level(logging.ERROR, logger="backend.server"):
-        result = await start(runtime_for(handler()))
+        result = await start(runtime_for(live))
 
     assert result is None
     assert server._memory_read_path is None
     assert len([r for r in caplog.records if r.levelno == logging.ERROR]) == 1
+    assert live.attached == []
 
 
 def test_publishing_waits_for_the_lock(recorder):
@@ -304,6 +355,7 @@ class OrderedReadPath:
 
     def __init__(self, events: list[str]) -> None:
         self.events = events
+        self.fetcher = SimpleNamespace(name="fetcher")
         self.runtime = OrderedRuntime(events)
         self.loader = SimpleNamespace(request_load=lambda: None, release=lambda: None)
         self.published_at_close: object = "not closed"
@@ -366,6 +418,7 @@ def ordered_lifespan(lifespan_harness, monkeypatch, tmp_path):  # noqa: F811 -- 
     live = lifespan_harness.handler
     for name, value in vars(handler()).items():
         setattr(live, name, value)
+    live.attach_memory_read_path = lambda fetcher, serving: events.append("read path attached")
     lifespan_harness.configure(tts_enabled=False)
     return SimpleNamespace(
         events=events, read_path=read_path, dispatcher=dispatcher, built_kwargs=built_kwargs
@@ -385,6 +438,7 @@ async def test_lifespan_starts_the_read_path_after_the_dispatcher_and_hands_it_o
         "read path built",
         "read path started",
         "listener added",
+        "read path attached",
     ]
     assert published is ordered_lifespan.read_path
     # The read path got the started dispatcher: it listens on it and refreshes only on its marks.
