@@ -3,7 +3,9 @@
     python -m scripts.eval_harness.naturalness.runner --label <label> --vault <dir> \
         --sidecar <db> --source-root <path> --out-dir <dir> [--channel voice|text|both] \
         [--seeds 0,1] [--conv <id> ...] [--recall <file>] [--today YYYY-MM-DD] [--dry-run] \
-        [--server <url>]
+        [--server <url>] [--memory-index <db> --event-store <db>] [--memory-deadline-ms N] \
+        [--memory on|off] [--profile on|off] [--memory-budget N] [--memory-select-k K] \
+        [--graph-readonly]
 
 The handler is the one `build_conversation_handler` wires, so a turn takes the production path:
 open, stream, commit. Only its edges are the runner's: the vault and the sidecar are copies in a
@@ -21,6 +23,12 @@ with no text, path or heading of any vault note), `summary.json` and `meta.json`
 `--today` fixes the handler's clock at noon on that date in `MIST_TIMEZONE` (UTC when unset)
 for the build, then restores the environment. `--recall` runs each question of a recall file as
 a one-turn voice conversation `recall-<id>`, seed 0, on the arm `voice-<label>`.
+
+The memory arms (`memory.py`): `--memory-index` with `--event-store` builds the memory read
+path over copies of both, closed at the end of every run; `--memory off`, `--profile off`,
+`--memory-budget` and `--memory-select-k` give the `-n`, `-u` and `-k` arms. `--graph-readonly`
+replaces the null graph with the graph the `NEO4J_*` environment names, opened read-only
+(`readonly_graph.py`).
 """
 
 from __future__ import annotations
@@ -56,8 +64,9 @@ from backend.llm.models import LLMRequest, LLMResponse
 from backend.llm.provider import StreamingLLMProvider
 from backend.vault.sidecar_index import VaultSidecarIndex
 
-from . import EVAL_PATH, HarnessError, load_conversations, load_eval, run_cli
+from . import EVAL_PATH, HarnessError, load_conversations, load_eval, memory, run_cli
 from .markers import FORCED_KEYS, markers, percentile
+from .readonly_graph import connect_from_env
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 FIRST_SEGMENT_MIN_CHARS = 40
@@ -455,6 +464,16 @@ def _parse_seeds(value: str) -> list[int]:
     return seeds
 
 
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{value!r} is not an integer") from exc
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"{value!r} is not positive")
+    return number
+
+
 def retrieval_summary(scope: TurnScope, vault_root: str) -> dict[str, Any]:
     """What the auto-inject gave the turn, by row shape only: no text, path or heading."""
     trace = scope.trace.build() if scope.trace is not None else {}
@@ -676,8 +695,13 @@ def run_eval(
     llm_provider: StreamingLLMProvider,
     embedding_generator: Any,
     register_prompt: str | None = None,
+    memory_builder: Any = None,
 ) -> int:
-    """Run the eval with the given edges; exit 2 on a refused input."""
+    """Run the eval with the given edges; exit 2 on a refused input.
+
+    `memory_builder` stands in for `build_memory_read_path`; None resolves the backend's at
+    run time, and `memory.ABSENT` is an image without it.
+    """
     return run_cli(
         lambda a: _run(
             a,
@@ -685,6 +709,7 @@ def run_eval(
             llm_provider=llm_provider,
             embedding_generator=embedding_generator,
             register_prompt=register_prompt,
+            memory_builder=memory_builder,
         ),
         args,
     )
@@ -697,13 +722,18 @@ def _run(
     llm_provider: StreamingLLMProvider,
     embedding_generator: Any,
     register_prompt: str | None,
+    memory_builder: Any,
 ) -> int:
+    memory.check_flags(args)
     instant = parse_today(args.today)
     plays = plan_conversations(args)
     if not args.vault.is_dir():
         raise HarnessError("--vault is not a directory")
     work = Path(tempfile.mkdtemp(prefix="naturalness-"))
     sidecar: VaultSidecarIndex | None = None
+    connection: Any = None
+    event_store: Any = None
+    read_path: Any = None
     try:
         vault_copy = work / "vault"
         shutil.copytree(args.vault, vault_copy)
@@ -725,6 +755,10 @@ def _run(
                 config.llm, "voice_thinking_budget_tokens", None
             ),
             "dry_run": args.dry_run,
+            "profile": args.profile,
+            "memory_deadline_ms": args.memory_deadline_ms,
+            "memory_budget": args.memory_budget,
+            "memory_select_k": args.memory_select_k,
         }
         if args.sidecar is not None:
             db_copy = work / "sidecar.db"
@@ -741,27 +775,50 @@ def _run(
                 raise HarnessError(f"the sidecar copy does not open: {exc}") from exc
         else:
             meta["sidecar"] = None
+        # The read path's builder and the copies of its stores; an image without the builder
+        # runs without the fetch and copies nothing.
+        builder: Any = None
+        index_copy: Path | None = None
+        events_copy: Path | None = None
+        if memory.wanted(args):
+            builder = memory_builder if memory_builder is not None else memory.default_builder()
+            if builder is not memory.ABSENT:
+                index_copy = memory.copy_store(args.memory_index, work / "memory_index.db")
+                events_copy = memory.copy_store(args.event_store, work / "event_store.db")
         run_config = dataclasses.replace(
             config,
             event_store=dataclasses.replace(config.event_store, enabled=False),
             vault=dataclasses.replace(config.vault, enabled=True, root=str(vault_copy)),
             sidecar_index=sidecar_config if sidecar is not None else config.sidecar_index,
         )
+        run_config = memory.arm_config(run_config, args, index_copy)
+        meta["auto_inject"] = run_config.auto_inject_docs
+        meta["event_store"] = "copy, read path only" if events_copy is not None else "off"
         mist_context = seed_mist_context(vault_copy / "seed")
         no_model = _NoModelProvider(getattr(llm_provider, "model", "dry-run"))
         timed = _TimedProvider(no_model if args.dry_run else llm_provider)
-        connection = _NullGraphConnection()
+        null_graph = _NullGraphConnection()
+        connection = connect_from_env() if args.graph_readonly else null_graph
+        graph_store = GraphStore(null_graph, embedding_generator)
         with fixed_clock(instant):
             handler = build_conversation_handler(
                 run_config,
                 llm_provider=timed,
                 vault_writer=None,
                 vault_sidecar=sidecar,
-                graph_store=GraphStore(connection, embedding_generator),
+                graph_store=graph_store,
                 vector_store=_NullVectorStore(),
                 conversation_llm_provider=timed,
                 register_prompt=register_prompt,
             )
+        # Built over the null graph, whose writes are dropped: the build MERGEs MIST's identity
+        # node (`build_extraction_pipeline`), which a read-only graph would refuse. The handler,
+        # the retriever and the tools read `graph_store.connection` at each call, so the turns
+        # run on `connection`. The extraction pipeline keeps the null graph's executor, and it
+        # never runs here: with the event store off, a commit queues no extraction.
+        graph_store.connection = connection
+        if args.graph_readonly:
+            meta["graph"] = "read-only"
 
         async def identity() -> MistContext:
             return mist_context
@@ -772,6 +829,27 @@ def _run(
         if attach_host is not None:
             attach_host(_SilentCapabilityHost())
         meta["capability_host"] = "silent" if attach_host is not None else "none"
+        if args.profile == "off":
+            meta["profiles_removed"] = memory.remove_profile(handler, vault_copy)
+        if args.memory == "off":
+            meta["memory"] = "off"
+        elif not memory.wanted(args):
+            meta["memory"] = "no index"
+        elif builder is memory.ABSENT:
+            meta["memory"] = "unavailable"
+        else:
+            event_store = memory.open_event_store(events_copy)
+            read_path = memory.build(
+                builder,
+                run_config,
+                event_store=event_store,
+                handler=handler,
+                embedding_generator=embedding_generator,
+                vault_sidecar=sidecar,
+                profile_path=None if args.profile == "off" else memory.profile_path(handler),
+                vault_root=str(vault_copy),
+            )
+            meta["memory"] = memory.attach(handler, read_path)
         placement = run_config.context_budget.delta_placement
         meta["delta_placement"] = placement
         args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -789,14 +867,32 @@ def _run(
                 json.dumps(summary, indent=1), encoding="utf-8"
             )
         meta["turns"] = 0 if args.dry_run else len(records)
-        meta["graph_writes_dropped"] = connection.writes_dropped
+        meta["graph_writes_dropped"] = null_graph.writes_dropped
         (args.out_dir / "meta.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
         print(json.dumps({"turns": meta["turns"], "arms": meta["arms"], "dry_run": args.dry_run}))
         return 0
     finally:
-        if sidecar is not None:
-            sidecar.close()
-        shutil.rmtree(work, ignore_errors=True)
+        # Every path closes what it opened, a failed run included; the read path first, since
+        # it reads the event store and the sidecar. Each step sits in a `finally` of the one
+        # before, so a step that raises still leaves the rest to run, and the work directory
+        # with its copies of private stores is always removed.
+        try:
+            if read_path is not None:
+                asyncio.run(read_path.aclose())
+        finally:
+            try:
+                if event_store is not None:
+                    event_store.close()
+            finally:
+                try:
+                    if connection is not None:
+                        connection.disconnect()
+                finally:
+                    try:
+                        if sidecar is not None:
+                            sidecar.close()
+                    finally:
+                        shutil.rmtree(work, ignore_errors=True)
 
 
 async def _play_all(
@@ -831,6 +927,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--recall", type=Path, default=None)
     parser.add_argument("--today", default=None)
     parser.add_argument("--dry-run", action="store_true")
+    memory_args = parser.add_argument_group("memory arms")
+    memory_args.add_argument(
+        "--memory-index", type=Path, default=None, help="a fact index to copy (with --event-store)"
+    )
+    memory_args.add_argument(
+        "--event-store",
+        type=Path,
+        default=None,
+        help="an event store to copy (with --memory-index)",
+    )
+    memory_args.add_argument(
+        "--memory-deadline-ms", type=_positive_int, default=memory.DEFAULT_DEADLINE_MS
+    )
+    memory_args.add_argument("--memory", choices=("on", "off"), default="on")
+    memory_args.add_argument("--profile", choices=("on", "off"), default="on")
+    memory_args.add_argument("--memory-budget", type=_positive_int, default=None)
+    memory_args.add_argument("--memory-select-k", type=_positive_int, default=None)
+    memory_args.add_argument(
+        "--graph-readonly",
+        action="store_true",
+        help="answer the knowledge tools from the NEO4J_* graph, opened read-only",
+    )
     return parser
 
 

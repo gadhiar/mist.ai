@@ -6,16 +6,18 @@
         [--judgements-b <file>] [--out <file>]
 
 The recall file holds one JSON object per line: `qid`, `question`, `reference` (what MIST
-could draw on to answer). `runner --recall` plays each question as conv `recall-<qid>`. A
+could draw on to answer), and optionally `kind`, which must agree with the qid, and a fact's ref
+as `source`. `runner --recall` plays each question as conv `recall-<qid>`. A
 sheet shows each question with its reference once, then seed 0 of every arm's reply, labelled
 `r1, r2, ...` in an order shuffled once per question by a fixed hash; the key file maps
 `qid r<k>` to the variant. The references are the user's own material, so sheets, keys and
 judged lines stay in the run directory.
 
-A recall line reads `<qid> r<k> used|missed|wrong`. The kind comes from the qid: `d...` is a
-recency question, anything else content. `score` reports each arm's marks per kind, a paired
-sign test on `used` (ties dropped) of every arm against each reference arm present, kappa on
-`used` with a second judge, and the rule inputs. Exit codes as `score`. Standard library only.
+A recall line reads `<qid> r<k> used|missed|wrong`. The kind comes from the qid: `f...` is a
+fact question, `d...` a recency question, anything else content. `score` reports each arm's
+marks per kind, a paired sign test on `used` (ties dropped) of every arm against each reference
+arm present, overall and per kind, kappa on `used` with a second judge, and the rule inputs.
+Exit codes as `score`. Standard library only.
 """
 
 from __future__ import annotations
@@ -39,7 +41,9 @@ RECALL_MARKS = ("used", "missed", "wrong")
 # Every arm is sign-tested against each of these the sheet holds: the candidate, production,
 # and the same-day control on `main` (G6 reads `voice-after` against `voice-main`).
 RECALL_REFERENCES = ("voice-cand", "voice-prod", "voice-main")
-RECALL_KINDS = ("all", "content", "recency")
+RECALL_KINDS = ("all", "content", "fact", "recency")
+G6_CONTROL_P = 0.2
+"""G6 holds unless the control's win on `used` has p at or below this (v2's rule)."""
 
 _INSTRUCTIONS = (
     "Each question comes with its reference: what MIST could draw on to answer it. Mark every "
@@ -51,7 +55,9 @@ _INSTRUCTIONS = (
 
 
 def recall_kind(qid: str) -> str:
-    """`d...` is a recency question; anything else is content."""
+    """`f...` is a fact question, `d...` a recency question; anything else is content."""
+    if qid.startswith("f"):
+        return "fact"
     return "recency" if qid.startswith("d") else "content"
 
 
@@ -59,7 +65,8 @@ def read_recall_file(path: Path) -> dict[str, dict[str, Any]]:
     """The recall file's rows by qid.
 
     Raises:
-        HarnessError: A row lacks `qid`, `question` or `reference`, or a qid repeats.
+        HarnessError: A row lacks `qid`, `question` or `reference`, a qid repeats, or a row's
+            `kind` disagrees with the kind its qid gives, which the scorer reads.
     """
     rows: dict[str, dict[str, Any]] = {}
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
@@ -68,6 +75,11 @@ def read_recall_file(path: Path) -> dict[str, dict[str, Any]]:
         row = json.loads(line)
         if not all(row.get(k) for k in ("qid", "question", "reference")):
             raise HarnessError(f"{path.name}:{number}: needs qid, question and reference")
+        if row.get("kind") is not None and row["kind"] != recall_kind(row["qid"]):
+            raise HarnessError(
+                f"{path.name}:{number}: kind {row['kind']!r} disagrees with qid {row['qid']}, "
+                f"which reads as {recall_kind(row['qid'])!r}"
+            )
         if row["qid"] in rows:
             raise HarnessError(f"{path.name}:{number}: qid {row['qid']} appears twice")
         rows[row["qid"]] = row
@@ -175,9 +187,14 @@ def recall_rules(arms: dict[str, Any], comparisons: dict[str, Any]) -> dict[str,
     stats = comparisons.get("voice-after vs voice-main")
     if stats is not None:
         # G6: `voice-after`'s `used` share is no lower than `voice-main`'s by the paired sign
-        # test, so it holds unless the control's win has p <= 0.2. An equal result holds.
+        # test, so each half holds unless the control's win has p <= 0.2. An equal result
+        # holds. v3 reads it overall and on fact questions, and G6 needs both halves.
         rules["g6_control_p"] = stats["all"]["p_ref_better"]
-        rules["g6_holds"] = rules["g6_control_p"] > 0.2
+        rules["g6_overall_holds"] = rules["g6_control_p"] > G6_CONTROL_P
+        rules["g6_fact_control_p"] = stats["fact"]["p_ref_better"]
+        rules["g6_fact_questions"] = stats["fact"]["questions"]
+        rules["g6_fact_holds"] = rules["g6_fact_control_p"] > G6_CONTROL_P
+        rules["g6_holds"] = rules["g6_overall_holds"] and rules["g6_fact_holds"]
     if "voice-after" in arms:
         rules["after_recency_used"] = arms["voice-after"]["recency"]["used"]
         rules["after_recency_questions"] = arms["voice-after"]["recency"]["n"]

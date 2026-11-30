@@ -180,6 +180,94 @@ class TestG6:
         assert rules["g6_holds"] is True
 
 
+def _score(tmp_path: Path, marks: dict[str, dict[str, str]]) -> dict:
+    key_path, judged = _key_and_marks(tmp_path, marks)
+    out = tmp_path / "score.json"
+    assert recall.main(
+        ["score", "--key", str(key_path), "--judgements", str(judged), "--out", str(out)]
+    ) == 0  # fmt: skip
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+class TestThreeKinds:
+    """Content, fact and recency questions, kind read from the qid; G6 overall and on facts."""
+
+    @staticmethod
+    def _marks() -> dict[str, dict[str, str]]:
+        # Content: voice-after wins c01-c04. Facts: the control wins f01-f03, f04 is a tie.
+        # Recency: both use d01.
+        after: dict[str, str] = {}
+        main: dict[str, str] = {}
+        for qid in ("c01", "c02", "c03", "c04"):
+            after[qid], main[qid] = "used", "missed"
+        for qid in ("f01", "f02", "f03"):
+            after[qid], main[qid] = "missed", "used"
+        after["f04"] = main["f04"] = "used"
+        after["d01"] = main["d01"] = "used"
+        after["f03"] = "wrong"
+        return {"voice-after": after, "voice-main": main}
+
+    def test_kinds_come_from_the_qid(self) -> None:
+        assert recall.RECALL_KINDS == ("all", "content", "fact", "recency")
+        assert [recall.recall_kind(q) for q in ("c01", "f01", "d01", "x7")] == [
+            "content", "fact", "recency", "content",
+        ]  # fmt: skip
+
+    def test_rates_per_kind_and_the_fact_sign_test(self, tmp_path: Path) -> None:
+        result = _score(tmp_path, self._marks())
+        after = result["arms"]["voice-after"]
+        assert after["fact"] == {"n": 4, "used": 1, "missed": 2, "wrong": 1, "used_rate": 0.25}
+        assert after["content"]["used"] == 4 and after["content"]["n"] == 4
+        assert after["recency"] == {"n": 1, "used": 1, "missed": 0, "wrong": 0, "used_rate": 1.0}
+        assert after["all"]["n"] == 9
+        stats = result["comparisons"]["voice-after vs voice-main"]
+        assert (stats["fact"]["arm_wins"], stats["fact"]["ref_wins"]) == (0, 3)
+        # P(X >= 3), X ~ Bin(3, 1/2) = 1/8.
+        assert stats["fact"]["p_ref_better"] == 0.125
+        assert (stats["all"]["arm_wins"], stats["all"]["ref_wins"]) == (4, 3)
+
+    def test_g6_fails_on_facts_while_it_holds_overall(self, tmp_path: Path) -> None:
+        rules = _score(tmp_path, self._marks())["rules"]
+        # Overall the control wins 3 of 7: P(X >= 3), X ~ Bin(7, 1/2) = 99/128.
+        assert rules["g6_control_p"] == round(99 / 128, 4)
+        assert rules["g6_overall_holds"] is True
+        assert rules["g6_fact_control_p"] == 0.125
+        assert rules["g6_fact_holds"] is False
+        assert rules["g6_holds"] is False
+
+    def test_g6_holds_when_both_halves_hold(self, tmp_path: Path) -> None:
+        marks = self._marks()
+        marks["voice-after"].update(f01="used", f02="used", f03="used")
+        rules = _score(tmp_path, marks)["rules"]
+        assert rules["g6_fact_control_p"] == 1.0
+        assert rules["g6_overall_holds"] is True and rules["g6_fact_holds"] is True
+        assert rules["g6_holds"] is True
+
+    def test_the_sheet_names_the_fact_kind(self, tmp_path: Path) -> None:
+        rows = QUESTIONS + [
+            {"qid": "f01", "kind": "fact", "question": "Where do I work?", "reference": "At home.",
+             "source": "fact:abc"},
+        ]  # fmt: skip
+        run = _run_dir(tmp_path, "run", ["voice-after"], ["c01", "f01"])
+        code = recall.main(
+            ["sheet", "--recall", str(_recall_file(tmp_path, rows)), "--run-dir", str(run),
+             "--out-dir", str(tmp_path / "s"), "--key-out", str(tmp_path / "k.json")]  # fmt: skip
+        )
+        assert code == 0
+        text = (tmp_path / "s" / "recall-01.txt").read_text(encoding="utf-8")
+        assert "## f01 (fact)" in text
+        assert "fact:abc" not in text
+
+    def test_a_kind_that_disagrees_with_the_qid_exits_2(self, tmp_path: Path) -> None:
+        rows = [{"qid": "c01", "kind": "fact", "question": "Where?", "reference": "Home."}]
+        run = _run_dir(tmp_path, "run", ["voice-after"], ["c01"])
+        code = recall.main(
+            ["sheet", "--recall", str(_recall_file(tmp_path, rows)), "--run-dir", str(run),
+             "--out-dir", str(tmp_path / "s"), "--key-out", str(tmp_path / "k.json")]  # fmt: skip
+        )
+        assert code == 2
+
+
 class TestJudgeLines:
 
     def test_second_judge_kappa(self, tmp_path: Path) -> None:

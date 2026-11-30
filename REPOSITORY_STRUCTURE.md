@@ -73,7 +73,9 @@ Python backend repository. Frontend is in a separate repo at `./mist-frontend/` 
     - `markers.py` - The forced-reply markers each reply is checked for
     - `worksheet.py`, `pairs.py`, `owner_sheet.py` - Blinded judge worksheets, forced-choice pair sheets and the owner sheet, each with a separate key
     - `score.py`, `score_pairs.py` - Sign tests, agreement and verdicts over the judged lines
-    - `recall.py` - The recall sub-eval: blinded recall sheets and the scorer of used, missed and wrong
+    - `recall.py` - The recall sub-eval: blinded recall sheets and the scorer of used, missed and wrong, by content, fact and recency question
+    - `memory.py` - The runner's memory arms: builds the memory read path over copies of the fact index and the event store (`--memory-index`, `--event-store`, `--memory`, `--profile`, `--memory-budget`, `--memory-select-k`, `--memory-deadline-ms`)
+    - `readonly_graph.py` - The Neo4j connection behind `--graph-readonly`: every session opens in read access mode, and a write raises
 - `daily/` - The daily instance's host tools
   - `instance.py` - Host CLI for a daily instance root (init, release-build, up, status, gaming mode, night extraction, backups, restore drill, promote)
   - `volume_safety.py` - Refuses `down -v`, `rm -v` and `volume rm` before any `instance.py` command runs
