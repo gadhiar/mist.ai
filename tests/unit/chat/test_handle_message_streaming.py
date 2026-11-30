@@ -700,6 +700,44 @@ class TestFillerBackstop:
         assert [s.segment.text for s in first_feed] == [tokens[0].text]
         assert first_feed[0].segment.end_char == len(tokens[0].text)
 
+    # The whitespace after the opener is split across two chunks, so the answer's chunk starts
+    # with a space. Its first comma ends a 39-character clause: one short of the minimum once
+    # that space is skipped, as TTS skips it.
+    SPLIT_WS_CHUNKS = [
+        "Great question! ",
+        " Paris has been the capital a long time,",
+        " and it sits on the Seine.",
+    ]
+
+    @pytest.mark.asyncio
+    async def test_first_clause_measured_past_whitespace_left_by_a_dropped_opener(self):
+        from backend.realtime.budget import SegmenterConfig
+        from backend.realtime.segmenter import SpeechSegmenter
+
+        handler = _filler_handler([ScriptedPass(chunks=self.SPLIT_WS_CHUNKS)])
+        min_chars = handler.config.llm.voice_first_segment_min_chars
+        assert len("Paris has been the capital a long time,") == min_chars - 1
+
+        tokens, _ = await self._tts_turn(handler)
+        segmenter = SpeechSegmenter(SegmenterConfig(first_segment_min_chars=min_chars))
+        first_feed = segmenter.feed(tokens[0].text, tokens[0].is_error)
+
+        assert [t.text for t in tokens] == [
+            "Paris has been the capital a long time, and it sits on the Seine."
+        ]
+        assert [s.segment.text for s in first_feed] == [tokens[0].text]
+
+    @pytest.mark.asyncio
+    async def test_split_whitespace_stream_without_the_backstop_is_unchanged(self):
+        handler = _filler_handler([ScriptedPass(chunks=self.SPLIT_WS_CHUNKS)], backstop=False)
+
+        tokens, _ = await self._tts_turn(handler)
+
+        assert [t.text for t in tokens] == [
+            "Great question!  Paris has been the capital a long time,",
+            " and it sits on the Seine.",
+        ]
+
     @pytest.mark.asyncio
     async def test_tts_turn_without_the_backstop_is_unchanged(self):
         reply = self.TTS_REPLY
