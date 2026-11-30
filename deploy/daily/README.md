@@ -169,7 +169,7 @@ contract ... predates 1.4.0", until the service is upgraded
 
 1. Rebuild and restart, from the same tag, each extraction service that runs outside the
    instance (`docker-compose.extraction.yml` on the workstation,
-   `docker/extraction/compose.host.yml` on the extraction host), and check that its `/v1/info`
+   `docker/extraction/compose.host.yml` on the remote host), and check that its `/v1/info`
    reports contract 1.4.0 or later.
 2. Then `switch <tag>`. The instance's own backend calls only its own `mist-extraction`, and
    there the order holds by itself: `mist-extraction:<tag>` is built from the same archive as
