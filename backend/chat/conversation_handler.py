@@ -1053,6 +1053,25 @@ async def _run_after(previous: asyncio.Task[str] | None, run: Callable[[], Await
     return await run()
 
 
+def _call_actions(
+    records: Sequence[ActionRecord], redact: Callable[[str], str]
+) -> list[dict[str, str]]:
+    """The `actions` of a capability call's `tool_calls` entry: one per record, in order.
+
+    `args` is the record's `args_summary` through `redact`, so the row, which extraction
+    reads, never holds what the client payloads would not.
+    """
+    return [
+        {
+            "tool": record.tool,
+            "capability": record.capability,
+            "status": record.outcome.status,
+            "args": redact(record.args_summary),
+        }
+        for record in records
+    ]
+
+
 def _only_capability_calls(tool_calls: Sequence[dict[str, object]]) -> bool:
     """True when the turn made at least one tool call and every one was a capability call.
 
@@ -1846,6 +1865,7 @@ class ConversationHandler:
         call_index: int,
         received_at: float,
         place_result: Callable[[dict[str, object]], None] | None = None,
+        entry: dict[str, object] | None = None,
     ) -> str:
         """Run one capability call through the host and put its result on `scope`.
 
@@ -1854,6 +1874,10 @@ class ConversationHandler:
         result emits its tool-event pair (`_capability_tool_events`), then the result's own
         payloads follow: the same payloads `decide_proposal` sends for a call. Returns the tool
         message content the next pass reads. `place_result` is `_run_dispatched_tool`'s.
+
+        `entry` is the call's `scope.tool_calls` entry. It gains `actions` only once the host
+        returns, so an entry still running at commit carries none: the row cannot say what
+        ran, and marks it `effect_unknown` instead.
         """
         result = await host.call(
             scope.session_id,
@@ -1863,6 +1887,8 @@ class ConversationHandler:
             call_index=call_index,
             received_at=received_at,
         )
+        if entry is not None:
+            entry["actions"] = _call_actions(result.records, host.redact)
         for record in result.records:
             for payload in _capability_tool_events(record, host.redact):
                 scope.emit(payload)
@@ -1925,13 +1951,12 @@ class ConversationHandler:
             # Listed on the scope at dispatch, before any await, so a turn
             # cancelled while the tool runs still records it.
             scope.tool_dispatched = True
-            scope.tool_calls.append(
-                {
-                    "name": tc.name,
-                    "args": tc.arguments,
-                    "kind": "knowledge" if owner is None else "capability",
-                }
-            )
+            entry: dict[str, object] = {
+                "name": tc.name,
+                "args": tc.arguments,
+                "kind": "knowledge" if owner is None else "capability",
+            }
+            scope.tool_calls.append(entry)
             call_index = len(scope.tool_calls)
 
             run: Callable[[], Awaitable[str]]
@@ -1954,6 +1979,7 @@ class ConversationHandler:
                     call_index=call_index,
                     received_at=received_at,
                     place_result=_placer(position),
+                    entry=entry,
                 )
             # Each tool runs as its own task held by the scope and is awaited
             # through `asyncio.shield`: cancelling this stream (a barge-in)
@@ -1993,17 +2019,18 @@ class ConversationHandler:
 
         Nothing runs and nothing is emitted, so the client sees no tool event for them; the
         entries and results keep the row and history honest about what the model asked for.
+        A capability entry carries `actions: []`, since nothing ran.
         """
         for tc in tool_calls:
             owner = host.owner(tc, session_id) if host is not None else None
             logger.info("[TOOLS] Not run (%s): %s", _ROUND_LIMIT_REASON, tc.name)
-            scope.tool_calls.append(
-                {
-                    "name": tc.name,
-                    "args": tc.arguments,
-                    "kind": "knowledge" if owner is None else "capability",
-                }
-            )
+            entry: dict[str, object] = {"name": tc.name, "args": tc.arguments}
+            if owner is None:
+                entry["kind"] = "knowledge"
+            else:
+                entry["kind"] = "capability"
+                entry["actions"] = []
+            scope.tool_calls.append(entry)
             scope.tool_results.append(
                 {"name": tc.name, "result": _ROUND_LIMIT_RESULT, "tool_call_id": tc.id}
             )

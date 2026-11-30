@@ -20,7 +20,7 @@ import pytest
 
 from backend.chat.conversation_handler import KNOWLEDGE_TOOL_SCHEMAS
 from backend.chat.stream_events import Token
-from backend.chat.turn_scope import TurnRequest
+from backend.chat.turn_scope import TurnDelivery, TurnRequest
 from tests.mocks.streaming_llm import ScriptedPass
 from tests.unit.chat.test_capability_turns import (
     FakeHost,
@@ -151,6 +151,11 @@ class TestToolRounds:
             "alarms.set",
             "timers.start",
             "query_vault",
+        ]
+        # A call that never ran carries no action; a knowledge call carries no `actions` key.
+        assert scopes[0].tool_calls[-2:] == [
+            {"name": "timers.start", "args": {}, "kind": "capability", "actions": []},
+            {"name": "query_vault", "args": {"query": "keys"}, "kind": "knowledge"},
         ]
         results = {r["tool_call_id"]: json.loads(r["result"]) for r in scopes[0].tool_results}
         for call_id in ("call-4", "call-5"):
@@ -397,3 +402,76 @@ class TestConcurrentOwners:
         release.set()
         assert await scope.wait_tools(5) is True
         assert [r["tool_call_id"] for r in scope.tool_results] == ["call-1", "call-2"]
+
+    @pytest.mark.asyncio
+    async def test_an_entry_still_running_at_commit_keeps_effect_unknown_and_no_actions(self):
+        host = FakeHost()
+        release = asyncio.Event()
+
+        async def _slow_lights(tool_call: Any) -> Any:
+            await release.wait()
+            return result(record(tool="lights.power", capability="lights", tool_call_id="call-1"))
+
+        host.scripts["lights.power"] = _slow_lights
+        handler, _provider, store = make_handler(
+            [
+                ScriptedPass(
+                    tool_calls=[
+                        call("lights.power", "call-1"),
+                        call("timers.start", "call-2"),
+                        call("query_vault", "call-3", query="keys"),
+                    ]
+                ),
+                ScriptedPass(chunks=["Unused."]),
+            ],
+            host=host,
+        )
+        scope = handler.open_turn(
+            TurnRequest(session_id="s1", user_text="go", origin="text", channel="text")
+        )
+
+        async def _drain() -> None:
+            async for _event in handler.stream_turn(scope):
+                pass
+
+        task = asyncio.create_task(_drain())
+        for _ in range(200):
+            if len(scope.tool_results) == 2:
+                break
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        handler.commit_turn(
+            scope,
+            TurnDelivery(
+                outcome="interrupted",
+                delivered_text="",
+                stt_model=None,
+                tts_model=None,
+                tool_effect_unknown=True,
+            ),
+        )
+        release.set()
+        assert await scope.wait_tools(5) is True
+
+        # Committed while the lights call ran: its entry keeps `effect_unknown` and carries
+        # no actions, even though the call finished later.
+        [event] = store.events
+        assert event.tool_calls == [
+            {"name": "lights.power", "args": {}, "kind": "capability", "effect_unknown": True},
+            {
+                "name": "timers.start",
+                "args": {},
+                "kind": "capability",
+                "actions": [
+                    {
+                        "tool": "timers.start",
+                        "capability": "alarms",
+                        "status": "ok",
+                        "args": "minutes=10",
+                    }
+                ],
+            },
+            {"name": "query_vault", "args": {"query": "keys"}, "kind": "knowledge"},
+        ]

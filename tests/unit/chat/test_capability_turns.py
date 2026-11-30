@@ -885,6 +885,106 @@ class TestRecordedAnsweredBy:
         assert [e.answered_by for e in store.events] == ["model"]
 
 
+# --- What each recorded tool call carries -------------------------------------
+
+
+def action(
+    tool: str = "timers.start",
+    capability: str = "alarms",
+    status: str = "ok",
+    args: str = "minutes=10",
+) -> dict[str, str]:
+    """One `actions` item of a capability entry, as the turn row records it."""
+    return {"tool": tool, "capability": capability, "status": status, "args": args}
+
+
+VAULT_ENTRY = {"name": "query_vault", "args": {"query": "keys"}, "kind": "knowledge"}
+
+
+async def row_entries(host: FakeHost, *calls: LLMToolCall) -> list[dict[str, Any]]:
+    """Run one turn of `calls` plus a knowledge call and return the row's `tool_calls`.
+
+    The knowledge call makes the row a model turn, which keeps its tool calls whatever the
+    commit does with a turn of capability calls only. History keeps the same entries.
+    """
+    handler, _provider, store = make_handler(
+        [
+            ScriptedPass(tool_calls=[*calls, call("query_vault", "call-9", query="keys")]),
+            ScriptedPass(chunks=["Done."]),
+        ],
+        host=host,
+    )
+    await collect(handler)
+    [event] = store.events
+    assert handler.sessions["s1"].messages[-1].tool_calls == event.tool_calls
+    return event.tool_calls
+
+
+class TestRecordedToolCalls:
+    """Each `tool_calls` entry carries `kind`; a capability entry carries its `actions`."""
+
+    @pytest.mark.asyncio
+    async def test_a_capability_entry_carries_one_action_per_record(self):
+        entries = await row_entries(FakeHost(), call("timers.start", "call-1", minutes=10))
+
+        assert entries == [
+            {
+                "name": "timers.start",
+                "args": {"minutes": 10},
+                "kind": "capability",
+                "actions": [action()],
+            },
+            VAULT_ENTRY,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_action_keeps_the_records_status_and_redacted_args(self):
+        host = FakeHost()
+
+        async def _refused(tool_call: LLMToolCall) -> ToolCallResult:
+            return result(record(status="invalid_args", args_summary=f'{{"key": "{SECRET}"}}'))
+
+        host.scripts["timers.start"] = _refused
+
+        entries = await row_entries(host, call("timers.start", "call-1"))
+
+        assert entries[0]["actions"] == [action(status="invalid_args", args='{"key": "***"}')]
+
+    @pytest.mark.asyncio
+    async def test_a_use_tool_entry_carries_its_inner_tools_records(self):
+        entries = await row_entries(FakeHost(), call(USE_TOOL, "call-1", tool="alarms.set"))
+
+        assert entries[0]["kind"] == "capability"
+        assert entries[0]["actions"] == [action(tool="alarms.set")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("approve", [True, False])
+    async def test_a_confirmation_entry_carries_what_its_yes_ran(self, approve: bool):
+        host = FakeHost()
+        ran = record(tool="lights.power", capability="lights", args_summary="bedroom off")
+
+        async def _decide(tool_call: LLMToolCall) -> ToolCallResult:
+            return result(ran) if tool_call.arguments["approve"] else result()
+
+        host.scripts["confirmation.decide"] = _decide
+
+        entries = await row_entries(host, call("confirmation.decide", "call-1", approve=approve))
+
+        expected = [action(tool="lights.power", capability="lights", args="bedroom off")]
+        assert entries[0]["actions"] == (expected if approve else [])
+
+    @pytest.mark.asyncio
+    async def test_a_find_tools_entry_carries_no_action(self):
+        entries = await row_entries(FakeHost(), call(FIND_TOOLS, "call-1", query="music"))
+
+        assert entries[0] == {
+            "name": FIND_TOOLS,
+            "args": {"query": "music"},
+            "kind": "capability",
+            "actions": [],
+        }
+
+
 # --- The switch_form description ----------------------------------------------
 
 

@@ -111,7 +111,15 @@ class ConversationTurnEvent:
     # RAG context (what retrieval injected)
     retrieval_context: dict[str, Any] | None = None
 
-    # Tool usage
+    # Tool usage: one entry per call, in call order:
+    #   {"name": str, "args": dict, "kind": "knowledge" | "capability",
+    #    "actions": [{"tool": str, "capability": str, "status": str, "args": str}],
+    #    "effect_unknown": true}
+    # `actions` is on capability entries only: one per record the call produced, `args`
+    # being the record's redacted `args_summary`. `use_tool` records its inner tool,
+    # `confirmation.decide` what its yes ran (a no, nothing), `find_tools` nothing, and a
+    # call past the round limit nothing. `effect_unknown` is on an entry still running at
+    # commit, which carries no `actions`.
     tool_calls: list[dict[str, Any]] | None = None
 
     # Audio reference
