@@ -9,6 +9,8 @@ Enables LLM to autonomously:
 from __future__ import annotations
 
 import asyncio
+import bisect
+import functools
 import hashlib
 import itertools
 import json
@@ -18,7 +20,7 @@ import random
 import sys
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -1036,6 +1038,17 @@ def _capability_tool_events(
     return started, completed
 
 
+async def _run_after(previous: asyncio.Task[str] | None, run: Callable[[], Awaitable[str]]) -> str:
+    """Run `run` once `previous`, the same owner's earlier call of the round, has ended.
+
+    `asyncio.wait` neither raises nor cancels, so an earlier call's failure stays its own
+    task's to report, and this call, already dispatched, still runs after it.
+    """
+    if previous is not None:
+        await asyncio.wait([previous])
+    return await run()
+
+
 def _only_capability_calls(tool_calls: Sequence[dict[str, object]]) -> bool:
     """True when the turn made at least one tool call and every one was a capability call.
 
@@ -1764,7 +1777,12 @@ class ConversationHandler:
         return tool_result
 
     async def _run_dispatched_tool(
-        self, scope: TurnScope, tool_call: LLMToolCall, *, call_index: int | None = None
+        self,
+        scope: TurnScope,
+        tool_call: LLMToolCall,
+        *,
+        call_index: int | None = None,
+        place_result: Callable[[dict[str, object]], None] | None = None,
     ) -> str:
         """Run one dispatched knowledge tool to completion and put its result on `scope`.
 
@@ -1777,12 +1795,15 @@ class ConversationHandler:
         ADR-017 Wave 2: `_dispatch_tool_with_observability` emits
         tool_call_started before `_dispatch_tool` runs and
         tool_call_completed after (success or failure) into the scope's
-        buffer; the stream drains them right after the tool returns.
+        buffer; the stream drains them once the tool returns.
+
+        `place_result` puts the result entry on `scope.tool_results`; None
+        appends it. `_run_tool_round` passes one that keeps call order.
         """
         tool_result = await self._dispatch_tool_with_observability(
             scope, tool_call, call_index=call_index
         )
-        scope.tool_results.append(
+        (place_result or scope.tool_results.append)(
             {
                 "name": tool_call.name,
                 "result": tool_result,
@@ -1820,6 +1841,7 @@ class ConversationHandler:
         utterance: str,
         call_index: int,
         received_at: float,
+        place_result: Callable[[dict[str, object]], None] | None = None,
     ) -> str:
         """Run one capability call through the host and put its result on `scope`.
 
@@ -1827,7 +1849,7 @@ class ConversationHandler:
         reaches `scope.tool_results` even when the stream was cancelled. Each record of the
         result emits its tool-event pair (`_capability_tool_events`), then the result's own
         payloads follow: the same payloads `decide_proposal` sends for a call. Returns the tool
-        message content the next pass reads.
+        message content the next pass reads. `place_result` is `_run_dispatched_tool`'s.
         """
         result = await host.call(
             scope.session_id,
@@ -1842,7 +1864,7 @@ class ConversationHandler:
                 scope.emit(payload)
         for payload in result.events:
             scope.emit(dict(payload))
-        scope.tool_results.append(
+        (place_result or scope.tool_results.append)(
             {"name": tool_call.name, "result": result.content, "tool_call_id": tool_call.id}
         )
         return result.content
@@ -1858,22 +1880,45 @@ class ConversationHandler:
         received_at: float,
         results: list[str],
     ) -> AsyncIterator[WSEvent]:
-        """Run one pass's tool calls and stream their events.
+        """Run one pass's tool calls, concurrently by owner, and stream their events.
 
         A call whose `host.owner` is not None is a capability call and runs through
         `_run_capability_call`; any other call goes to the knowledge dispatch, which answers an
-        unknown name with its not-found sentinel. `call_index` is the call's 1-based place among
-        the turn's calls, across rounds.
+        unknown name with its not-found sentinel. Calls are grouped by that owner key, never by
+        a tool-name prefix: each capability is one group, a meta-tool call joins the capability
+        it touches, and the knowledge calls together are one group (they share
+        `scope.tool_call_index`, which the trace reads). Groups run concurrently, so a slow
+        capability does not hold up another; a group's calls run one after another in call
+        order, so two calls to one capability (a cancel and a set) cannot race. `call_index` is
+        the call's 1-based place among the turn's calls, across rounds.
 
-        Appends each call's tool message content to `results`, in call order (an async generator
-        cannot return a value).
+        Every call is listed on the scope and started before the first await, so a turn
+        cancelled mid-round still records each of them. Events stream as calls finish. Results
+        reach `scope.tool_results`, and `results` (each call's tool message content, since an
+        async generator cannot return a value), in call order whatever order the calls finished
+        in.
         """
         session_id = scope.session_id
-        for tc in tool_calls:
+        # Every earlier round finished before this pass, so this round's
+        # results go after theirs, ordered among themselves by call position.
+        base = len(scope.tool_results)
+        placed: list[int] = []
+
+        def _placer(position: int) -> Callable[[dict[str, object]], None]:
+            def _place(entry: dict[str, object]) -> None:
+                slot = bisect.bisect(placed, position)
+                placed.insert(slot, position)
+                scope.tool_results.insert(base + slot, entry)
+
+            return _place
+
+        last_of_owner: dict[str | None, asyncio.Task[str]] = {}
+        waiters: dict[asyncio.Future[str], int] = {}
+        for position, tc in enumerate(tool_calls):
             logger.info("[TOOLS] Executing tool: %s", tc.name)
             logger.info("[TOOLS]   Args: %s", tc.arguments)
             owner = host.owner(tc, session_id) if host is not None else None
-            # Listed on the scope at dispatch, before the await, so a turn
+            # Listed on the scope at dispatch, before any await, so a turn
             # cancelled while the tool runs still records it.
             scope.tool_dispatched = True
             scope.tool_calls.append(
@@ -1885,35 +1930,52 @@ class ConversationHandler:
             )
             call_index = len(scope.tool_calls)
 
+            run: Callable[[], Awaitable[str]]
+            if host is None or owner is None:
+                run = functools.partial(
+                    self._run_dispatched_tool,
+                    scope,
+                    tc,
+                    call_index=call_index,
+                    place_result=_placer(position),
+                )
+            else:
+                run = functools.partial(
+                    self._run_capability_call,
+                    scope,
+                    host,
+                    tc,
+                    turn_id=turn_id,
+                    utterance=utterance,
+                    call_index=call_index,
+                    received_at=received_at,
+                    place_result=_placer(position),
+                )
             # Each tool runs as its own task held by the scope and is awaited
             # through `asyncio.shield`: cancelling this stream (a barge-in)
             # must not abandon a tool that may already have had effects. The
             # controller waits for it with `scope.wait_tools` and commits its
             # real result.
-            if host is None or owner is None:
-                tool_task = asyncio.create_task(
-                    self._run_dispatched_tool(scope, tc, call_index=call_index)
-                )
-            else:
-                tool_task = asyncio.create_task(
-                    self._run_capability_call(
-                        scope,
-                        host,
-                        tc,
-                        turn_id=turn_id,
-                        utterance=utterance,
-                        call_index=call_index,
-                        received_at=received_at,
-                    )
-                )
+            tool_task = asyncio.create_task(_run_after(last_of_owner.get(owner), run))
+            last_of_owner[owner] = tool_task
             scope.tool_tasks.append(tool_task)
-            tool_result = await asyncio.shield(tool_task)
-            results.append(tool_result)
+            waiters[asyncio.shield(tool_task)] = position
+
+        round_results: dict[int, str] = {}
+        pending: set[asyncio.Future[str]] = set(waiters)
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             for payload in scope.drain_ws_events():
                 yield WSEvent(payload=payload)
-
-            result_preview = tool_result[:200] + "..." if len(tool_result) > 200 else tool_result
-            logger.info("[TOOLS]   Result: %s", result_preview)
+            for waiter in sorted(done, key=waiters.__getitem__):
+                # A call that raised ends the turn on the error path.
+                tool_result = waiter.result()
+                round_results[waiters[waiter]] = tool_result
+                result_preview = (
+                    tool_result[:200] + "..." if len(tool_result) > 200 else tool_result
+                )
+                logger.info("[TOOLS]   Result: %s", result_preview)
+        results.extend(round_results[position] for position in range(len(tool_calls)))
 
     def _record_not_run(
         self,

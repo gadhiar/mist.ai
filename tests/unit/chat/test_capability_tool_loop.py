@@ -1,15 +1,18 @@
-"""The main pass's tool loop: up to three tool rounds per turn.
+"""The main pass's tool loop: up to three tool rounds per turn, each run concurrently by owner.
 
 Every pass may call tools. A pass that calls one is followed by a round that runs its calls
 and a pass that reads their results, at most three rounds, so a turn makes at most four
 passes. Calls on the fourth pass never run: each is recorded `not_run` with reason
 "tool round limit", and the turn ends with that pass's text, or a fixed line when it streamed
-none. These tests script each pass with `ScriptedPass` tool calls and run the calls through
-`FakeHost` and the stand-in knowledge dispatch of `test_capability_turns`.
+none. Within a round, calls are grouped by `host.owner`: owners run concurrently, an owner's
+calls run in call order, and results come back in call order. These tests script each pass
+with `ScriptedPass` tool calls and run the calls through `FakeHost` and the stand-in knowledge
+dispatch of `test_capability_turns`.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -17,6 +20,7 @@ import pytest
 
 from backend.chat.conversation_handler import KNOWLEDGE_TOOL_SCHEMAS
 from backend.chat.stream_events import Token
+from backend.chat.turn_scope import TurnRequest
 from tests.mocks.streaming_llm import ScriptedPass
 from tests.unit.chat.test_capability_turns import (
     FakeHost,
@@ -26,6 +30,8 @@ from tests.unit.chat.test_capability_turns import (
     complete,
     knowledge,
     make_handler,
+    record,
+    result,
     tokens,
     tool_messages,
 )
@@ -182,3 +188,212 @@ class TestToolRounds:
             and getattr(e, "payload", {}).get("type") == "tool_call_started"
         ]
         assert started == ["call-1", "call-2", "call-3"]
+
+
+# --- One pass's calls, grouped by owner ---------------------------------------
+
+
+def _completed(events: list[Any]) -> list[str]:
+    return [
+        e.payload["tool_call_id"]
+        for e in events
+        if not isinstance(e, Token)
+        and getattr(e, "payload", {}).get("type") == "tool_call_completed"
+    ]
+
+
+def _logged(log: list[str], name: str) -> Any:
+    """A host script that logs its start and end around one event-loop yield."""
+
+    async def _run(tool_call: Any) -> Any:
+        log.append(f"start {tool_call.id}")
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        log.append(f"end {tool_call.id}")
+        return result(record(tool=name, capability="alarms", tool_call_id=tool_call.id))
+
+    return _run
+
+
+class TestConcurrentOwners:
+    @pytest.mark.asyncio
+    async def test_a_slow_lights_call_does_not_delay_a_timer_call(self):
+        host = FakeHost()
+        release = asyncio.Event()
+
+        async def _slow_lights(tool_call: Any) -> Any:
+            await release.wait()
+            return result(record(tool="lights.power", capability="lights", tool_call_id="call-1"))
+
+        async def _timer(tool_call: Any) -> Any:
+            # The lights call finishes only once the timer call has run.
+            release.set()
+            return result(record(tool_call_id="call-2"))
+
+        host.scripts["lights.power"] = _slow_lights
+        host.scripts["timers.start"] = _timer
+        handler, provider, _store = make_handler(
+            [
+                ScriptedPass(
+                    tool_calls=[call("lights.power", "call-1"), call("timers.start", "call-2")]
+                ),
+                ScriptedPass(chunks=["Done."]),
+            ],
+            host=host,
+        )
+        scopes = capture_scopes(handler)
+
+        events = await asyncio.wait_for(collect(handler), timeout=5)
+
+        assert _completed(events) == ["call-2", "call-1"]
+        assert [tid for tid, _ in tool_messages(provider.calls[1])] == ["call-1", "call-2"]
+        assert [r["tool_call_id"] for r in scopes[0].tool_results] == ["call-1", "call-2"]
+        assert [c["call_index"] for c in host.calls] == [1, 2]
+
+    @pytest.mark.asyncio
+    async def test_two_calls_to_one_capability_run_in_call_order(self):
+        host = FakeHost()
+        log: list[str] = []
+        host.scripts["timers.start"] = _logged(log, "timers.start")
+        host.scripts["alarms.set"] = _logged(log, "alarms.set")
+        handler, _provider, _store = make_handler(
+            [
+                ScriptedPass(
+                    tool_calls=[call("timers.start", "call-1"), call("alarms.set", "call-2")]
+                ),
+                ScriptedPass(chunks=["Done."]),
+            ],
+            host=host,
+        )
+
+        await collect(handler)
+
+        assert log == ["start call-1", "end call-1", "start call-2", "end call-2"]
+
+    @pytest.mark.asyncio
+    async def test_a_use_tool_call_joins_the_capability_it_names(self):
+        host = FakeHost()
+        log: list[str] = []
+        host.scripts["alarms.set"] = _logged(log, "alarms.set")
+        host.scripts["use_tool"] = _logged(log, "timers.start")
+        handler, _provider, _store = make_handler(
+            [
+                ScriptedPass(
+                    tool_calls=[
+                        call("alarms.set", "call-1"),
+                        call("use_tool", "call-2", tool="timers.start"),
+                    ]
+                ),
+                ScriptedPass(chunks=["Done."]),
+            ],
+            host=host,
+        )
+
+        await collect(handler)
+
+        assert log == ["start call-1", "end call-1", "start call-2", "end call-2"]
+
+    @pytest.mark.asyncio
+    async def test_other_owners_overlap(self):
+        host = FakeHost()
+        log: list[str] = []
+        host.scripts["timers.start"] = _logged(log, "timers.start")
+        host.scripts["lights.power"] = _logged(log, "lights.power")
+        handler, _provider, _store = make_handler(
+            [
+                ScriptedPass(
+                    tool_calls=[call("timers.start", "call-1"), call("lights.power", "call-2")]
+                ),
+                ScriptedPass(chunks=["Done."]),
+            ],
+            host=host,
+        )
+
+        await collect(handler)
+
+        assert log[:2] == ["start call-1", "start call-2"]
+
+    @pytest.mark.asyncio
+    async def test_the_knowledge_calls_run_as_one_owner_and_the_trace_indexes_match_call_order(
+        self,
+    ):
+        host = FakeHost()
+        handler, _provider, _store = make_handler(
+            [
+                ScriptedPass(
+                    tool_calls=[
+                        call("query_vault", "call-1", query="keys"),
+                        call("timers.start", "call-2"),
+                        call("query_knowledge_graph", "call-3", query="keys"),
+                    ]
+                ),
+                ScriptedPass(chunks=["Done."]),
+            ],
+            host=host,
+        )
+        scopes = capture_scopes(handler)
+        log: list[str] = []
+
+        def _knowledge(name: str) -> Any:
+            async def _run(tool_call: Any) -> str:
+                log.append(f"start {tool_call.id} index {scopes[0].tool_call_index}")
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                log.append(f"end {tool_call.id} index {scopes[0].tool_call_index}")
+                return f"knowledge result for {name}"
+
+            return _run
+
+        for name in ("query_vault", "query_knowledge_graph"):
+            knowledge(handler).scripts[name] = _knowledge(name)
+
+        await collect(handler)
+
+        assert log == [
+            "start call-1 index 1",
+            "end call-1 index 1",
+            "start call-3 index 3",
+            "end call-3 index 3",
+        ]
+        assert [c["call_index"] for c in host.calls] == [2]
+
+    @pytest.mark.asyncio
+    async def test_a_call_still_running_when_the_stream_is_cancelled_is_kept(self):
+        host = FakeHost()
+        release = asyncio.Event()
+
+        async def _slow_lights(tool_call: Any) -> Any:
+            await release.wait()
+            return result(record(tool="lights.power", capability="lights", tool_call_id="call-1"))
+
+        host.scripts["lights.power"] = _slow_lights
+        handler, _provider, _store = make_handler(
+            [
+                ScriptedPass(
+                    tool_calls=[call("lights.power", "call-1"), call("timers.start", "call-2")]
+                ),
+                ScriptedPass(chunks=["Unused."]),
+            ],
+            host=host,
+        )
+        scope = handler.open_turn(
+            TurnRequest(session_id="s1", user_text="go", origin="text", channel="text")
+        )
+
+        async def _drain() -> None:
+            async for _event in handler.stream_turn(scope):
+                pass
+
+        task = asyncio.create_task(_drain())
+        for _ in range(200):
+            if scope.tool_results:
+                break
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert [r["tool_call_id"] for r in scope.tool_results] == ["call-2"]
+        release.set()
+        assert await scope.wait_tools(5) is True
+        assert [r["tool_call_id"] for r in scope.tool_results] == ["call-1", "call-2"]
