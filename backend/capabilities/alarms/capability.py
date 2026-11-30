@@ -128,6 +128,25 @@ _NO_ALARMS = "You have no alarms set."
 Weekday = Literal["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 Repeat = Literal["none", "daily", "weekdays", "weekends", "custom"]
 
+# The weekday sets the preset repeats name, so `days` that equal one arm the preset.
+_PRESET_REPEATS: dict[frozenset[int], Repeat] = {
+    frozenset(range(7)): "daily",
+    frozenset(range(5)): "weekdays",
+    frozenset({5, 6}): "weekends",
+}
+_REPEAT_DAYS: dict[Repeat, frozenset[int]] = {
+    repeat: days for days, repeat in _PRESET_REPEATS.items()
+}
+# A `day` that names a repeat rather than a day, and the repeat it names.
+_REPEAT_WORDS: dict[str, Repeat] = {
+    "weekday": "weekdays",
+    "weekdays": "weekdays",
+    "weekend": "weekends",
+    "weekends": "weekends",
+    "daily": "daily",
+    "every day": "daily",
+}
+
 _Args = TypeVar("_Args", bound=BaseModel)
 
 
@@ -331,20 +350,58 @@ class SetArgs(BaseModel):
 
     @model_validator(mode="after")
     def check_shape(self) -> SetArgs:
-        """Refuse argument sets that name no alarm or contradict themselves."""
+        """Refuse argument sets that name no alarm or contradict themselves.
+
+        Before the refusals, `day`, `repeat` and `days` are brought to one spelling, as their
+        descriptions promise: a model that says "weekdays" as the day, or lists the days with
+        repeat none, names a repeating alarm as plainly as one that sets repeat, so it is armed
+        as one rather than refused.
+        """
         if self.time is None:
             if self.label is None:
                 raise ValueError("neither a time nor the label of a saved alarm was given")
             if self.day is not None or self.days is not None or self.repeat != "none":
                 raise ValueError("a saved alarm re-armed by label takes no day or repeat")
+        if self.day is not None and self.days is not None:
+            raise ValueError("day and days were both given")
         if self.days is not None and (not self.days or len(set(self.days)) != len(self.days)):
             raise ValueError("days was empty or named a weekday twice")
+        self._normalise_repeat()
         if (self.repeat == "custom") != (self.days is not None):
             raise ValueError("days come only with repeat custom, and custom only with days")
         if self.day is not None and self.repeat != "none":
             raise ValueError("a repeating alarm takes no day")
         _check_ring_on(self.ring_on)
         return self
+
+    def _normalise_repeat(self) -> None:
+        """Move a repeat said as `day` or as `days` to `repeat`, and drop a `day` it covers.
+
+        Each step assigns validated values only: a preset name from `_REPEAT_WORDS` or
+        `_PRESET_REPEATS`, and a weekday already lowercased to the `Weekday` spelling.
+        """
+        day = self.day.casefold() if self.day is not None else None
+        if day in _REPEAT_WORDS:
+            named = _REPEAT_WORDS[day]
+            if self.repeat not in ("none", named):
+                raise ValueError(f"day {self.day} and repeat {self.repeat} name different repeats")
+            self.repeat = named
+            self.day = day = None
+        if self.days is not None and self.repeat == "none":
+            chosen = frozenset(_WEEKDAY_NAMES.index(name) for name in self.days)
+            preset = _PRESET_REPEATS.get(chosen)
+            if preset is None:
+                self.repeat = "custom"
+            else:
+                self.repeat = preset
+                self.days = None
+        if day is None or day not in _WEEKDAY_NAMES:
+            return
+        if self.repeat == "custom" and self.days is None:
+            self.days = [day]  # type: ignore[list-item]
+            self.day = None
+        elif self.repeat in _REPEAT_DAYS and _WEEKDAY_NAMES.index(day) in _REPEAT_DAYS[self.repeat]:
+            self.day = None
 
 
 class AlarmListArgs(BaseModel):

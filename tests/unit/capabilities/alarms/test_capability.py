@@ -536,10 +536,20 @@ class TestValidationReasons:
             ),
             (
                 "alarms.set",
-                {"time": "7am", "days": ["monday"]},
+                {"time": "7am", "repeat": "daily", "days": ["monday"]},
                 "days come only with repeat custom, and custom only with days",
             ),
             ("alarms.set", {"time": "7am", "repeat": "daily", "day": "today"}, "takes no day"),
+            (
+                "alarms.set",
+                {"time": "7am", "day": "monday", "days": ["monday"]},
+                "day and days were both given",
+            ),
+            (
+                "alarms.set",
+                {"time": "7am", "day": "weekdays", "repeat": "daily"},
+                "day weekdays and repeat daily name different repeats",
+            ),
             ("alarms.set", {"time": "7am", "ring_on": [" "]}, "ring_on was empty or held a"),
             (
                 "alarms.cancel",
@@ -1127,7 +1137,7 @@ class TestAlarmsSet:
         [
             {},
             {"day": "tomorrow"},
-            {"time": "7", "days": ["monday"]},
+            {"time": "7", "repeat": "weekdays", "days": ["monday"]},
             {"time": "7", "repeat": "custom"},
             {"time": "7", "repeat": "custom", "days": []},
             {"time": "7", "repeat": "daily", "day": "tomorrow"},
@@ -1241,6 +1251,150 @@ class TestAlarmsSet:
         await _call(rig.alarms, "alarms.set", {"time": "7am"}, clock=rig.clock, source="fastpath")
 
         assert await rig.events() == [("set", "fastpath", None)]
+
+
+WEEKDAYS = frozenset(range(5))
+WEEKENDS = frozenset({5, 6})
+EVERY_DAY = frozenset(range(7))
+
+
+class TestDayRepeatAndDays:
+    """F1: `day`, `repeat` and `days` combine as their descriptions say.
+
+    T0 is Monday 07:00, so a 7am series starts on its next day after Monday: Tuesday for
+    weekdays and daily, Saturday for weekends, Thursday for Monday and Thursday.
+    """
+
+    async def _armed(self, rig: Rig, args: dict[str, object]) -> tuple[ToolOutcome, Occurrence]:
+        outcome = await _call(rig.alarms, "alarms.set", args, clock=rig.clock)
+        assert outcome.status == "ok", outcome.summary
+        [occurrence] = await rig.live()
+        assert occurrence.record.category == "recurring"
+        return outcome, occurrence
+
+    @pytest.mark.parametrize(
+        ("days", "repeat", "kept", "record_days", "ahead"),
+        [
+            (
+                ["friday", "monday", "tuesday", "wednesday", "thursday"],
+                "weekdays",
+                None,
+                WEEKDAYS,
+                1,
+            ),
+            (["sunday", "saturday"], "weekends", None, WEEKENDS, 5),
+            (
+                ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"],
+                "daily",
+                None,
+                EVERY_DAY,
+                1,
+            ),
+            (["monday", "thursday"], "custom", ["monday", "thursday"], frozenset({0, 3}), 3),
+            (["saturday"], "custom", ["saturday"], frozenset({5}), 5),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_days_with_repeat_none_set_the_repeat(
+        self, rig, days, repeat, kept, record_days, ahead
+    ):
+        args = {"time": "7am", "days": days}
+        validated = _spec(rig.alarms, "alarms.set").args_model.model_validate(args)
+
+        assert (validated.repeat, validated.days, validated.day) == (repeat, kept, None)
+        _, occurrence = await self._armed(rig, args)
+        assert occurrence.record.days == record_days
+        assert occurrence.next_fire_at == T0 + timedelta(days=ahead)
+
+    @pytest.mark.parametrize(
+        ("day", "repeat", "record_days", "ahead"),
+        [
+            ("weekday", "weekdays", WEEKDAYS, 1),
+            ("weekdays", "weekdays", WEEKDAYS, 1),
+            ("Weekdays", "weekdays", WEEKDAYS, 1),
+            ("weekend", "weekends", WEEKENDS, 5),
+            ("weekends", "weekends", WEEKENDS, 5),
+            ("daily", "daily", EVERY_DAY, 1),
+            ("every day", "daily", EVERY_DAY, 1),
+            ("Every  Day", "daily", EVERY_DAY, 1),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_day_that_names_a_repeat_moves_to_repeat(
+        self, rig, day, repeat, record_days, ahead
+    ):
+        args = {"time": "7am", "day": day}
+        validated = _spec(rig.alarms, "alarms.set").args_model.model_validate(args)
+
+        assert (validated.repeat, validated.days, validated.day) == (repeat, None, None)
+        _, occurrence = await self._armed(rig, args)
+        assert occurrence.record.days == record_days
+        assert occurrence.next_fire_at == T0 + timedelta(days=ahead)
+
+    @pytest.mark.asyncio
+    async def test_a_day_that_names_the_given_repeat_is_dropped(self, rig):
+        args = {"time": "7am", "day": "weekends", "repeat": "weekends"}
+        validated = _spec(rig.alarms, "alarms.set").args_model.model_validate(args)
+
+        assert (validated.repeat, validated.day) == ("weekends", None)
+        _, occurrence = await self._armed(rig, args)
+        assert occurrence.next_fire_at == T0 + timedelta(days=5)
+
+    @pytest.mark.parametrize("day", ["thursday", "Thursday"])
+    @pytest.mark.asyncio
+    async def test_a_weekday_with_custom_and_no_days_becomes_the_days(self, rig, day):
+        args = {"time": "7am", "day": day, "repeat": "custom"}
+        validated = _spec(rig.alarms, "alarms.set").args_model.model_validate(args)
+
+        assert (validated.repeat, validated.days, validated.day) == ("custom", ["thursday"], None)
+        outcome, occurrence = await self._armed(rig, args)
+        assert outcome.summary == "Alarm set for 7:00 AM every Thursday."
+        assert occurrence.record.days == frozenset({3})
+        assert occurrence.next_fire_at == T0 + timedelta(days=3)
+
+    @pytest.mark.parametrize(
+        ("day", "repeat", "record_days", "ahead"),
+        [
+            ("tuesday", "weekdays", WEEKDAYS, 1),
+            ("Monday", "weekdays", WEEKDAYS, 1),
+            ("sunday", "weekends", WEEKENDS, 5),
+            ("friday", "daily", EVERY_DAY, 1),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_day_the_preset_covers_is_dropped(self, rig, day, repeat, record_days, ahead):
+        args = {"time": "7am", "day": day, "repeat": repeat}
+        validated = _spec(rig.alarms, "alarms.set").args_model.model_validate(args)
+
+        assert (validated.repeat, validated.days, validated.day) == (repeat, None, None)
+        _, occurrence = await self._armed(rig, args)
+        assert occurrence.record.days == record_days
+        assert occurrence.next_fire_at == T0 + timedelta(days=ahead)
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            {"time": "7am", "day": "saturday", "repeat": "weekdays"},
+            {"time": "7am", "day": "wednesday", "repeat": "weekends"},
+            {"time": "7am", "day": "tomorrow", "repeat": "weekdays"},
+        ],
+    )
+    def test_a_day_the_preset_does_not_cover_is_still_refused(self, rig, args):
+        with pytest.raises(ValidationError, match="a repeating alarm takes no day"):
+            _spec(rig.alarms, "alarms.set").args_model.model_validate(args)
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            {"time": "7am", "day": "monday", "days": ["monday", "thursday"]},
+            {"time": "7am", "day": "monday", "repeat": "custom", "days": ["thursday"]},
+            {"time": "7am", "day": "weekdays", "days": ["monday"]},
+            {"time": "7am", "day": "tomorrow", "days": ["monday"]},
+        ],
+    )
+    def test_day_with_days_is_still_refused(self, rig, args):
+        with pytest.raises(ValidationError, match="day and days were both given"):
+            _spec(rig.alarms, "alarms.set").args_model.model_validate(args)
 
 
 # -- alarms.list -------------------------------------------------------------------------------
