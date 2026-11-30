@@ -6,6 +6,7 @@ import difflib
 import json
 
 from backend.errors import MistError
+from backend.knowledge.storage.partitions import is_mist_skill_id
 
 
 class RebuildDeterminismError(MistError):
@@ -218,8 +219,69 @@ def assert_extraction_cache_non_vacuous(rows, *, minimum: int) -> None:
         )
 
 
+def _is_fold_owned(element: object) -> bool:
+    """Whether a canonical node or edge is the capability skill fold's.
+
+    A node by its id, an edge by either endpoint: the fold writes `mist-skill-*`
+    nodes and their `HAS_CAPABILITY` edges, and deletes both together.
+    """
+    if not isinstance(element, dict):
+        return False
+    return any(
+        isinstance(element.get(key), str) and is_mist_skill_id(element[key])
+        for key in ("id", "source", "target")
+    )
+
+
+def _without_fold_owned_ids(form: str) -> str:
+    """The canonical form with the capability skill fold's nodes and edges removed.
+
+    Live-versus-rebuilt leaves them out because the two sides fold at different
+    times: the live job runs on the curation schedule, so the live graph can lag
+    the event store the rebuild just folded, and that lag is not a derivation
+    gap. The fold's determinism is pinned by its own tests instead
+    (tests/unit/knowledge/regeneration/test_rebuild_skill_fold.py), and the
+    rebuild-twice gate, which compares two folds of one log, still sees them.
+
+    Returns the form unchanged when it holds no fold-owned element, or is not
+    a JSON object, so every other comparison is byte for byte what it was.
+    """
+    try:
+        payload = json.loads(form)
+    except json.JSONDecodeError:
+        return form
+    if not isinstance(payload, dict):
+        return form
+
+    removed = False
+
+    def _kept(elements: list) -> list:
+        nonlocal removed
+        kept = [element for element in elements if not _is_fold_owned(element)]
+        removed = removed or len(kept) != len(elements)
+        return kept
+
+    # Every section `canonical_graph_form` writes is a list of nodes or edges, or
+    # a mapping of such lists (`self_model`, `provenance`).
+    for key, value in payload.items():
+        if isinstance(value, list):
+            payload[key] = _kept(value)
+        elif isinstance(value, dict):
+            for sub_key, sub_value in value.items():
+                if isinstance(sub_value, list):
+                    value[sub_key] = _kept(sub_value)
+    if not removed:
+        return form
+    return json.dumps(payload, sort_keys=True, indent=2) + "\n"
+
+
 def _self_model_node_count(form: str, *, side: str) -> int:
-    """Read the self-model node count from a canonical form, or refuse."""
+    """Read the self-model node count from a canonical form, or refuse.
+
+    Fold-owned nodes are not counted, for the reason `_without_fold_owned_ids`
+    gives: the live fold may lag the rebuilt one, so counting them would fail
+    the gate on timing. Every other self-model node still counts.
+    """
     try:
         payload = json.loads(form)
     except json.JSONDecodeError as exc:
@@ -235,7 +297,7 @@ def _self_model_node_count(form: str, *, side: str) -> int:
     nodes = payload["self_model"].get("nodes")
     if not isinstance(nodes, list):
         raise RebuildVacuityError(f"{side} form's self_model.nodes is not a list")
-    return len(nodes)
+    return sum(1 for node in nodes if not _is_fold_owned(node))
 
 
 def assert_self_model_applied(live_form: str, rebuilt_form: str) -> None:
@@ -334,9 +396,15 @@ def assert_live_equals_rebuilt(live_form: str, rebuilt_form: str) -> None:
     copy-forward retirement lands (MIS-130), or report the partition as copied
     rather than reproduced.
 
+    The capability skill fold's `mist-skill-*` nodes and their edges are left
+    out of both sides (`_without_fold_owned_ids` gives why); everything else is
+    compared.
+
     Raises:
         RebuildDivergenceError: when the two canonical forms differ.
     """
+    live_form = _without_fold_owned_ids(live_form)
+    rebuilt_form = _without_fold_owned_ids(rebuilt_form)
     if live_form == rebuilt_form:
         return
     diff = "\n".join(
@@ -364,7 +432,11 @@ def live_vs_rebuilt_report(live_form: str, rebuilt_form: str) -> str:
 
     Retained for the explicit `--diagnostic` mode and for callers that want the
     divergence described without failing. Every gate path uses the assertion.
+    It leaves the capability skill fold's elements out as the assertion does, so
+    the two never disagree about whether live and rebuilt differ.
     """
+    live_form = _without_fold_owned_ids(live_form)
+    rebuilt_form = _without_fold_owned_ids(rebuilt_form)
     if live_form == rebuilt_form:
         return "live == rebuilt: no divergence (entity subgraph canonical forms match)."
     diff = "\n".join(

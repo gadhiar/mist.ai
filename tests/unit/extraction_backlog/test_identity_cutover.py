@@ -45,6 +45,7 @@ from tests.unit.extraction_backlog.conftest import (
     wait_until,
 )
 from tests.unit.extraction_backlog.fakes import default_payload
+from tests.unit.knowledge.regeneration.test_rebuild_skill_fold import FakeSkillFold, SkillGraph
 
 STAGING_URI = "bolt://localhost:7689"
 LIVE_URI = "bolt://mist-neo4j:7687"
@@ -291,6 +292,8 @@ class _RealRebuild:
                 temporal_resolver=_PassThroughResolver(),
                 normalizer=_PassThroughNormalizer(),
                 validator=_PassThroughValidator(),
+                staging_skill_fold=FakeSkillFold(),
+                staging_executor=SkillGraph(),
             )
             rebuild = regenerator.rebuild
 

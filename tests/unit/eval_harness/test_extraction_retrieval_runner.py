@@ -53,6 +53,7 @@ from tests.mocks.config import build_test_config  # noqa: E402
 from tests.mocks.embeddings import FakeEmbeddingGenerator  # noqa: E402
 from tests.mocks.neo4j import FakeNeo4jConnection  # noqa: E402
 from tests.mocks.seeder import FakeStagingSeeder  # noqa: E402
+from tests.unit.knowledge.regeneration.test_rebuild_skill_fold import SkillGraph  # noqa: E402
 
 EVAL_TARGET = "bolt://mist-neo4j-eval:7687"
 GOLD_60 = _REPO_ROOT / "data" / "ingest" / "extraction-gold-2026-06-14.jsonl"
@@ -237,6 +238,8 @@ class FakeWiring:
         self.connected: list[str] = []
         self.schema_initialized = 0
         self.connection = FakeNeo4jConnection(query_router=self._route)
+        self.skill_graph = SkillGraph()
+        self.executor_connections: list[Any] = []
 
     def _route(self, query: str, params: dict | None) -> list | None:
         if query == runner.GRAPH_FACTS_QUERY:
@@ -264,6 +267,10 @@ class FakeWiring:
 
     def seed_step(self, connection: Any) -> tuple[FakeStagingSeeder, int]:
         return self.seeder, 1
+
+    def staging_executor(self, connection: Any) -> SkillGraph:
+        self.executor_connections.append(connection)
+        return self.skill_graph
 
     def retriever(self, connection: Any) -> FakeRetriever:
         return self.retriever_obj
@@ -434,6 +441,21 @@ class TestGoldBuild:
         assert wiring.connected == [EVAL_TARGET]
         assert wiring.connection.writes[0][0] == "MATCH (n) DETACH DELETE n"
         assert wiring.schema_initialized == 1
+
+    def test_folds_capability_skills_onto_the_target_and_writes_none_for_test_turns(self, tmp_path):
+        # Arrange
+        wiring = FakeWiring()
+
+        # Act
+        code = _build(tmp_path, wiring, "gold")
+
+        # Assert: the fold ran on the target's connection. The dev sessions are
+        # `test`-origin and the fold reads `real` ones only, so it wrote no skill.
+        assert code == 0
+        assert wiring.executor_connections == [wiring.connection]
+        assert any("MistIdentity" in s for s in wiring.skill_graph.statements)
+        assert any("DETACH DELETE" in s for s in wiring.skill_graph.statements)
+        assert wiring.skill_graph.nodes == {}
 
     def test_refuses_an_out_directory_that_already_holds_a_build(self, tmp_path):
         # Arrange

@@ -54,6 +54,7 @@ from backend.knowledge.regeneration.log_regenerator import (
 )
 from backend.knowledge.regeneration.rebuild_journal import EventStoreRebuildJournal
 from tests.mocks.seeder import FakeStagingSeeder
+from tests.unit.knowledge.regeneration.test_rebuild_skill_fold import FakeSkillFold, SkillGraph
 
 # The REAL staging endpoint, not a per-file synthetic name. Connections here are
 # fakes and never dial it, but `assert_rebuild_target_not_live` is an allowlist
@@ -300,6 +301,8 @@ def build_world(
             temporal_resolver=TemporalResolver(),
             normalizer=EntityNormalizer(embedding_generator=None, executor=None),
             validator=ExtractionValidator(),
+            staging_skill_fold=FakeSkillFold(),
+            staging_executor=SkillGraph(),
         ),
     )
 

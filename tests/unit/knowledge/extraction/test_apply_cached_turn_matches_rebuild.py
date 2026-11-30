@@ -46,6 +46,7 @@ from tests.mocks.neo4j import FakeNeo4jConnection
 from tests.mocks.ollama import FakeLLM
 from tests.mocks.seeder import FakeStagingSeeder
 from tests.unit.extraction_backlog.fakes import FakeGraphCuration
+from tests.unit.knowledge.regeneration.test_rebuild_skill_fold import FakeSkillFold, SkillGraph
 
 EPOCH = {
     "epoch_id": 1,
@@ -203,6 +204,8 @@ async def _rebuild_calls() -> list:
         staging_curation_pipeline=curation,
         journal=NullRebuildJournal(),
         staging_seeder=FakeStagingSeeder(),
+        staging_skill_fold=FakeSkillFold(),
+        staging_executor=SkillGraph(),
         **_stages(),
     )
     await regenerator.rebuild(
