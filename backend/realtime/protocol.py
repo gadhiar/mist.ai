@@ -1,4 +1,4 @@
-"""MIST realtime protocol 2.1.0: the binary frame codec and the control message schemas.
+"""MIST realtime protocol 2.2.0: the binary frame codec and the control message schemas.
 
 This module is the backend half of the contract with the mist-frontend client. The contract is
 recorded in `tests/fixtures/realtime_protocol_v2/vectors.json`: `test_protocol.py` compares
@@ -19,6 +19,8 @@ before sending. Fields a newer client adds are ignored rather than rejected, whi
 protocol bump compatible with this server; `alarm_report` is the one exception, and refuses an
 unknown key.
 
+Protocol 2.2.0 is 2.1.0 with `memory_context`, what memory a turn's prompt carried, sent only
+to a connection that sent `subscribe_memory` (`MemoryContextMessage`, `SubscribeMemoryMessage`).
 Protocol 2.1.0 is 2.0.0 with `text`'s `playback` flag (`TextMessage`), and 2.0.0 is
 main's 1.x control messages plus protocol 2's own. Every client message main's `/ws` handles is
 modelled, with main's fields, except `audio` and `reset_vad`, which protocol 2 removed: `text`,
@@ -52,7 +54,7 @@ from pydantic_core import PydanticCustomError
 
 from .errors import ProtocolError
 
-PROTOCOL_VERSION = "2.1.0"
+PROTOCOL_VERSION = "2.2.0"
 CONTRACT = f"MIST realtime protocol {PROTOCOL_VERSION}"
 
 # -- Binary frames -------------------------------------------------------------
@@ -441,6 +443,18 @@ class SubscribeLogsMessage(_WireModel):
     levels: list[str] | None
 
 
+class SubscribeMemoryMessage(_WireModel):
+    """Turn this connection's `memory_context` on or off; protocol 2.2.0 adds it.
+
+    Modelled on `subscribe_logs`, without levels. The opt-in belongs to the connection that
+    sends it, so a turn's memory text reaches only a client that asked for it. A room device
+    never sends it, and a room session refuses it.
+    """
+
+    type: Literal["subscribe_memory"] = "subscribe_memory"
+    enabled: bool
+
+
 # The three capability messages restate the fields of capabilities' inbound models on main
 # (`backend/capabilities/events.py`, protocol 1.4.0) rather than import them, so this module still
 # imports no backend package but its own. `test_protocol.py` compares each field's type,
@@ -527,6 +541,7 @@ ClientMessage = (
     | InterruptMessage
     | LogConfigMessage
     | SubscribeLogsMessage
+    | SubscribeMemoryMessage
     | ActionDecisionMessage
     | AlarmActionMessage
     | AlarmReportMessage
@@ -1218,6 +1233,54 @@ class ErrorMessage(_WireModel):
     context: dict[str, object] | None
 
 
+class MemoryContextItem(_WireModel):
+    """One item of a turn's memory block, with the text the prompt carried.
+
+    `ref` is its number in the block (`m1`..`mN`), which the model never says aloud. `id` is
+    the item's id: a fact's `fact_key`, or the episode, exchange or note it came from. `when`
+    is the instant its recency is measured from. `trace_ref` is meant for the ref the turn's
+    trace records for the item; the handler's event does not carry it yet, so it is null, and
+    the trace links its candidates to items by block position instead.
+    """
+
+    ref: str
+    kind: Literal["fact", "episode", "exchange", "note"]
+    id: str
+    trace_ref: str | None
+    text: str
+    when: AwareDatetime | None
+    score: float
+
+
+class MemoryStandingSource(_WireModel):
+    """A document every prompt carries whatever the query, named by kind and ref without text."""
+
+    kind: Literal["profile", "conventions", "self_model"]
+    ref: str
+
+
+class MemoryContextMessage(_WireModel):
+    """What memory one turn's prompt carried; protocol 2.2.0 adds it.
+
+    Sent on the turn's own lane, so a purge drops it with the turn, and only to a connection
+    that sent `subscribe_memory`. It precedes the model's first `stream_token`; a capability
+    template's tokens may come before it. `degraded_reason` is the fetch's own reason, or
+    `context_budget` when the block was dropped to fit the prompt, or `capability_answered`
+    when no prompt was built, which sends no items. `standing` names the standing documents
+    the prompt carried, in prompt order.
+    """
+
+    type: Literal["memory_context"] = "memory_context"
+    turn_id: str
+    level: Literal["full", "low", "off"]
+    tier: Literal["top", "interaction"]
+    budget_tokens: int = Field(ge=0)
+    tokens: int = Field(ge=0)
+    degraded_reason: str | None
+    items: list[MemoryContextItem]
+    standing: list[MemoryStandingSource]
+
+
 class SessionStartedMessage(_WireModel):
     """The connection handshake; `capabilities.voice` tells the client it may speak protocol 2."""
 
@@ -1241,6 +1304,7 @@ _ServerMessageExceptDecision = (
     | StateCycleMessage
     | ErrorMessage
     | SessionStartedMessage
+    | MemoryContextMessage
 )
 
 ServerMessage = _ServerMessageExceptDecision | VoiceDecisionMessage

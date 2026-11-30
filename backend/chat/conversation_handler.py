@@ -2050,11 +2050,25 @@ class ConversationHandler:
     def prefetch(self, session_id: str, partial_text: str | None) -> None:
         """Hint that a turn for `session_id` is forming; returns at once.
 
-        The turn controller calls this on speech start, partials and endpoint
-        candidates so a read-path prefetch (memory retrieval ahead of the
-        endpoint) can plug in later without changing who owns cancellation.
-        The conversation handler has nothing to prefetch yet.
+        The turn controller calls this synchronously on speech start (`partial_text`
+        None), each partial transcript and each endpoint candidate. With the memory
+        read path attached and enabled, it schedules `MemoryFetcher.prefetch` on the
+        running loop and returns before that runs, so a hint never delays the
+        controller's mailbox. The fetcher keeps one prefetch per session, cancels one
+        for older words, and serves the turn's fetch from it when the final words
+        match; the turn never awaits it. Without a fetcher, or with memory disabled,
+        there is nothing to prefetch.
+
+        The task needs no reference kept here: `MemoryFetcher.prefetch` has no
+        `await`, so it finishes in the step the loop already holds, and the fetch it
+        starts runs in the fetcher's own tasks.
         """
+        fetcher = self._memory_fetcher
+        if fetcher is None or not self.config.memory.enabled:
+            return None
+        asyncio.get_running_loop().create_task(
+            fetcher.prefetch(session_id, partial_text), name=f"memory-prefetch-hint-{session_id}"
+        )
         return None
 
     async def _stream_llm_pass(

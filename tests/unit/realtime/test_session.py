@@ -487,6 +487,23 @@ class TestDispatch:
         assert seen == [("s1", "action_decision")]
         assert "log_config_ack" in rig.names()
 
+    async def test_subscribe_memory_sets_and_clears_the_connections_own_flag(self):
+        rig = await Rig().start()
+        other = await Rig().start()
+        assert rig.controller.memory_subscribed is False
+        posted = list(rig.controller.posted)
+
+        await rig.send({"type": "subscribe_memory", "enabled": True})
+
+        assert rig.controller.memory_subscribed is True
+        assert other.controller.memory_subscribed is False
+        assert rig.controller.posted == posted
+        assert rig.host.subscriptions == []
+
+        await rig.send({"type": "subscribe_memory", "enabled": False})
+
+        assert rig.controller.memory_subscribed is False
+
     async def test_gpu_yield_is_logged_once_per_session_at_info(self, caplog):
         rig = await Rig().start()
 
@@ -527,6 +544,7 @@ CLIENT_MESSAGES: dict[str, dict[str, object]] = {
     "text": {"type": "text", "text": "what time is it"},
     "log_config": {"type": "log_config", "action": "set_level", "level": "DEBUG", "logger": "x.y"},
     "subscribe_logs": {"type": "subscribe_logs", "enabled": True, "levels": None},
+    "subscribe_memory": {"type": "subscribe_memory", "enabled": True},
     "action_decision": {"type": "action_decision", "proposal_id": "p1", "decision": "approve"},
 }
 REFUSED_TYPES = (
@@ -535,6 +553,7 @@ REFUSED_TYPES = (
     "text",
     "log_config",
     "subscribe_logs",
+    "subscribe_memory",
     "action_decision",
 )
 
@@ -582,9 +601,11 @@ class TestRoomMessages:
         with caplog.at_level(logging.INFO, logger="backend.realtime.session"):
             await rig.send(CLIENT_MESSAGES[message_type], CLIENT_MESSAGES[message_type])
 
-        # No effect: nothing posted, no log subscription or gate change, no capability call.
+        # No effect: nothing posted, no log or memory subscription or gate change, no
+        # capability call.
         assert rig.controller.posted == posted
         assert rig.host.subscriptions == []
+        assert rig.controller.memory_subscribed is False
         assert rig.host.levels == []
         assert seen == []
         assert rig.session.voice_on
@@ -652,6 +673,7 @@ class TestRoomMessages:
         assert {Text, VoiceStop} <= posted
         assert sorted(seen) == ["action_decision", "alarm_action", "alarm_report"]
         assert rig.host.subscriptions == [(True, None)]
+        assert rig.controller.memory_subscribed is True
         assert rig.host.levels == [("x.y", "DEBUG")]
         assert any("not used in protocol 2" in r.getMessage() for r in caplog.records)
         assert rig.session.refused_messages == 0
