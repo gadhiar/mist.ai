@@ -495,14 +495,93 @@ class TestRequest:
         assert fetcher.requests[-1].turn_index == 3
 
     @pytest.mark.asyncio
-    async def test_the_budget_is_the_delta_allowance_the_plan_charges_memory_to(self) -> None:
+    @pytest.mark.parametrize(
+        "setup",
+        [
+            pytest.param(set(), id="bare"),
+            pytest.param({"voice"}, id="voice-turn"),
+            pytest.param({"profile"}, id="profile"),
+            pytest.param({"conventions"}, id="conventions"),
+            pytest.param({"interruption"}, id="interruption-note"),
+            pytest.param({"host"}, id="capability-host"),
+            pytest.param({"register_prompt"}, id="register-prompt"),
+            pytest.param({"voice_guide"}, id="voice-guide-persona"),
+            pytest.param(
+                {
+                    "voice",
+                    "profile",
+                    "conventions",
+                    "interruption",
+                    "host",
+                    "register_prompt",
+                    "voice_guide",
+                },
+                id="all",
+            ),
+        ],
+    )
+    async def test_the_budget_is_the_delta_allowance_the_plan_charges_memory_to(
+        self, setup: set[str], tmp_path: Path
+    ) -> None:
+        # `stream_turn` plans the fetch's budget before `_build_messages` runs, from its own
+        # copy of the prompt's inputs; each setup moves one of those inputs, so a copy that
+        # drifts from the prompt shows up as a budget the plan does not give.
+        markers: list[str] = []
+        vault_root: Path | None = None
+        if "profile" in setup or "conventions" in setup:
+            vault_root = tmp_path
+        if "conventions" in setup:
+            (tmp_path / "MIST.md").write_text("Conventions for the vault.\n", encoding="utf-8")
+            markers.append("Conventions for the vault.")
+        if "profile" in setup:
+            (tmp_path / "users").mkdir()
+            (tmp_path / "users" / "user.md").write_text(
+                "---\ntype: user\n---\nThe user surveys coastlines.\n", encoding="utf-8"
+            )
+            markers.append("The user surveys coastlines.")
         fetcher = FakeFetcher()
-        handler, _, _ = _handler(fetcher=fetcher)
+        handler, _, _ = _handler(fetcher=fetcher, vault_root=vault_root)
+        if "host" in setup:
+            port = _Port()
+            handler.attach_capability_host(port)  # type: ignore[arg-type]
+            markers.append(port.static_sentence())
+        if "register_prompt" in setup:
+            handler._register_prompt = "Speak plainly and briefly."
+            markers.append("Speak plainly and briefly.")
+        if "voice_guide" in setup:
+            handler.config.persona_style = "voice_guide"
+            # The conversation block's identity line; the production block renders
+            # "You are MIST." and the pronouns on a line of their own.
+            markers.append("You are MIST (she/her).")
+        if "voice" in setup:
+            markers.append(SPOKEN_REGISTER_TEXT)
+        if "interruption" in setup:
+            markers.append("The user interrupted your previous reply;")
         plans = _spy_plans(handler)
+        voice = "voice" in setup
+        scope = handler.open_turn(
+            TurnRequest(
+                session_id="s1",
+                user_text="where does the user work these days",
+                origin="voice" if voice else "text",
+                channel="tts" if voice else "text",
+                interruption_note="mid_reply" if "interruption" in setup else None,
+            )
+        )
 
-        await _turn(handler, voice=True)
+        await _drain(handler, scope)
 
         [(kwargs, plan)] = plans
+        sent = "\n".join(
+            [
+                kwargs["persona_text"] or "",
+                kwargs["static_text"],
+                *kwargs["extra_fixed_texts"],
+                *(part.text for part in kwargs["delta_parts"]),
+            ]
+        )
+        for marker in markers:
+            assert marker in sent
         [request] = fetcher.requests
         planner = handler._budget_planner
         assert planner is not None
