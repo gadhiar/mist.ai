@@ -74,6 +74,7 @@ from backend.sentence_detector import SentenceBoundaryDetector, find_clause_boun
 from backend.vault.conventions import ConventionsLoader
 from backend.vault.session_paths import session_note_path, session_note_slug
 
+from .filler_gate import FillerGate
 from .retrieval_trace import TurnTraceBuilder, refs_removed, trace_failed
 from .turn_scope import CommitResult, StreamTurnState, TurnDelivery, TurnRequest, TurnScope
 
@@ -909,17 +910,44 @@ class _PassEmitter:
     Model passes and templated capability replies share it, so a reply answered before the
     model reaches the caller as the same Token events a model reply produces, sentence by
     sentence, and voice speaks it the same way.
+
+    With a `FillerGate` (model passes only) it is also the filler backstop of plan D10, so a
+    spoken reply starts with the answer. The turn's first sentence is dropped when it is only a
+    stock opener and other text follows it in the same pass; a leading opener is split off the
+    first-clause segment too. A pass's last sentence is dropped when it is only a generic
+    closing offer and the turn already has other text. Either is kept when it is the turn's only
+    text, and a closing offer with more text after it is kept in place. Only a matching sentence
+    is held, until the next sentence or `finish()`; an opener is never held across a tool call,
+    because the next pass may never come. Removal drops whole sentences only, and a dropped
+    sentence leaves its separator to the next one, so separators stay single. Without a gate
+    the Tokens are those of the plain sentence gate.
     """
 
-    def __init__(self, gate: Callable[[str], str], state: StreamTurnState, pass_num: int) -> None:
+    def __init__(
+        self,
+        gate: Callable[[str], str],
+        state: StreamTurnState,
+        pass_num: int,
+        filler: FillerGate | None = None,
+        session_id: str = "",
+    ) -> None:
         self._gate = gate
         self._state = state
         self._pass_num = pass_num
+        self._filler = filler
+        self._session_id = session_id
         self.emitted_text = ""
         # Whitespace written after the last emitted sentence. It is held back, not emitted with
         # that sentence, so it becomes the separator in front of the NEXT emitted sentence --
         # and a trailing run of whitespace at the end of the turn is never streamed at all.
         self._pending_sep = ""
+        # The one filler sentence held back: its kind, raw segment and gated sentence. Leading
+        # whitespace of segments that stripped to nothing after it waits in `_held_after`, so a
+        # released sentence keeps the separators in the order they were written.
+        self._held: tuple[Literal["opener", "closing"], str, str] | None = None
+        self._held_after = ""
+        # Only the turn's first sentence may be an opener; set once this pass has seen it.
+        self._first_seen = False
 
     def emit(self, segment: str) -> Token | None:
         """Run one raw segment's sentence through the slop filter and account for it.
@@ -929,7 +957,8 @@ class _PassEmitter:
         trimmed) goes through the gate; the whitespace in front of it is emitted as the
         separator, so paragraph breaks and list lines survive into the Token stream and
         `final_response`. Returns None (and emits nothing) when the segment is whitespace
-        only or its sentence stripped down to nothing.
+        only, its sentence stripped down to nothing, or the filler backstop holds or drops it.
+        A held closing offer released by the sentence after it shares that sentence's Token.
         """
         core = segment.strip()
         lead = segment[: len(segment) - len(segment.lstrip())]
@@ -939,8 +968,105 @@ class _PassEmitter:
             # left worth speaking or displaying. Keep the separator that preceded it (plus this
             # segment's leading whitespace) for the next sentence; drop the dropped sentence's
             # own trailing whitespace so separators don't double.
-            self._pending_sep += lead
+            if self._held is not None:
+                self._held_after += lead
+            else:
+                self._pending_sep += lead
             return None
+        text = (
+            self._put(segment, piece_text)
+            if self._filler is None
+            else self._filter(segment, piece_text, self._filler)
+        )
+        return Token(text=text, pass_num=self._pass_num) if text else None
+
+    def finish(self) -> Token | None:
+        """Settle the sentence the filler backstop still holds when the pass ends.
+
+        `_stream_llm_pass` calls it after `flush_segments()`. A held opener is emitted: no
+        text followed it in its pass, which may end in a tool call. A held closing offer is the
+        pass's last sentence, dropped when the turn already has other text and emitted when
+        it is the turn's only text so far.
+        """
+        if self._held is None:
+            return None
+        kind, segment, piece_text = self._held
+        self._held = None
+        if kind == "closing" and self._state.emitted:
+            self._drop(kind, segment)
+            return None
+        text = self._put(segment, piece_text)
+        self._pending_sep += self._held_after
+        self._held_after = ""
+        return Token(text=text, pass_num=self._pass_num)
+
+    def _filter(self, segment: str, piece_text: str, filler: FillerGate) -> str:
+        """Apply the backstop to one gated sentence; return the text to emit, or ""."""
+        text = ""
+        if self._held is not None:
+            kind, held_segment, held_text = self._held
+            self._held = None
+            if kind == "opener":
+                # Other text follows the opener in its pass.
+                self._drop(kind, held_segment)
+            else:
+                # More text follows the closing offer, so it stays in place.
+                text += self._put(held_segment, held_text)
+            self._pending_sep += self._held_after
+            self._held_after = ""
+        if not self._first_seen and not self._state.emitted:
+            self._first_seen = True
+            if self._is_whole_sentence(piece_text) and filler.is_opener(piece_text):
+                self._held = ("opener", segment, piece_text)
+                return text
+            # The first-clause cut can put the opener and the answer's first words in one
+            # segment: drop the opener sentence and go on with the rest.
+            head = SentenceBoundaryDetector().feed_segments(piece_text)
+            rest = piece_text[len(head[0]) :] if head else ""
+            if rest and filler.is_opener(head[0]):
+                self._drop("opener", segment)
+                segment = rest + segment[len(segment.rstrip()) :]
+                piece_text = rest
+        if self._is_whole_sentence(piece_text) and filler.is_closing_offer(piece_text):
+            self._held = ("closing", segment, piece_text)
+            return text
+        return text + self._put(segment, piece_text)
+
+    def leading_opener_length(self, text: str) -> int:
+        """The length of a stock opener that starts the turn at the head of `text`, else 0.
+
+        On a `tts` turn `_stream_llm_pass` cuts that opener off as its own segment before it
+        cuts the first clause. The emitter then holds and drops it, and the first clause is
+        measured from the answer's start, as `SpeechSegmenter` measures the first Token, so the
+        first Token and the first TTS segment still end at the same character. Measured with the
+        opener in place, the clause would be cut too early in the answer, and the segmenter would
+        wait for the end of the sentence. Always 0 without a gate.
+        """
+        if self._filler is None or self._first_seen or self._state.emitted:
+            return 0
+        head = SentenceBoundaryDetector().feed_segments(text)
+        if head and self._filler.is_opener(head[0]):
+            return len(head[0])
+        return 0
+
+    @staticmethod
+    def _is_whole_sentence(piece_text: str) -> bool:
+        """False for a first clause cut at a comma, semicolon, colon or dash.
+
+        Such a clause starts a longer sentence, and removal never splits a sentence.
+        """
+        return piece_text.rstrip("\"')}]")[-1:] not in {",", ";", ":", "-", "–", "—"}
+
+    def _drop(self, kind: Literal["opener", "closing"], segment: str) -> None:
+        """Drop a held filler sentence as the slop gate drops a stripped one, and log it."""
+        self._pending_sep += segment[: len(segment) - len(segment.lstrip())]
+        logger.info(
+            "[FILLER] dropped=%s session=%s pass=%d", kind, self._session_id, self._pass_num
+        )
+
+    def _put(self, segment: str, piece_text: str) -> str:
+        """Emit one gated sentence: account for it and return it with its separator."""
+        lead = segment[: len(segment) - len(segment.lstrip())]
         sep = self._pending_sep + lead
         self._pending_sep = segment[len(segment.rstrip()) :]
         if not self._state.emitted:
@@ -953,7 +1079,7 @@ class _PassEmitter:
         text = sep + piece_text
         self._state.emitted += text
         self.emitted_text += text if self.emitted_text else piece_text
-        return Token(text=text, pass_num=self._pass_num)
+        return text
 
 
 @dataclass(slots=True)
@@ -1085,6 +1211,7 @@ class ConversationHandler:
         session_origin: str = "real",
         extraction_dispatcher: ExtractionDispatcher | None = None,
         register_prompt: str | None = None,
+        filler_gate: FillerGate | None = None,
     ) -> None:
         """Initialize conversation handler.
 
@@ -1150,8 +1277,16 @@ class ConversationHandler:
                 same on every turn and so belongs to the cached prefix. None
                 adds nothing. The per-turn ask for a short spoken reply is a
                 separate `register` delta part, not this.
+            filler_gate: The patterns of the filler backstop at the stream gate
+                (`_PassEmitter`), which drops a stock opener or a generic closing
+                offer from a model pass. A value, not an external system. When
+                None and `config.filler_backstop` is on, the default gate is
+                built; when None and it is off, model passes stream as written.
         """
         self._register_prompt = register_prompt
+        if filler_gate is None and config.filler_backstop:
+            filler_gate = FillerGate.default()
+        self._filler_gate = filler_gate
         self.config = config
         # Injectable clock (DI seam). Default = real wall-clock so production
         # behavior is unchanged; the replay path supplies a fixed value.
@@ -2149,6 +2284,8 @@ class ConversationHandler:
             lambda sentence: self._gate_sentence_text(sentence, session_id=session_id),
             state,
             pass_num,
+            filler=self._filler_gate,
+            session_id=session_id,
         )
         # Text held for the first clause while no Token of the turn exists;
         # it reaches `gate` only once the clause is out.
@@ -2175,6 +2312,15 @@ class ConversationHandler:
             if first_clause_min_chars is not None and not state.emitted:
                 clause_buffer += content
                 while not state.emitted:
+                    # A leading stock opener is its own segment, so the first clause is
+                    # measured from the answer, as the TTS segmenter measures it.
+                    opener = emitter.leading_opener_length(clause_buffer)
+                    if opener:
+                        token = emitter.emit(clause_buffer[:opener])
+                        clause_buffer = clause_buffer[opener:]
+                        if token is not None:
+                            tokens.append(token)
+                        continue
                     cut = find_clause_boundary(clause_buffer, first_clause_min_chars)
                     if cut is None:
                         return tokens
@@ -2220,6 +2366,10 @@ class ConversationHandler:
             token = emitter.emit(segment)
             if token is not None:
                 yield token
+        # The filler backstop settles a sentence it still holds at the pass's end.
+        token = emitter.finish()
+        if token is not None:
+            yield token
 
         duration_ms = (time.monotonic() - t_start) * 1000
         ttft_ms = (first_token_at - t_start) * 1000 if first_token_at is not None else None
@@ -2245,13 +2395,15 @@ class ConversationHandler:
 
         The text goes through the same sentence gate and slop filter as a streamed pass, as
         `pass_num` (a notice after pass 2 carries 2), and is added to `state.emitted`, so
-        `Complete.final_response` stays the concatenation of every Token.
+        `Complete.final_response` stays the concatenation of every Token. The filler backstop
+        does not apply: a template is authored text, not a model's.
         """
         gate = SentenceBoundaryDetector()
         emitter = _PassEmitter(
             lambda sentence: self._gate_sentence_text(sentence, session_id=session_id),
             state,
             pass_num,
+            filler=None,
         )
         segments = [*gate.feed_segments(text), *gate.flush_segments()]
         return [token for segment in segments if (token := emitter.emit(segment)) is not None]
