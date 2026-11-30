@@ -825,6 +825,11 @@ class KnowledgeConfig:
     # register line, so one value reaches both.
     persona_style: PersonaStyle = "production"
 
+    # The per-turn date line (`MIST_DATE_LINE`): the `clock` part that tells the
+    # model today's date in `memory.tz`. It rides in the delta, so turning it off
+    # leaves the cached prefix as it is.
+    date_line: bool = True
+
     def __post_init__(self):
         """Ensure sub-configs are never None."""
         if self.event_store is None:
@@ -894,6 +899,7 @@ class KnowledgeConfig:
             auto_inject_limit=int(os.getenv("AUTO_INJECT_LIMIT", "3")),
             auto_inject_threshold=float(os.getenv("AUTO_INJECT_THRESHOLD", "0.4")),
             persona_style=persona_style,
+            date_line=os.getenv("MIST_DATE_LINE", "true").lower() == "true",
         )
 
 

@@ -11,12 +11,14 @@ a completed turn exactly as before the split.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime
 
 import pytest
 
+from backend.chat.context_tag import CONTEXT_CLOSE, CONTEXT_OPEN
 from backend.chat.conversation_handler import ConversationHandler
 from backend.chat.hydration_clock import HydrationClockError
 from backend.chat.stream_events import Complete, StreamEvent, Token, WSEvent
@@ -136,7 +138,17 @@ class TestStreamWritesNothing:
 
         await _stream_all(handler, scope)
 
-        assert provider.calls[0].messages[-1] == {"role": "user", "content": "what is my name"}
+        # The words go unchanged after a tag that holds only the date line.
+        last = provider.calls[0].messages[-1]
+        assert last["role"] == "user"
+        tag, separator, words = last["content"].rpartition("\n\n")
+        assert (separator, words) == ("\n\n", "what is my name")
+        assert tag.startswith(f"{CONTEXT_OPEN}\n")
+        assert tag.endswith(f"\n{CONTEXT_CLOSE}")
+        assert re.fullmatch(
+            r"Today is [A-Z][a-z]+day, \d{1,2} [A-Z][a-z]+ \d{4}\.",
+            tag[len(CONTEXT_OPEN) + 1 : -len(CONTEXT_CLOSE) - 1],
+        )
 
 
 class TestCommitCompleted:

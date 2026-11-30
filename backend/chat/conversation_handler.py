@@ -4268,7 +4268,9 @@ class ConversationHandler:
           3. Capability actions block (when this turn's calls also need an
              answer), as one system message: it varies per turn, so it opens
              the tail, ahead of the delta.
-          4. Delta and user text: the interruption note, retrieval context,
+          4. Delta and user text: the date line (`config.date_line`, today
+             in `config.memory.tz`, no time of day), the interruption note,
+             retrieval context,
              live-data advisory and, on a voice turn on `tts`, the
              spoken-reply register in one `<context>` tag in the final user
              message ahead of the user's words (`delta_placement`
@@ -4370,9 +4372,32 @@ class ConversationHandler:
                 ),
             )
 
-        # Delta parts charged whole: the interruption note and the live-data
-        # advisory. Retrieval is added after planning, pruned to what is left.
+        # Delta parts charged whole: the date line, the interruption note and
+        # the live-data advisory. Retrieval is added after planning, pruned to
+        # what is left.
         whole_parts: list[TurnDeltaPart] = []
+        if self.config.date_line:
+            # The turn's fact-time, read once. Under a hydration clock it is the
+            # corpus's authored time, keyed as `_record_turn_event` keys it, so
+            # the prompt names the day the turn is recorded on; otherwise it is
+            # the handler's clock, and the event store is not read.
+            if scope is not None and self._hydration_clock is not None:
+                now = self._resolve_recorded_at(
+                    scope.session_id, self._event_turn_index(scope.session_id)
+                )
+            else:
+                now = self._now_fn()
+            today = now.astimezone(self.config.memory.tz).date()
+            whole_parts.append(
+                TurnDeltaPart(
+                    kind="clock",
+                    text=(
+                        f"Today is {today.strftime('%A')}, {today.day} "
+                        f"{today.strftime('%B')} {today.year}."
+                    ),
+                    prunable=False,
+                )
+            )
         if interruption_note is not None:
             whole_parts.append(
                 TurnDeltaPart(

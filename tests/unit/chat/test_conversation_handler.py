@@ -1253,7 +1253,9 @@ class TestBudgetAwareBuildMessages:
         history_msgs = [m for m in messages if m["role"] != "system"]
         assert len(history_msgs) < 100
         # The prompt ends with the user's message, after the most recent reply.
-        assert history_msgs[-1]["content"] == "the newest question"
+        # It follows the turn's context tag, which holds the date line.
+        assert history_msgs[-1]["role"] == "user"
+        assert history_msgs[-1]["content"].endswith("</context>\n\nthe newest question")
         assert history_msgs[-2]["content"].startswith("reply 49")
 
     def test_disabled_budget_preserves_legacy_behavior(self):

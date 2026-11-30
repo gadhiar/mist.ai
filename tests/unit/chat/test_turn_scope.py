@@ -199,6 +199,7 @@ class TestInterleavedTurns:
     @pytest.mark.asyncio
     async def test_concurrent_turns_on_different_sessions_keep_their_own_events_and_seed(self):
         handler = _make_handler(_InterleavingProvider())
+        handler.config.date_line = False
         # Both graph queries must be in flight at once: each waits here until
         # the other has also started its tool call.
         both_in_tool = asyncio.Barrier(2)
