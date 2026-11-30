@@ -873,16 +873,26 @@ def _run(
         return 0
     finally:
         # Every path closes what it opened, a failed run included; the read path first, since
-        # it reads the event store and the sidecar.
-        if read_path is not None:
-            asyncio.run(read_path.aclose())
-        if event_store is not None:
-            event_store.close()
-        if connection is not None:
-            connection.disconnect()
-        if sidecar is not None:
-            sidecar.close()
-        shutil.rmtree(work, ignore_errors=True)
+        # it reads the event store and the sidecar. Each step sits in a `finally` of the one
+        # before, so a step that raises still leaves the rest to run, and the work directory
+        # with its copies of private stores is always removed.
+        try:
+            if read_path is not None:
+                asyncio.run(read_path.aclose())
+        finally:
+            try:
+                if event_store is not None:
+                    event_store.close()
+            finally:
+                try:
+                    if connection is not None:
+                        connection.disconnect()
+                finally:
+                    try:
+                        if sidecar is not None:
+                            sidecar.close()
+                    finally:
+                        shutil.rmtree(work, ignore_errors=True)
 
 
 async def _play_all(

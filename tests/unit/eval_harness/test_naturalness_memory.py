@@ -228,6 +228,23 @@ class TestReadPath:
         assert len(builder.calls) == 1
         assert builder.read_path.closed == 1
 
+    def test_the_store_copies_are_removed_when_aclose_raises(
+        self, vault: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        work = vault["base"] / "work"
+        work.mkdir()
+        monkeypatch.setattr(runner.tempfile, "mkdtemp", lambda **_: str(work))
+
+        async def fail() -> None:
+            raise RuntimeError("aclose failed")
+
+        builder = FakeBuilder()
+        builder.read_path.aclose = fail  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="aclose failed"):
+            _run(vault, *_stores(vault), builder=builder)
+        assert len(builder.calls) == 1
+        assert not work.exists()
+
     @pytest.mark.parametrize("flag", ["--memory-index", "--event-store"])
     def test_index_and_event_store_go_together(self, vault: dict[str, Path], flag: str) -> None:
         source = vault["index"] if flag == "--memory-index" else vault["events"]
