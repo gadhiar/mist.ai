@@ -1095,10 +1095,13 @@ class CapabilityHost(CapabilityTurnPort):
             offered: The tool names this turn offered, or None to skip the check.
 
         Returns:
-            The record. A call that needs confirmation becomes a proposal of its own,
-            superseding the session's live one, and its outcome is `pending_confirmation`.
-            Its `turn_ms` counts from this call. A context that names no endpoint is given its
-            session's, or the host's turn endpoint when the session has none.
+            The record. A call that needs confirmation is held, and its outcome is
+            `pending_confirmation` unless `stop` has closed the proposal store (`_propose`).
+            A held call whose `ctx.turn_id` owns the session's live proposal joins that
+            proposal; any other held call starts a proposal of its own, superseding the live
+            one if there is one. The record's `turn_ms` counts from this call. A context that
+            names no endpoint is given its session's, or the host's turn endpoint when the
+            session has none.
         """
         received = time.monotonic()
         if ctx.endpoint is None:
@@ -1116,7 +1119,11 @@ class CapabilityHost(CapabilityTurnPort):
         *,
         parameters: bool = False,
     ) -> tuple[ActionRecord, ...]:
-        """Run stages 1-9 for each call in order; the caller holds the session's lock.
+        """Run stages 1-9 for each call in order, under a lock the caller holds.
+
+        `invoke` holds the session's lock; `call` holds the call's group lock,
+        `_call_locks[(session_id, key)]`, where `key` is what `owner` returns for the call, or
+        its tool name when `owner` returns None.
 
         `received` is the monotonic time each record's `turn_ms` counts from. `parameters`
         gives a validation failure the tool's parameters schema in its data (`_admit`).

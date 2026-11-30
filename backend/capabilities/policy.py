@@ -82,8 +82,8 @@ class PolicyTable:
     ) -> Decision:
         """Decide a validated call by its tool's mode.
 
-        `capability.escalate` can only raise an allowed `model` or `fastpath` call to confirm. It
-        is not consulted for source `proposal`: that call was already confirmed once, and a fresh
+        `capability.escalate` can only raise an allowed `model` call to confirm. It is not
+        consulted for source `proposal`: that call was already confirmed once, and a fresh
         proposal would stop it from ever running.
         """
         mode = self._modes.get(spec.name, spec.default_policy)
