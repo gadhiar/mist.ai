@@ -773,7 +773,10 @@ _MEMORY_WHEN = datetime(2026, 11, 20, 14, 5, tzinfo=UTC)
 
 
 def memory_event(
-    *, degraded_reason: str | None = None, with_items: bool = True
+    *,
+    degraded_reason: str | None = None,
+    with_items: bool = True,
+    when: datetime | None = _MEMORY_WHEN,
 ) -> MemoryContextEvent:
     """The handler's event for one turn; its `turn_id` is the handler's, not the controller's."""
     items = ()
@@ -785,7 +788,7 @@ def memory_event(
                 kind="fact",
                 item_id="fact-1",
                 text="The user works at Tidewater Survey.",
-                when=_MEMORY_WHEN,
+                when=when,
                 score=0.0325,
                 source=FactSource(
                     fact_key="fact-1", row_key="row-1", recorded_at=None, source_utterance_id=None
@@ -912,6 +915,37 @@ async def test_an_empty_capability_answered_memory_context_is_sent_with_its_reas
     (message,) = h.outbound.of("memory_context")
     assert (message.items, message.standing) == ([], [])
     assert message.degraded_reason == "capability_answered"
+
+
+async def test_a_memory_context_the_wire_refuses_is_skipped_and_the_connection_goes_on(caplog):
+    """A naive `when` fails `AwareDatetime`: that turn sends none, and nothing else changes."""
+    h = make_harness(
+        [memory_event(when=datetime(2026, 11, 20, 14, 5)), Token("Hi."), Complete("Hi.")],
+        [memory_event(), Token("Again."), Complete("Again.")],
+    )
+    h.controller.subscribe_memory(True)
+
+    with caplog.at_level(logging.WARNING, logger=TURN_LOGGER):
+        h.post(Text("where do I work"))
+        await h.settle()
+
+    first = h.last_turn()
+    assert "memory_context" not in h.outbound.names()
+    assert h.outbound.tokens(first) == ["Hi."]
+    assert h.outbound.names()[-3:] == ["stream_complete", "state_cycle:idle", "turn_metrics"]
+    assert h.responder.commits[0].outcome == "completed"
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    (record,) = (r for r in warnings if "memory_context" in r.getMessage())
+    assert first in record.getMessage()
+    assert "items=1" in record.getMessage()
+    assert all("Tidewater" not in r.getMessage() for r in caplog.records)
+
+    h.post(Text("and now"))
+    await h.settle()
+
+    (message,) = h.outbound.of("memory_context")
+    assert message.turn_id == h.last_turn() != first
+    assert h.outbound.tokens(message.turn_id) == ["Again."]
 
 
 async def test_a_purge_drops_a_queued_memory_context_with_its_turn():

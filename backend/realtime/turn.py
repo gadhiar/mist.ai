@@ -73,6 +73,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
 
+from pydantic import ValidationError
+
 from backend.chat.stream_events import (
     Complete,
     HandOff,
@@ -3222,10 +3224,30 @@ class TurnController:
         the turn lane a purge drops it with the turn, and a held turn keeps it back with the
         rest. The wire `turn_id` is the controller's, the id the client knows from
         `stream_start`, not the handler's own.
+
+        The wire model is stricter than the event (an aware `when`, the kinds the protocol
+        names, counts not below 0). An event it refuses costs that turn its `memory_context`
+        and one WARNING without the items' text; raised here, it would stop the mailbox and
+        with it the connection.
         """
         if not self._memory_subscribed:
             return
-        message = MemoryContextMessage(
+        try:
+            message = self._memory_context_message(turn, event)
+        except ValidationError as error:
+            logger.warning(
+                "turn %s: memory_context skipped, the wire model refused it (items=%d, "
+                "errors=%d)",
+                turn.turn_id,
+                len(event.items),
+                error.error_count(),
+            )
+            return
+        self._send_turn(turn, message)
+
+    @staticmethod
+    def _memory_context_message(turn: _Turn, event: MemoryContextEvent) -> MemoryContextMessage:
+        return MemoryContextMessage(
             turn_id=turn.turn_id,
             level=event.level,  # type: ignore[arg-type]
             tier=event.tier,  # type: ignore[arg-type]
@@ -3248,7 +3270,6 @@ class TurnController:
                 MemoryStandingSource(kind=source.kind, ref=source.ref) for source in event.standing
             ],
         )
-        self._send_turn(turn, message)
 
     def _on_ws_event(self, turn: _Turn, event: WSEvent) -> None:
         payload = event.payload
