@@ -769,6 +769,9 @@ class TestEndToEnd:
             epoch = world.store.active_epoch()
             turns = world.event_store.get_turns("e2e")
             assert [t["answered_by"] for t in turns] == ["capability"]
+            # Recorded in full, as a model turn is; the backlog's policy alone skips it.
+            assert [entry["name"] for entry in turns[0]["tool_calls"]] == ["timers.start"]
+            assert turns[0]["context_window"]
             capability = turns[0]["event_id"]
             assert world.service.received == []
             assert world.store.get_cached(capability, epoch)["skip_reason"] == SKIP_CAPABILITY_ONLY

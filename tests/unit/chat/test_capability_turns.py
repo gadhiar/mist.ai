@@ -885,6 +885,104 @@ class TestRecordedAnsweredBy:
         assert [e.answered_by for e in store.events] == ["model"]
 
 
+class RecordingTurnRecord:
+    """A debug `TurnRecord` stand-in that keeps the pass numbers it is given."""
+
+    def __init__(self) -> None:
+        self.passes: list[int] = []
+        self.retrievals = 0
+        self.flushed = 0
+
+    def record_retrieval(self, retrieval_result: Any) -> None:
+        self.retrievals += 1
+
+    def record_llm_response(self, response: Any, *, pass_num: int, timing_ms: float) -> None:
+        self.passes.append(pass_num)
+
+    def flush_turn(self) -> None:
+        self.flushed += 1
+
+
+class RecordingDebugLogger:
+    """A `DebugJSONLLogger` stand-in: one `RecordingTurnRecord` per `begin_turn`."""
+
+    def __init__(self) -> None:
+        self.turns: list[RecordingTurnRecord] = []
+
+    def begin_turn(self, **_kwargs: Any) -> RecordingTurnRecord:
+        turn = RecordingTurnRecord()
+        self.turns.append(turn)
+        return turn
+
+    def record_llm_request_dump(self, **_kwargs: Any) -> None:
+        pass
+
+
+async def capability_only_turn(
+    *, dispatcher: CountingDispatcher | None = None
+) -> tuple[ConversationHandler, FakeStreamingLLMProvider, FakeEventStore, RecordingDebugLogger]:
+    """One turn of three passes whose two tool calls are both capability calls."""
+    handler, provider, store = make_handler(
+        [
+            ScriptedPass(tool_calls=[call("timers.start", "call-1", minutes=10)]),
+            ScriptedPass(tool_calls=[call("lights.power", "call-2", on=False)]),
+            ScriptedPass(chunks=["Timer set and lights off."]),
+        ],
+        host=FakeHost(),
+        dispatcher=dispatcher,
+    )
+    debug = RecordingDebugLogger()
+    handler._debug_logger = debug  # type: ignore[assignment]
+    await collect(handler)
+    return handler, provider, store, debug
+
+
+class TestCapabilityOnlyRecord:
+    """A capability-only turn is recorded in full, as any other turn is; only its mark differs."""
+
+    @pytest.mark.asyncio
+    async def test_the_row_keeps_its_context_window_retrieval_and_tool_calls(self):
+        _handler, provider, store, _debug = await capability_only_turn()
+
+        [event] = store.events
+        assert event.answered_by == "capability"
+        assert len(provider.calls) == 3
+        assert event.context_window == provider.calls[2].messages
+        assert event.retrieval_context is not None
+        assert [(entry["name"], entry["kind"]) for entry in event.tool_calls] == [
+            ("timers.start", "capability"),
+            ("lights.power", "capability"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_history_message_keeps_its_tool_calls_and_results(self):
+        handler, _provider, store, _debug = await capability_only_turn()
+
+        message = handler.sessions["s1"].messages[-1]
+        assert (message.role, message.content) == ("assistant", "Timer set and lights off.")
+        assert message.tool_calls == store.events[0].tool_calls
+        assert message.tool_results is not None
+        assert len(message.tool_results) == 2
+
+    @pytest.mark.asyncio
+    async def test_the_debug_record_covers_every_pass(self):
+        _handler, _provider, _store, debug = await capability_only_turn()
+
+        [turn] = debug.turns
+        assert turn.passes == [1, 2, 3]
+        assert turn.flushed == 1
+
+    @pytest.mark.asyncio
+    async def test_the_dispatcher_is_woken_for_it(self):
+        dispatcher = CountingDispatcher()
+
+        handler, _provider, store, _debug = await capability_only_turn(dispatcher=dispatcher)
+
+        assert [e.answered_by for e in store.events] == ["capability"]
+        assert dispatcher.wakes == 1
+        assert handler._extraction_tasks == {}
+
+
 # --- What each recorded tool call carries -------------------------------------
 
 
@@ -904,8 +1002,8 @@ VAULT_ENTRY = {"name": "query_vault", "args": {"query": "keys"}, "kind": "knowle
 async def row_entries(host: FakeHost, *calls: LLMToolCall) -> list[dict[str, Any]]:
     """Run one turn of `calls` plus a knowledge call and return the row's `tool_calls`.
 
-    The knowledge call makes the row a model turn, which keeps its tool calls whatever the
-    commit does with a turn of capability calls only. History keeps the same entries.
+    The knowledge call gives every test the knowledge entry's shape beside the capability
+    entries. History keeps the same entries.
     """
     handler, _provider, store = make_handler(
         [

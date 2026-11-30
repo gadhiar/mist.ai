@@ -23,10 +23,10 @@ TURN_OUTCOMES: frozenset[str] = frozenset({"completed", "interrupted", "supersed
 TURN_MODALITIES: frozenset[str] = frozenset({"voice", "text"})
 
 # Who answered a turn. "capability": every tool call of the turn was a
-# capability call (at least one), or the gaming-mode path answered it with no
-# model pass; the session note leaves it out. "model": everything else, the
-# error backstop included. The memory writers read this through one predicate,
-# `backend.extraction_backlog.eligibility.policy_skip_reason`.
+# capability call; the session note leaves it out. Such a turn made at least
+# one call, or the gaming-mode path answered it with no model pass. "model":
+# everything else, the error backstop included. The memory writers read this
+# through one predicate, `backend.extraction_backlog.eligibility.policy_skip_reason`.
 AnsweredBy = Literal["model", "capability"]
 ANSWERED_BY_VALUES: frozenset[str] = frozenset({"model", "capability"})
 

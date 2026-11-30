@@ -359,7 +359,7 @@ class TestRecordingAtOff:
         assert [(e.user_utterance, e.system_response, e.answered_by) for e in store.events] == [
             (_TIMER, _complete(events).final_response, "capability")
         ]
-        assert dispatcher.wakes == 0
+        assert dispatcher.wakes == 1
         assert handler._extraction_tasks == {}
 
     @pytest.mark.asyncio

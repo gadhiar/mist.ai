@@ -1359,11 +1359,11 @@ class ConversationHandler:
         self._capability_tiers: TierProviders | None = None
         self._capability_history: dict[str, list[tuple[str, str]]] = {}
         # `TurnScope.turn_index` of each turn `handle_capability_only` answered with no model
-        # pass, so `commit_turn` records it as `answered_by="capability"` and keeps it out of
-        # extraction. A streamed turn needs no mark: `commit_turn` reads its tool calls. Held
-        # here rather than on `TurnScope` because the scope is the contract the realtime
-        # controller shares; `commit_turn` removes the index, and the text path removes it
-        # again in its `finally` for a turn that never commits.
+        # pass, so `commit_turn` records it as `answered_by="capability"` and starts no
+        # in-process extraction for it. A streamed turn needs no mark: `commit_turn` reads its
+        # tool calls. Held here rather than on `TurnScope` because the scope is the contract the
+        # realtime controller shares; `commit_turn` removes the index, and the text path removes
+        # it again in its `finally` for a turn that never commits.
         self._capability_answered_turns: set[int] = set()
 
         logger.info("ConversationHandler initialized with model: %s", llm_provider.model)
@@ -3062,11 +3062,12 @@ class ConversationHandler:
 
         Runs only `host.pre_llm`, through `_capability_pre_llm` (a ringing item, a proposal
         decision, the fast path), so no path here reaches the provider, retrieval or the
-        action decode. A handled message is committed as `commit_turn` commits a streamed turn
-        the pre-LLM step answered: history (after any decisions made on screen), the vault
-        path, and the event-store row with `answered_by="capability"`, so no extraction is
-        scheduled. A leading "yes" that resolved a proposal counts as handled even when its
-        remainder is not, because the proposal already ran; the remainder gets no answer.
+        action decode. A handled message is committed through `commit_turn` as a marked turn:
+        history (after any decisions made on screen), the vault path, and the event-store row
+        with `answered_by="capability"`, which an attached dispatcher is woken for and the
+        backlog's policy skips; with no dispatcher, no in-process extraction starts. A leading
+        "yes" that resolved a proposal counts as handled even when its remainder is not,
+        because the proposal already ran; the remainder gets no answer.
 
         A message nothing handles is not recorded: no history, no row, no turn index and no
         `record_turn`, so the caller can refuse it as before. The pre-LLM step may still have
@@ -3160,14 +3161,18 @@ class ConversationHandler:
 
         An `error` outcome records as the error path always has: history,
         and a row without context window, retrieval or tool calls; no
-        extraction. A turn whose every tool call was a capability call (at
-        least one), or that `handle_capability_only` marked, records history,
-        the vault path and a row with `answered_by="capability"`, without
-        context window, retrieval or tool calls; no debug turn record and no
         extraction. Every other outcome records as a completed turn does:
         the session's vault path is primed, the row carries the context
-        window, retrieval context and tool calls, the debug turn record is
-        flushed, and extraction is woken or started.
+        window, retrieval context and tool calls, history carries the tool
+        calls and results, the debug turn record covers every pass the turn
+        ran, and an attached extraction dispatcher is woken. A turn whose
+        every tool call was a capability call (at least one), or that
+        `handle_capability_only` marked, records the same way with
+        `answered_by="capability"`; that mark changes one other thing: with
+        no dispatcher attached, no in-process extraction task starts for it,
+        because that path sends the turn's text without its actions. Any
+        other turn records `answered_by="model"` and, with no dispatcher,
+        starts the in-process task.
 
         Args:
             scope: The turn's scope, after `stream_turn` finished or was
@@ -3235,24 +3240,6 @@ class ConversationHandler:
             scope.commit_result = self._commit_result(event_id)
             return scope.commit_result
 
-        if answered_by_capability:
-            # A command answered from a template: recorded as a turn, with no
-            # extraction scheduled, because the text is a command and the
-            # reply a template, not knowledge. The vault path is still
-            # allocated, so `end_session` has a path to write to.
-            session.add_message("assistant", delivery.delivered_text)
-            self._get_or_allocate_vault_path(session_id, first_utterance=user_message)
-            event_id, _recorded_at = self._record_turn_event(
-                session_id=session_id,
-                user_message=user_message,
-                assistant_message=delivery.delivered_text,
-                trace=trace,
-                answered_by="capability",
-                **outcome_fields,
-            )
-            scope.commit_result = self._commit_result(event_id)
-            return scope.commit_result
-
         session.add_message(
             "assistant",
             delivery.delivered_text,
@@ -3286,6 +3273,7 @@ class ConversationHandler:
             retrieval_result=scope.retrieval_result,
             tool_calls=tool_calls,
             trace=trace,
+            answered_by="capability" if answered_by_capability else "model",
             **outcome_fields,
         )
 
@@ -3320,10 +3308,14 @@ class ConversationHandler:
         # durable in the event log, which IS the backlog -- waking the
         # dispatcher is all that is needed, and extraction runs out of
         # process, in log order. The in-process task below (main chat
-        # model) is the path only when no dispatcher is attached.
+        # model) is the path only when no dispatcher is attached. The
+        # dispatcher is woken for a capability turn too: the backlog's own
+        # policy decides what to do with it. The in-process path has no
+        # such policy and sends a turn's text without its actions, so it
+        # skips a capability turn.
         if event_id and self._extraction_dispatcher is not None:
             self._extraction_dispatcher.wake()
-        elif event_id:
+        elif event_id and not answered_by_capability:
             task = asyncio.create_task(
                 self._extract_knowledge_async(
                     utterance=user_message,
