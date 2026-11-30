@@ -286,3 +286,32 @@ class ConversationTurnEvent:
             turn_modality=row.get("turn_modality"),
             answered_by=row.get("answered_by"),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class CapabilityAction:
+    """One capability action a turn recorded, as MIST's skill fold reads it.
+
+    Read from a turn's `tool_calls` (`EventStore.list_capability_actions`): one
+    per record in a capability entry's `actions`. The row already names the
+    inner tool for `use_tool` and what a yes to `confirmation.decide` ran, so
+    `tool` is the tool that acted, never the meta-tool. The turn's position
+    (`timestamp`, `session_id`, `turn_index`) travels with it because the fold
+    dates each skill by its turns, never by the wall clock.
+
+    Attributes:
+        timestamp: The turn's stored timestamp, UTC ISO-8601.
+        session_id: The turn's session.
+        turn_index: The turn's index in its session.
+        tool: The tool that ran, e.g. "alarms.set".
+        capability: The name of the capability that owns `tool`.
+        status: An `OutcomeStatus` value, or "not_run" for a call past the
+            turn's tool round limit.
+    """
+
+    timestamp: str
+    session_id: str
+    turn_index: int
+    tool: str
+    capability: str
+    status: str

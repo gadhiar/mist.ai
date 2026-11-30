@@ -316,6 +316,111 @@ class TestLlmJobDeferral:
         assert scheduler._defer_llm_jobs is None
 
 
+def _job_config(scheduler, name: str):
+    """Return the `JobConfig` registered under `name`, or None."""
+    for job_config, _ in scheduler._jobs:
+        if job_config.name == name:
+            return job_config
+    return None
+
+
+class TestCapabilitySkillJobWiring:
+    """The capability skill fold runs whenever there is an event store to fold."""
+
+    def test_registered_daily_and_enabled_with_skill_derivation_off(self):
+        handler = _make_handler()
+        handler.config.skill_derivation.enabled = False
+        deps = server._resolve_curation_dependencies(_runtime_for(handler))
+
+        scheduler, _ = _build_scheduler(
+            handler.config,
+            event_store=deps.event_store,
+            tracker=deps.tracker,
+            llm_provider=deps.llm_provider,
+        )
+
+        job_config = _job_config(scheduler, "capability_skills")
+        assert job_config is not None
+        assert job_config.interval_seconds == 86400
+        assert job_config.enabled is True
+        assert job_config.requires_llm is False
+        assert _job_config(scheduler, "skill_derivation").enabled is False
+
+    def test_the_fold_reads_the_handlers_event_store_at_the_configured_ontology(self):
+        from backend.knowledge.curation.capability_skills import CapabilitySkillJob
+
+        handler = _make_handler()
+        deps = server._resolve_curation_dependencies(_runtime_for(handler))
+        scheduler, connection = _build_scheduler(handler.config, event_store=deps.event_store)
+
+        job = _job(scheduler, "capability_skills")
+
+        assert isinstance(job, CapabilitySkillJob)
+        assert job._fold._event_store is handler.event_store
+        assert job._fold._ontology_version == handler.config.ontology_version
+        assert job._executor.sync is connection
+
+    def test_not_registered_without_an_event_store(self):
+        handler = _make_handler(event_store_enabled=False)
+
+        scheduler, _ = _build_scheduler(handler.config)
+
+        assert _job_config(scheduler, "capability_skills") is None
+
+    @pytest.mark.asyncio
+    async def test_the_scheduled_job_folds_the_handlers_recorded_actions(self):
+        from backend.event_store.models import ConversationTurnEvent
+
+        handler = _make_handler()
+        store = handler.event_store
+        store.start_session("session-skills", origin="real")
+        for index in range(3):
+            store.append_turn(
+                ConversationTurnEvent(
+                    session_id="session-skills",
+                    turn_index=index,
+                    timestamp=datetime(2026, 11, 1, 9, index, tzinfo=UTC),
+                    user_utterance="set an alarm",
+                    system_response="Done.",
+                    tool_calls=[
+                        {
+                            "name": "alarms.set",
+                            "args": {},
+                            "kind": "capability",
+                            "actions": [
+                                {
+                                    "tool": "alarms.set",
+                                    "capability": "alarms",
+                                    "status": "ok",
+                                    "args": "07:00",
+                                }
+                            ],
+                        }
+                    ],
+                )
+            )
+        connection = FakeNeo4jConnection(
+            query_responses={"MistIdentity": [{"id": "mist-identity"}]},
+            write_results=[{"merged": 1}],
+        )
+        graph_store = GraphStore(connection, FakeEmbeddingGenerator())
+        with (
+            patch(f"{FACTORIES}.build_graph_store", return_value=graph_store),
+            patch(
+                f"{FACTORIES}.build_graph_executor",
+                return_value=FakeGraphExecutor(connection),
+            ),
+        ):
+            scheduler = factories.build_curation_scheduler(
+                handler.config, event_store=handler.event_store
+            )
+
+        skills = await _job(scheduler, "capability_skills").run()
+
+        assert [s.entity_id for s in skills] == ["mist-skill-alarms"]
+        connection.assert_write_executed("HAS_CAPABILITY")
+
+
 class TestSkillDerivationIsReachable:
     @pytest.mark.asyncio
     async def test_tool_calls_recorded_on_the_handler_reach_the_schedulers_job(self):
