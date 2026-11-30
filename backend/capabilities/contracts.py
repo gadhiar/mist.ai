@@ -214,8 +214,8 @@ class Capability(abc.ABC):
     def escalate(self, tool: str, args: BaseModel) -> bool:
         """Return True when these arguments need confirmation whatever the policy.
 
-        It can only raise a `model` or `fastpath` call to confirm, never lower a decision, and
-        never applies to a call an approved proposal runs.
+        It can only raise a `model` call to confirm, never lower a decision, and never applies
+        to a call an approved proposal runs.
         """
         return False
 
