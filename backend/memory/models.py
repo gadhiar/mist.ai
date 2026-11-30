@@ -235,6 +235,11 @@ class MemoryItem:
     For a fact, `item_id` is the `fact_key`, so a correction names the fact rather than one of
     its versions; `__post_init__` enforces that and that `source` matches `kind`. A facet is
     never an item: the fetcher serves its member facts instead.
+
+    `trace_ref` is the `MemoryCandidate.ref` of the item's lead candidate (a list's earliest
+    member), so a reader can find the item's row in the trace's stage list; a lead past the
+    stage's cap keeps its ref but has no row. The fetcher sets it on every item it serves; it
+    is None on an item built elsewhere, such as the block builder's or a test's.
     """
 
     ref: str
@@ -244,6 +249,7 @@ class MemoryItem:
     when: datetime | None
     score: float
     source: ItemSource
+    trace_ref: str | None = None
 
     def __post_init__(self) -> None:
         """Reject an item whose source does not match its kind or whose fact id is not its key."""

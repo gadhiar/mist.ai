@@ -10,6 +10,7 @@ the fetcher's clock, which the fetcher must discard.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import sqlite3
 import threading
@@ -23,6 +24,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from backend.chat.context_budget import TurnDeltaPart
+from backend.chat.conversation_handler import _render_turn_delta
 from backend.errors import EmbeddingError, MemoryIndexError, MemoryRerankError, MistError
 from backend.event_store.models import SessionSpan
 from backend.knowledge.models import graph_ref, vault_ref
@@ -44,9 +47,11 @@ from backend.memory.fetcher import (
 from backend.memory.index_db import open_index, open_reader
 from backend.memory.models import (
     Candidate,
+    EpisodeSource,
     FactRow,
     FetchTimings,
     MemoryCandidate,
+    MemoryItem,
     MemoryRequest,
     MemoryResult,
     MemoryStage,
@@ -2949,6 +2954,244 @@ def _empty_result() -> MemoryResult:
         narrative_suppressed=0,
         stage=stage,
     )
+
+
+# -- each item's trace ref --------------------------------------------------------------------
+
+
+def _assert_linked(result: MemoryResult, item: MemoryItem, position: int) -> None:
+    """`item`'s trace ref names a stage row, injected at the item's own block position."""
+    row = _by_ref(result)[item.trace_ref]  # type: ignore[index]
+    assert (row.disposition, row.item) == ("injected", position)
+
+
+@pytest.mark.asyncio
+async def test_a_single_fact_item_carries_its_candidates_graph_ref(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    fact_index.upsert([_TIDEWATER])
+    index.script(_TIDEWATER)
+
+    result = await _fetcher(index, executors).fetch(_request("does the user work at tidewater"))
+
+    [item] = result.items
+    assert item.trace_ref == graph_ref("user", "WORKS_AT", "tidewater survey")
+    _assert_linked(result, item, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_list_item_carries_its_lead_members_ref(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    fact_index.upsert(_tools())
+    _scripted_tools(index, ["Vim", "Rust"])
+    fetcher = _fetcher(
+        index,
+        executors,
+        reranker=ScriptedReranker({"vim": 0.9, "rust": 0.9}),
+        config=_config(select_k=2),
+    )
+
+    outcome = await fetcher.fetch_outcome(_request("do I use vim and rust"))
+
+    [item] = outcome.result.items
+    [placed] = outcome.lists
+    # Four staged members share block position 1; the ref names the one that leads the list.
+    assert sum(c.item == 1 for c in outcome.result.stage.candidates) == 4
+    lead = min(placed.facts.scored, key=lambda s: (s.position, s.candidate.item_id))
+    rows = {row.fact_key: row for row in _tools()}
+    assert item.item_id == lead.candidate.item_id
+    assert item.trace_ref == _ref(rows[item.item_id])
+    _assert_linked(outcome.result, item, 1)
+
+
+@pytest.mark.asyncio
+async def test_facet_members_carry_their_own_refs_whether_or_not_the_pools_returned_them(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    outcome, rows = await _member_fetch(fact_index, index, executors, select_k=2)
+
+    result = outcome.result
+    names = {row.fact_key: name for name, row in rows.items()}
+    placed = [names[item.item_id] for item in result.items]
+    assert placed[0] == "heron" and sorted(placed[1:]) == ["kestrel", "wren"]
+    for item in result.items:
+        assert item.trace_ref == _ref(rows[names[item.item_id]])
+    by_ref = _by_ref(result)
+    # Kestrel shares the selected facet's position; its ref is its own row, not the facet's.
+    kestrel_at = placed.index("kestrel") + 1
+    kestrel = result.items[kestrel_at - 1]
+    assert by_ref[f"facet:{_CLUBS}"].item == 1
+    _assert_linked(result, kestrel, kestrel_at)
+    # Wren came only from the facet's member lookup: no stage row, but a graph ref all the same.
+    wren = result.items[placed.index("wren")]
+    assert wren.trace_ref == _ref(rows["wren"]) and wren.trace_ref not in by_ref
+
+
+@pytest.mark.asyncio
+async def test_a_note_item_carries_its_vault_ref(
+    index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    note = Candidate(
+        kind="note",
+        item_id="projects/garden.md#Plan",
+        text="The garden plan has tomatoes along the south fence.",
+        when=None,
+        source=NoteSource(path="projects/garden.md", heading="Plan", authored_by="user"),
+        ranks={"note_vector": 1, "note_fts": 1},
+    )
+
+    result = await _fetcher(index, executors, notes=StaticNotes([note])).fetch(
+        _request("what is in the garden plan")
+    )
+
+    [item] = result.items
+    assert item.trace_ref == vault_ref("projects/garden.md", "Plan", note.text)
+    _assert_linked(result, item, 1)
+
+
+@pytest.mark.asyncio
+async def test_an_episode_item_carries_its_hashed_ref(
+    index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    episode = Candidate(
+        kind="episode",
+        item_id="ep-garden",
+        text="We planned the garden beds and the tomato rows.",
+        when=_NOW - timedelta(days=1),
+        source=EpisodeSource(
+            episode_id="ep-garden",
+            conversation_id="c0",
+            first_event_id="e1",
+            last_event_id="e9",
+            summary_state="summarized",
+        ),
+        ranks={"note_vector": 1},
+    )
+
+    result = await _fetcher(index, executors, notes=StaticNotes([episode])).fetch(
+        _request("what did we plan for the garden")
+    )
+
+    [item] = result.items
+    digest = hashlib.sha256(b"ep-garden").hexdigest()[:20]
+    assert item.trace_ref == f"episode:{digest}"
+    _assert_linked(result, item, 1)
+
+
+@pytest.mark.asyncio
+async def test_an_item_whose_lead_is_past_the_stage_cap_still_carries_its_ref(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    groups = {
+        letter: [
+            _fact(f"Tool{letter}{n:02d}", rel_type="USES", utterance=f"utt-{letter}")
+            for n in range(20)
+        ]
+        for letter in "ABC"
+    }
+    # C's member of the smallest fact key leads its list, and the pool ranks it last of all.
+    groups["C"].sort(key=lambda row: row.fact_key, reverse=True)
+    a, b, c = groups["A"], groups["B"], groups["C"]
+    rows = [*a, *b, *c]
+    fact_index.upsert(rows)
+    index.script(*a[:2], *b[:2], *c[:2], *a[2:], *b[2:], *c[2:])
+    fetcher = _fetcher(
+        index,
+        executors,
+        reranker=FailingReranker(),
+        pool_size=80,
+        config=_config(select_k=6, rerank_top_n=80, list_max_items=20, block_tokens=2000),
+    )
+
+    result = await fetcher.fetch(_request("which tools does the user use"))
+
+    # All 60 are injected, three lists of 20; the stage keeps the first 50 by rank.
+    assert result.stage.truncated == 10
+    by_key = {row.fact_key: row for row in rows}
+    assert [item.trace_ref for item in result.items] == [
+        _ref(by_key[item.item_id]) for item in result.items
+    ]
+    first, second, last = result.items
+    _assert_linked(result, first, 1)
+    _assert_linked(result, second, 2)
+    assert last.item_id == c[-1].fact_key
+    assert last.trace_ref == _ref(c[-1]) and last.trace_ref not in _by_ref(result)
+
+
+@pytest.mark.asyncio
+async def test_each_shadow_cut_and_a_repack_carry_the_served_items_refs(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    config = _band_input(fact_index, index, entries=2)
+    fetcher = _band_fetcher(index, executors, config, mode="shadow")
+    outcome = await fetcher.fetch_outcome(_request(_BAND_QUERY))
+
+    rows = {row.fact_key: row for row in [*_tools(), _TIDEWATER]}
+    served = outcome.result.items
+    refs = [item.trace_ref for item in served]
+    assert len(served) == 2 and refs == [_ref(rows[item.item_id]) for item in served]
+    assert set(outcome.cuts) == {1, 2}
+    for band_k, cut in outcome.cuts.items():
+        assert [item.trace_ref for item in cut.result.items] == refs[:band_k]
+        for position, item in enumerate(cut.result.items, start=1):
+            _assert_linked(cut.result, item, position)
+
+    # Room for the block without its last item line, so the repack drops Tidewater.
+    lines = outcome.result.block_text.splitlines()  # type: ignore[union-attr]
+    repacked = fetcher.repack(outcome, FakeTokenCounter().count("\n".join(lines[:-2] + lines[-1:])))
+
+    [item] = repacked.items
+    assert item.trace_ref == refs[0]
+    _assert_linked(repacked, item, 1)
+
+
+@pytest.mark.parametrize("case", ["blank-query", "empty-index", "zero-budget"])
+@pytest.mark.asyncio
+async def test_a_result_with_no_items_has_no_refs_to_carry(
+    index: HookedIndex, executors: FetcherExecutors, case: str
+) -> None:
+    request = {
+        "blank-query": _request("   "),
+        "empty-index": _request("which survey office"),
+        "zero-budget": _request("which survey office", budget=0),
+    }[case]
+
+    outcome = await _fetcher(index, executors).fetch_outcome(request)
+
+    assert outcome.result.items == () and outcome.result.block_text is None
+    assert (outcome.packing is None) == (case == "zero-budget")
+
+
+@pytest.mark.asyncio
+async def test_the_stamp_leaves_the_memory_parts_rendered_text_byte_identical(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    config = _band_input(fact_index, index, entries=2)
+    outcome = await _band_fetcher(index, executors, config, p=None).fetch_outcome(
+        _request(_BAND_QUERY)
+    )
+    packing = outcome.packing
+    assert packing is not None
+    # The same block, built again from the same input, without the fetcher's stamp.
+    block = MemoryBlockBuilder(
+        counter=FakeTokenCounter(), config=config, placement="system_tail"
+    ).build(packing.items, request=packing.request, window=packing.window, max_items=None)
+    result = outcome.result
+
+    assert len(result.items) == 2 and all(item.trace_ref is not None for item in result.items)
+    assert all(item.trace_ref is None for item in block.items)
+    assert block.items == tuple(replace(item, trace_ref=None) for item in result.items)
+    assert result.block_text is not None and block.text is not None
+    renders = [
+        _render_turn_delta(
+            [TurnDeltaPart(kind="memory", text=text, prunable=False)], "vim?", "user_prefix"
+        )
+        for text in (result.block_text, block.text)
+    ]
+    stamped, unstamped = ([message["content"].encode("utf-8") for message in m] for m, _ in renders)
+    assert stamped == unstamped
+    assert renders[0][1].encode("utf-8") == renders[1][1].encode("utf-8")
 
 
 # -- helpers ----------------------------------------------------------------------------------

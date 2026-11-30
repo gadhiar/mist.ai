@@ -3259,7 +3259,7 @@ class TurnController:
                     ref=item.ref,
                     kind=item.kind,
                     id=item.item_id,
-                    trace_ref=None,
+                    trace_ref=item.trace_ref,
                     text=item.text,
                     when=item.when,
                     score=item.score,

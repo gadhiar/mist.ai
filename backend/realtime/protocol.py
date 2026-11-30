@@ -1238,9 +1238,9 @@ class MemoryContextItem(_WireModel):
 
     `ref` is its number in the block (`m1`..`mN`), which the model never says aloud. `id` is
     the item's id: a fact's `fact_key`, or the episode, exchange or note it came from. `when`
-    is the instant its recency is measured from. `trace_ref` is meant for the ref the turn's
-    trace records for the item; the handler's event does not carry it yet, so it is null, and
-    the trace links its candidates to items by block position instead.
+    is the instant its recency is measured from. `trace_ref` is the `ref` of the item's lead
+    candidate (a list's earliest member), the key of its row in the trace's stage list; that
+    row carries the `alt_ref` a tool call may cite. A lead past the stage's cap has no row.
     """
 
     ref: str

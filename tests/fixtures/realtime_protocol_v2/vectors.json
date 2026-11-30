@@ -1035,7 +1035,7 @@
               "ref": "m1",
               "kind": "fact",
               "id": "3f1c2a9b7d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8",
-              "trace_ref": null,
+              "trace_ref": "graph:8efcc56199e101756e71",
               "text": "The user works at Tidewater Survey.",
               "when": "2026-11-20T14:05:00Z",
               "score": 0.0325

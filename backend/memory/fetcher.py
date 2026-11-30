@@ -408,11 +408,16 @@ class _Expansion:
         items: The block's input: candidates alone and fact lists.
         selected: `FetchOutcome.selected`.
         facets: Each selected facet's key, mapped to the fact keys of the members it brought.
+        facts: The version of each fact expansion placed, by fact key: a fact selected alone
+            has the one `versions` holds, if any; a sibling or facet member it brought, which
+            the pools may never have returned, has the one its lookup gave. An item's graph
+            ref is built from it.
     """
 
     items: list[ScoredCandidate | FactList]
     selected: tuple[ScoredCandidate, ...]
     facets: dict[tuple[str, str], tuple[str, ...]]
+    facts: Mapping[str, IndexedFact]
 
 
 @dataclass(frozen=True, slots=True)
@@ -447,10 +452,28 @@ class _Served:
     need: NeedTrace | None
 
     def result(self, block: MemoryBlock) -> MemoryResult:
-        """The result serving `block`, its stage tracing each candidate's disposition in it."""
+        """The result serving `block`, its stage tracing each candidate's disposition in it.
+
+        Each item carries the trace ref of its lead candidate, which the block's outcomes hold
+        under the item's kind and id; the block names a list by that member. The served block,
+        each shadow cut and each re-pack become results here, so each gets the ref, whether or
+        not a trace is recorded and whether or not the stage keeps the lead's row.
+        """
         placed: dict[tuple[str, str], tuple[CandidateDisposition, int | None]] = {}
+        leads: dict[tuple[str, str], Candidate] = {}
         for outcome in block.outcomes:
-            placed[_key(outcome.candidate.candidate)] = (outcome.disposition, outcome.item)
+            key = _key(outcome.candidate.candidate)
+            placed[key] = (outcome.disposition, outcome.item)
+            leads[key] = outcome.candidate.candidate
+        items = tuple(
+            replace(
+                item,
+                trace_ref=_trace_ref(
+                    leads[(item.kind, item.item_id)], self.expansion.facts.get(item.item_id)
+                )[0],
+            )
+            for item in block.items
+        )
         stage_candidates: list[MemoryCandidate] = []
         for scored in self.ranked:
             key = _key(scored.candidate)
@@ -506,7 +529,7 @@ class _Served:
             need=self.need,
         )
         return MemoryResult(
-            items=block.items,
+            items=items,
             block_text=block.text,
             tokens=block.tokens,
             budget_tokens=block.budget_tokens,
@@ -1687,6 +1710,7 @@ class MemoryFetcher:
             items=items,
             selected=tuple(sorted(selected, key=_position_order)),
             facets=facet_members,
+            facts=facts,
         )
 
     # -- the need gate --------------------------------------------------------------------------
@@ -2390,21 +2414,14 @@ def _facet_candidate(facet: IndexedFacet, ranks: dict[str, int]) -> Candidate:
     )
 
 
-def _stage_candidate(
-    scored: ScoredCandidate,
-    rank: int,
-    disposition: CandidateDisposition,
-    item: int | None,
-    version: IndexedFact | None,
-) -> MemoryCandidate:
-    """The trace's record of one candidate: refs the tools would give it, never its text.
+def _trace_ref(candidate: Candidate, version: IndexedFact | None) -> tuple[str, str | None]:
+    """The candidate's trace ref and alt ref, the refs the tools would give the same memory.
 
-    `rank` is the candidate's position in the order, or for one dropped before the order, a
-    place after every ordered candidate. A facet's ref is `facet:<facet_key>`, with no
-    `alt_ref`.
+    The stage's row and the served item both take their ref from here, so an item's
+    `trace_ref` is the key of its row. A fact's graph ref needs its version's ids; without one
+    it is hashed from `item_id`, as an episode's or exchange's is, and is its own alt ref. A
+    facet's ref is `facet:<facet_key>`, with no alt ref.
     """
-    candidate = scored.candidate
-    source = _SOURCE_BY_KIND[candidate.kind]
     alt_ref: str | None = None
     if candidate.kind == "facet":
         ref = f"{FACET_REF_PREFIX}{candidate.item_id}"
@@ -2417,10 +2434,26 @@ def _stage_candidate(
     else:
         digest = hashlib.sha256(candidate.item_id.encode("utf-8")).hexdigest()[:20]
         ref = f"{candidate.kind}:{digest}"
-    if source == "graph" and alt_ref is None:
+    if _SOURCE_BY_KIND[candidate.kind] == "graph" and alt_ref is None:
         alt_ref = ref
+    return ref, alt_ref
+
+
+def _stage_candidate(
+    scored: ScoredCandidate,
+    rank: int,
+    disposition: CandidateDisposition,
+    item: int | None,
+    version: IndexedFact | None,
+) -> MemoryCandidate:
+    """The trace's record of one candidate: refs the tools would give it, never its text.
+
+    `rank` is the candidate's position in the order, or for one dropped before the order, a
+    place after every ordered candidate.
+    """
+    ref, alt_ref = _trace_ref(scored.candidate, version)
     return MemoryCandidate(
-        source=source,
+        source=_SOURCE_BY_KIND[scored.candidate.kind],
         ref=ref,
         alt_ref=alt_ref,
         rank=rank,
