@@ -14,13 +14,15 @@ slop filter, and equivalence with `handle_message`'s return value.
 """
 
 import asyncio
+import logging
 
 import pytest
 
 from backend.chat.conversation_handler import ConversationHandler
 from backend.chat.stream_events import Complete, StreamEvent, Token, WSEvent
-from backend.chat.turn_scope import TurnScope
+from backend.chat.turn_scope import TurnRequest, TurnScope
 from backend.errors import LLMConnectionError
+from backend.knowledge.config import KnowledgeConfig
 from backend.knowledge.retrieval.knowledge_retriever import KnowledgeRetriever
 from backend.knowledge.storage.graph_store import GraphStore
 from backend.llm.models import ToolCall as LLMToolCall
@@ -587,3 +589,149 @@ class TestToolCallTurnStreaming:
         complete = next(e for e in events if isinstance(e, Complete))
         assert complete.tool_calls_used == 1
         assert "You have intermediate Rust experience." in complete.final_response
+
+
+def _tool_pass(chunks: list[str]) -> ScriptedPass:
+    return ScriptedPass(
+        chunks=chunks,
+        tool_calls=[LLMToolCall(id="call_1", name="query_knowledge_graph", arguments={})],
+    )
+
+
+def _filler_handler(passes: list[ScriptedPass], *, backstop: bool = True) -> ConversationHandler:
+    provider = FakeStreamingLLMProvider(passes)
+    conn = FakeNeo4jConnection()
+    gs = GraphStore(conn, FakeEmbeddingGenerator())
+    config = build_test_config()
+    config.filler_backstop = backstop
+    handler = ConversationHandler(
+        config=config,
+        graph_store=gs,
+        extraction_pipeline=FakeExtractionPipeline(),
+        retriever=_make_retriever(config, gs),
+        llm_provider=provider,
+        conventions_loader=make_test_conventions_loader(),
+    )
+    handler._dispatch_tool = _StubDispatch()
+    return handler
+
+
+def _token_pairs(tokens: list[Token]) -> list[tuple[str, int]]:
+    return [(token.text, token.pass_num) for token in tokens]
+
+
+class TestFillerBackstop:
+    """D10: stock openers and generic closing offers dropped at the stream gate."""
+
+    # A recorded stream whose chunks split sentences mid-way, with an opener and a closing offer.
+    RECORDED = [
+        "Great question! Paris is",
+        " the capital of France.\n\nLet me know if",
+        " you need anything else.",
+    ]
+    # What the base emitter streamed for RECORDED, before the backstop existed.
+    BASE_TOKENS = [
+        ("Great question!", 1),
+        (" Paris is the capital of France.", 1),
+        ("\n\nLet me know if you need anything else.", 1),
+    ]
+
+    @pytest.mark.asyncio
+    async def test_opener_and_closing_dropped_and_final_response_is_the_tokens(self):
+        handler = _filler_handler([ScriptedPass(chunks=self.RECORDED)])
+        tokens, complete = await _drain(handler, "s-filler-both")
+        assert _token_pairs(tokens) == [("Paris is the capital of France.", 1)]
+        assert complete.final_response == "".join(t.text for t in tokens)
+
+    @pytest.mark.asyncio
+    async def test_opener_split_off_the_first_clause_on_a_tts_turn(self):
+        reply = "Great question! The capital of France, as it happens, is Paris."
+        handler = _filler_handler([ScriptedPass(chunks=[reply])])
+        scope = handler.open_turn(
+            TurnRequest(
+                session_id="s-filler-tts", user_text="Capital?", origin="voice", channel="tts"
+            )
+        )
+        tokens: list[Token] = []
+        complete: Complete | None = None
+        async for event in handler.stream_turn(scope):
+            if isinstance(event, Token):
+                tokens.append(event)
+            elif isinstance(event, Complete):
+                complete = event
+        assert [t.text for t in tokens] == [
+            "The capital of France, as it happens,",
+            " is Paris.",
+        ]
+        assert complete is not None
+        assert complete.final_response == "The capital of France, as it happens, is Paris."
+
+    @pytest.mark.asyncio
+    async def test_opener_emitted_by_finish_when_its_pass_ends_in_a_tool_call(self):
+        handler = _filler_handler(
+            [_tool_pass(["Absolutely."]), ScriptedPass(chunks=["Paris is the capital."])]
+        )
+        tokens, complete = await _drain(handler, "s-filler-tool-opener")
+        assert _token_pairs(tokens) == [("Absolutely.", 1), (" Paris is the capital.", 2)]
+        assert complete.final_response == "Absolutely. Paris is the capital."
+
+    @pytest.mark.asyncio
+    async def test_pass1_closing_kept_when_it_is_the_only_text_before_a_tool_call(self):
+        handler = _filler_handler(
+            [_tool_pass(["Hope that helps."]), ScriptedPass(chunks=["Paris is the capital."])]
+        )
+        tokens, complete = await _drain(handler, "s-filler-tool-closing")
+        assert _token_pairs(tokens) == [("Hope that helps.", 1), (" Paris is the capital.", 2)]
+        assert complete.final_response == "Hope that helps. Paris is the capital."
+
+    @pytest.mark.asyncio
+    async def test_closing_dropped_as_pass2_last_sentence(self):
+        handler = _filler_handler(
+            [
+                _tool_pass([]),
+                ScriptedPass(
+                    chunks=["Paris is the capital. Let me know if you need anything else."]
+                ),
+            ]
+        )
+        tokens, complete = await _drain(handler, "s-filler-pass2")
+        assert _token_pairs(tokens) == [("Paris is the capital.", 2)]
+        assert complete.final_response == "Paris is the capital."
+
+    @pytest.mark.asyncio
+    async def test_filler_line_carries_the_turns_session_id(self, caplog):
+        caplog.set_level(logging.INFO, logger="backend.chat.conversation_handler")
+        handler = _filler_handler([ScriptedPass(chunks=self.RECORDED)])
+        await _drain(handler, "s-filler-log")
+        lines = [r.getMessage() for r in caplog.records if "[FILLER]" in r.getMessage()]
+        assert lines == [
+            "[FILLER] dropped=opener session=s-filler-log pass=1",
+            "[FILLER] dropped=closing session=s-filler-log pass=1",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_off_switch_streams_byte_identical_tokens(self, monkeypatch):
+        monkeypatch.setenv("MIST_FILLER_BACKSTOP", "false")
+        backstop = KnowledgeConfig.from_env().filler_backstop
+        handler = _filler_handler([ScriptedPass(chunks=self.RECORDED)], backstop=backstop)
+        tokens, complete = await _drain(handler, "s-filler-off")
+        assert _token_pairs(tokens) == self.BASE_TOKENS
+        assert complete.final_response == "".join(text for text, _ in self.BASE_TOKENS)
+
+    @pytest.mark.asyncio
+    async def test_a_sentence_that_does_not_match_is_never_held(self):
+        second = asyncio.Event()
+        handler = _filler_handler(
+            [ScriptedPass(chunks=["Paris is the capital of France. ", second, "Hope that helps."])]
+        )
+        stream = handler.handle_message_streaming(user_message="Capital?", session_id="s-hold")
+        async with asyncio.timeout(5):
+            first = await anext(stream)
+            while not isinstance(first, Token):
+                first = await anext(stream)
+        assert first.text == "Paris is the capital of France."
+        assert not second.is_set()
+
+        second.set()
+        rest = [event async for event in stream if isinstance(event, Token)]
+        assert rest == []

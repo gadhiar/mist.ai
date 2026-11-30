@@ -830,6 +830,11 @@ class KnowledgeConfig:
     # leaves the cached prefix as it is.
     date_line: bool = True
 
+    # The filler backstop at the stream gate (`MIST_FILLER_BACKSTOP`): a model
+    # pass drops a stock opener or a generic closing offer when the rest of the
+    # turn carries the answer. Off, model passes stream as written.
+    filler_backstop: bool = True
+
     def __post_init__(self):
         """Ensure sub-configs are never None."""
         if self.event_store is None:
@@ -900,6 +905,7 @@ class KnowledgeConfig:
             auto_inject_threshold=float(os.getenv("AUTO_INJECT_THRESHOLD", "0.4")),
             persona_style=persona_style,
             date_line=os.getenv("MIST_DATE_LINE", "true").lower() == "true",
+            filler_backstop=os.getenv("MIST_FILLER_BACKSTOP", "true").lower() == "true",
         )
 
 

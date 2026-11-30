@@ -894,6 +894,7 @@ def build_conversation_handler(
     from pathlib import Path
 
     from backend.chat.conversation_handler import ConversationHandler
+    from backend.chat.filler_gate import FillerGate
     from backend.debug_jsonl_logger import DebugJSONLLogger
     from backend.errors import VectorStoreError
     from backend.knowledge.extraction.tool_usage_tracker import ToolUsageTracker
@@ -1002,6 +1003,9 @@ def build_conversation_handler(
         # excludable from an R1.6 rebuild.
         session_origin=config.event_store.session_origin,
         register_prompt=register_prompt,
+        # MIST_FILLER_BACKSTOP: the stream gate's filler patterns, or None to stream
+        # model passes as written.
+        filler_gate=FillerGate.default() if config.filler_backstop else None,
     )
     if with_extraction_dispatcher and handler.event_store is not None:
         handler.attach_extraction_dispatcher(
