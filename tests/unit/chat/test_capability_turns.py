@@ -566,17 +566,26 @@ class TestActiveNow:
         assert host.context_reads == ["s1"]
         assert all("ACTIVE NOW" not in str(m["content"]) for m in provider.calls[0].messages)
 
-    def test_it_follows_the_live_advisory_and_precedes_the_spoken_register(self):
+    def test_it_follows_memory_and_precedes_the_spoken_register(self):
+        from backend.chat.conversation_handler import _DELTA_ORDER
+
         parts = [
             TurnDeltaPart(kind="register", text="Be brief.", prunable=False),
             TurnDeltaPart(kind="active", text=ACTIVE, prunable=False),
-            TurnDeltaPart(kind="live_advisory", text="Use a tool.", prunable=False),
+            TurnDeltaPart(kind="retrieval", text="A note.", prunable=True),
+            TurnDeltaPart(kind="clock", text="It is 09:30.", prunable=False),
+            TurnDeltaPart(kind="memory", text="A memory.", prunable=True),
+            TurnDeltaPart(kind="interruption", text="Cut off.", prunable=False),
         ]
+        assert {part.kind for part in parts} == set(_DELTA_ORDER)
 
         _messages, delta_text = _render_turn_delta(parts, "hello", "user_prefix")
 
         assert delta_text == (
-            "=== LIVE DATA ADVISORY ===\nUse a tool.\n\n"
+            "=== CURRENT TIME ===\nIt is 09:30.\n\n"
+            "=== INTERRUPTION ===\nCut off.\n\n"
+            "=== RETRIEVED CONTEXT ===\nA note.\n\n"
+            "=== MEMORY ===\nA memory.\n\n"
             f"=== ACTIVE NOW ===\n{ACTIVE}\n\n"
             "=== SPOKEN REPLY ===\nBe brief."
         )

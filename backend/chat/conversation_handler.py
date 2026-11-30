@@ -784,7 +784,6 @@ _DELTA_ORDER: tuple[str, ...] = (
     "interruption",
     "retrieval",
     "memory",
-    "live_advisory",
     "active",
     "register",
 )
@@ -794,7 +793,6 @@ _DELTA_LABELS: dict[str, str] = {
     "interruption": "=== INTERRUPTION ===",
     "retrieval": "=== RETRIEVED CONTEXT ===",
     "memory": "=== MEMORY ===",
-    "live_advisory": "=== LIVE DATA ADVISORY ===",
     "active": "=== ACTIVE NOW ===",
     "register": "=== SPOKEN REPLY ===",
 }
@@ -4218,7 +4216,7 @@ class ConversationHandler:
              session's full history (`stable_window` moves its start only
              in steps), raw user text as stored.
           3. Delta and user text: the interruption note, retrieval context,
-             live-data advisory, the host's ACTIVE NOW text (when a host is
+             the host's ACTIVE NOW text (when a host is
              attached and `turn_context` is not None) and, on a voice turn on
              `tts`, the spoken-reply register as labelled blocks in the final user
              message ahead of the user's words (`delta_placement`
@@ -4316,27 +4314,15 @@ class ConversationHandler:
                 ),
             )
 
-        # Delta parts charged whole: the interruption note and the live-data
-        # advisory. Retrieval is added after planning, pruned to what is left.
+        # Delta parts charged whole: the interruption note, ACTIVE NOW and the
+        # spoken register. Retrieval is added after planning, pruned to what
+        # is left.
         whole_parts: list[TurnDeltaPart] = []
         if interruption_note is not None:
             whole_parts.append(
                 TurnDeltaPart(
                     kind="interruption",
                     text=_INTERRUPTION_NOTES[interruption_note],
-                    prunable=False,
-                )
-            )
-        if retrieval_result and retrieval_result.requires_mcp and retrieval_result.suggested_tools:
-            whole_parts.append(
-                TurnDeltaPart(
-                    kind="live_advisory",
-                    text=(
-                        "This query appears to request real-time information. Consider using\n"
-                        "available tools for current data rather than relying on stored "
-                        "knowledge.\nSuggested tools: %s"
-                        % ", ".join(retrieval_result.suggested_tools)
-                    ),
                     prunable=False,
                 )
             )
@@ -4474,8 +4460,8 @@ class ConversationHandler:
         #   3. MIST.md             (stable across turns; mtime-cached)
         #   3b. User profile       (stable until the profile file changes)
         #   4. History             (append-only between stepped window moves)
-        #   5. Delta + user text   (VARIES per turn: note, retrieval, advisory)
-        # Before the cache-stable layout, retrieval and the advisory sat
+        #   5. Delta + user text   (VARIES per turn: note, retrieval, ACTIVE NOW)
+        # Before the cache-stable layout, retrieval sat
         # between the prefix and the history, so a new retrieval block broke
         # the cache for the whole history on every turn.
         messages: list[dict[str, str]] = []

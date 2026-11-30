@@ -365,7 +365,6 @@ class RetrievalResult:
     # Hybrid retrieval metadata (all defaulted for backwards compat)
     intent: str | None = None  # Classified query intent
     requires_mcp: bool = False  # True when live data needed
-    suggested_tools: tuple[str, ...] = ()  # MCP tools for live intent
     document_chunks_used: int = 0  # Number of vector store chunks in results
 
     # Each leg's rows in leg order (graph, vector, vault) and rank: every vault
