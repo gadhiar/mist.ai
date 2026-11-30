@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from datetime import UTC, datetime
 from typing import Any
 
@@ -475,6 +476,32 @@ class TestCapabilitySkillFoldRun:
         assert json.dumps(first.writes, sort_keys=False) == json.dumps(
             second.writes, sort_keys=False
         )
+
+    @pytest.mark.asyncio
+    async def test_reads_the_actions_off_the_event_loop_thread(self):
+        """The read decodes every real turn's JSON; on the loop it would stall
+        the WebSocket for as long as the log takes to read.
+        """
+
+        class ThreadRecordingStore:
+            def __init__(self) -> None:
+                self.calls: list[tuple[int, str | None, tuple[str, ...] | None]] = []
+
+            def list_capability_actions(
+                self, ontology_version: str | None, origins: tuple[str, ...] | None
+            ) -> list[CapabilityAction]:
+                self.calls.append((threading.get_ident(), ontology_version, origins))
+                return [_act("alarms.set", hour=9 + i, turn_index=i) for i in range(3)]
+
+        store = ThreadRecordingStore()
+        fold = CapabilitySkillFold(store, ontology_version=ONTOLOGY)  # type: ignore[arg-type]
+
+        skills = await fold.run(RecordingExecutor())
+
+        [(reader, ontology_version, origins)] = store.calls
+        assert reader != threading.get_ident()
+        assert (ontology_version, origins) == (ONTOLOGY, ("real",))
+        assert [s.entity_id for s in skills] == ["mist-skill-alarms"]
 
 
 class TestCapabilitySkillJob:

@@ -305,8 +305,9 @@ class CapabilityAction:
         turn_index: The turn's index in its session.
         tool: The tool that ran, e.g. "alarms.set".
         capability: The name of the capability that owns `tool`.
-        status: An `OutcomeStatus` value, or "not_run" for a call past the
-            turn's tool round limit.
+        status: The `OutcomeStatus` value the action recorded. A call past the
+            turn's tool round limit records no action (`_record_not_run` gives
+            its entry `actions: []`), so its "not_run" is never a status here.
     """
 
     timestamp: str

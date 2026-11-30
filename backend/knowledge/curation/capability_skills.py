@@ -20,6 +20,7 @@ is not, since a rebuild writes these nodes whatever that flag says.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from collections.abc import Iterable
@@ -242,7 +243,16 @@ class CapabilitySkillFold:
                 holds. Without the identity the `HAS_CAPABILITY` edge has no
                 source, and a skill with no edge is invisible to the persona.
         """
-        actions = self._event_store.list_capability_actions(self._ontology_version, ORIGINS)
+        # Off the loop: the read decodes the JSON of every real turn in the log, and
+        # on the loop it would stall the WebSocket for as long as that takes. The
+        # store's one connection is opened with `check_same_thread=False` and SQLite
+        # runs serialized (`sqlite3.threadsafety == 3`), as `EventStoreProbe` relies on.
+        actions = await asyncio.get_running_loop().run_in_executor(
+            None,
+            self._event_store.list_capability_actions,
+            self._ontology_version,
+            ORIGINS,
+        )
         skills = fold_skills(actions)
 
         if not await executor.execute_query(_IDENTITY_QUERY):
