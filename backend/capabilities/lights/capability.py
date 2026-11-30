@@ -37,7 +37,7 @@ from ..contracts import (
 from ..home_registry import HomeEntity
 from ..replies import ok_summary, render_read
 from ..schema import quote_names, to_args_schema
-from .catalog import ALL_LIGHTS, LIGHT_LIST_NOT_LOADED, LightCatalog, LightTarget
+from .catalog import ALL_LIGHTS, LIGHT_LIST_NOT_LOADED, LightCatalog, LightTarget, _key
 from .intents import match_lights_intent
 
 if TYPE_CHECKING:
@@ -409,7 +409,7 @@ class LightsCapability(Capability):
     # -- Tools -----------------------------------------------------------------------------
 
     async def _power(self, args: PowerArgs, ctx: InvocationContext) -> ToolOutcome:
-        target = self._resolve(args.target or self._untargeted(ctx))
+        target = self._resolve_call(args.target, ctx)
         if isinstance(target, ToolOutcome):
             return target
         change = await self._provider.power(target, args.on)
@@ -427,7 +427,7 @@ class LightsCapability(Capability):
         return ToolOutcome(status="ok", summary=summary, data=data)
 
     async def _adjust(self, args: AdjustArgs, ctx: InvocationContext) -> ToolOutcome:
-        target = self._resolve(args.target or self._untargeted(ctx))
+        target = self._resolve_call(args.target, ctx)
         if isinstance(target, ToolOutcome):
             return target
         adjustment = LightAdjustment(
@@ -459,7 +459,7 @@ class LightsCapability(Capability):
     async def _status(self, args: StatusArgs) -> ToolOutcome:
         target: LightTarget | None = None
         if args.target is not None:
-            resolved = self._resolve(args.target)
+            resolved = self._resolve(args.target, partial=True)
             if isinstance(resolved, ToolOutcome):
                 return resolved
             target = resolved
@@ -483,8 +483,21 @@ class LightsCapability(Capability):
                 return area
         return self._default_target
 
-    def _resolve(self, text: str | None) -> LightTarget | ToolOutcome:
+    def _resolve_call(self, named: str | None, ctx: InvocationContext) -> LightTarget | ToolOutcome:
+        """Resolve a power or adjust call's target, or what an untargeted call acts on."""
+        if named is not None:
+            return self._resolve(named, partial=True)
+        return self._resolve(self._untargeted(ctx))
+
+    def _resolve(self, text: str | None, *, partial: bool = False) -> LightTarget | ToolOutcome:
         """Resolve a target, or return the `invalid_args` outcome that answers instead.
+
+        With `partial`, a target that names no light, room or all lights but whose words are all
+        in the name of exactly one light ("desk" for "Desk Lamp") resolves to that light: the
+        user named it, only shorter. Two such lights or none answer as an unknown target, since
+        which light is meant is then the user's to say. Only a target the call names is read
+        this way; a device's area is Home Assistant's own name, and a light elsewhere that shares
+        its words is not in that room.
 
         A target matching nothing tells the provider (`note_miss`), since the user may name a
         light added since the last read.
@@ -497,6 +510,11 @@ class LightsCapability(Capability):
         target = self._provider.resolve(text)
         if target is not None:
             return target
+        if partial:
+            name = self._partial_name(text)
+            target = self._provider.resolve(name) if name is not None else None
+            if target is not None:
+                return target
         self._provider.note_miss()
         known = self._provider.catalog().targets()
         named = ", ".join(known[:KNOWN_TARGETS_NAMED])
@@ -508,6 +526,22 @@ class LightsCapability(Capability):
             reason="unknown target",
             data={"known_targets": list(known[:KNOWN_TARGETS_NAMED])},
         )
+
+    def _partial_name(self, text: str) -> str | None:
+        """Return the name of the one light whose name holds every word of `text`, else None.
+
+        Words are compared in the catalog's own matching form (`catalog._key`), and a light is
+        counted once however many of its names hold the words.
+        """
+        words = set(_key(text).split())
+        if not words:
+            return None
+        holders = [
+            name
+            for light in self._provider.catalog().lights
+            if (name := _name_holding(light.names, words)) is not None
+        ]
+        return holders[0] if len(holders) == 1 else None
 
     # -- Summaries for proposals -----------------------------------------------------------
 
@@ -630,6 +664,11 @@ def _with_target_description(schema: dict[str, object], description: str) -> dic
         return schema
     target = {**properties["target"], "description": description}
     return {**schema, "properties": {**properties, "target": target}}
+
+
+def _name_holding(names: Sequence[str], words: set[str]) -> str | None:
+    """Return the first of `names` holding every one of `words`, compared by `_key`."""
+    return next((name for name in names if words <= set(_key(name).split())), None)
 
 
 def _ends_in_light_word(target: str) -> bool:
