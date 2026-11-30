@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from pathlib import Path
 from typing import Literal
 
 import pytest
 
 from backend.chat.context_budget import TurnDeltaPart
+from backend.chat.context_tag import CONTEXT_CLOSE, CONTEXT_OPEN
 from backend.chat.conversation_handler import (
     _GUIDELINES_SECTION,
     _MEMORY_SECTION,
@@ -37,7 +39,19 @@ from tests.mocks.streaming_llm import FakeStreamingLLMProvider, ScriptedPass
 from tests.unit.conftest import make_test_conventions_loader
 
 REGISTER_LINE = "Keep a casual but respectful register."
+DATE_LINE = re.compile(r"Today is [A-Z][a-z]+day, \d{1,2} [A-Z][a-z]+ \d{4}\.")
 VOICE_PROFILES_ROOT = Path(__file__).resolve().parents[3] / "voice_profiles"
+
+
+def _assert_only_the_date_line_then(message: dict[str, str], words: str) -> None:
+    """The user's words, unchanged, after a tag holding the date line and nothing else."""
+    assert message["role"] == "user"
+    tag, separator, rest = message["content"].rpartition("\n\n")
+    assert separator == "\n\n"
+    assert rest == words
+    assert tag.startswith(f"{CONTEXT_OPEN}\n")
+    assert tag.endswith(f"\n{CONTEXT_CLOSE}")
+    assert DATE_LINE.fullmatch(tag[len(CONTEXT_OPEN) + 1 : -len(CONTEXT_CLOSE) - 1])
 
 
 class _NoopExtractionPipeline:
@@ -255,7 +269,7 @@ class TestSpokenRegisterInTheDelta:
         assert [p for p in kwargs["delta_parts"] if p.kind == "register"] == []
         messages = provider.calls[0].messages
         assert all(SPOKEN_REGISTER_TEXT not in m["content"] for m in messages)
-        assert messages[-1] == {"role": "user", "content": "what is on today"}
+        _assert_only_the_date_line_then(messages[-1], "what is on today")
 
     @pytest.mark.asyncio
     async def test_a_typed_turn_with_playback_on_tts_carries_none(self):
@@ -265,7 +279,7 @@ class TestSpokenRegisterInTheDelta:
         assert [p for p in kwargs["delta_parts"] if p.kind == "register"] == []
         messages = provider.calls[0].messages
         assert all(SPOKEN_REGISTER_TEXT not in m["content"] for m in messages)
-        assert messages[-1] == {"role": "user", "content": "what is on today"}
+        _assert_only_the_date_line_then(messages[-1], "what is on today")
 
     @pytest.mark.asyncio
     async def test_a_voice_turn_on_text_carries_none(self):
@@ -300,4 +314,4 @@ class TestSpokenAndTypedTurnsShareThePrefix:
         assert SPOKEN_REGISTER_TEXT in spoken_call.messages[-1]["content"]
         assert all(SPOKEN_REGISTER_TEXT not in m["content"] for m in typed_call.messages)
         assert typed_call.messages[prefix_len] == {"role": "user", "content": "what is on today"}
-        assert typed_call.messages[-1] == {"role": "user", "content": "and tomorrow"}
+        _assert_only_the_date_line_then(typed_call.messages[-1], "and tomorrow")

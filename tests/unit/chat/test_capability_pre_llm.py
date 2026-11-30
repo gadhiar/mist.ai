@@ -800,11 +800,17 @@ class TestDecideProposal:
             ("assistant", "Sure."),
         ]
         sent = [(m["role"], m["content"]) for m in provider.calls[1].messages][-3:]
-        assert sent == [
+        assert sent[:2] == [
             ("user", "(Approved on screen.)"),
             ("assistant", "Bedroom lights off."),
-            ("user", "thanks"),
         ]
+        role, content = sent[2]
+        tag, separator, words = content.rpartition("\n\n")
+        assert (role, separator, words) == ("user", "\n\n", "thanks")
+        assert tag.startswith("<context>\n") and tag.endswith("\n</context>")
+        date_line = tag[len("<context>\n") : -len("\n</context>")]
+        assert date_line.startswith("Today is ") and date_line.endswith(".")
+        assert "\n" not in date_line
 
     @pytest.mark.asyncio
     async def test_decision_during_a_paused_turn_does_not_interleave_its_history(self):

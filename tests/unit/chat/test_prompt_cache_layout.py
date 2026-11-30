@@ -87,6 +87,7 @@ def _handler(
     retriever: _ScriptedRetriever | None = None,
     budget: ContextBudgetConfig | None = None,
     vault_root: Path | None = None,
+    date_line: bool = True,
 ) -> tuple[ConversationHandler, FakeStreamingLLMProvider]:
     if vault_root is not None:
         config = build_test_config(
@@ -95,6 +96,7 @@ def _handler(
     else:
         config = build_test_config()
     config.context_budget = budget or ContextBudgetConfig(context_window=32768)
+    config.date_line = date_line
     provider = FakeStreamingLLMProvider(
         [
             ScriptedPass(
@@ -283,7 +285,8 @@ class TestDeltaPlacement:
         ]
 
     def test_no_parts_leaves_the_user_text_unchanged(self):
-        handler, _ = _handler(0)
+        # The date line is a part on every turn, so the no-parts path needs it off.
+        handler, _ = _handler(0, date_line=False)
         session = handler.get_or_create_session("p2")
         layout = handler._build_messages(session, 10, pending_user_message="hello there")
         assert layout.messages[-1] == {"role": "user", "content": "hello there"}
@@ -372,7 +375,8 @@ class TestInterruptionNote:
         ],
     )
     def test_renders_the_fixed_line_and_never_the_reply(self, note, line):
-        handler, _ = _handler(0)
+        # The date line off, so with no note the final message is the bare words.
+        handler, _ = _handler(0, date_line=False)
         session = handler.get_or_create_session("n1")
         session.add_message("user", "tell me a long story")
         session.add_message("assistant", "Once upon a time UNIQUE_REPLY_TEXT")
@@ -407,7 +411,8 @@ class TestHistoryWindowSelection:
         # the window starts at message 10 (user turn 5).
         history = [m["content"] for m in layout.messages if m["role"] in ("user", "assistant")]
         assert history[0] == "user turn 5"
-        assert history[-1] == "the next one"
+        # The pending message, after the turn's date line.
+        assert history[-1].endswith(f"{CONTEXT_CLOSE}\n\nthe next one")
         assert len(history) == 11
         assert layout.history_compacted == "step"
 

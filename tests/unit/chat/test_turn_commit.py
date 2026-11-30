@@ -11,15 +11,20 @@ a completed turn exactly as before the split.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 import pytest
 
+from backend.chat.context_tag import CONTEXT_CLOSE, CONTEXT_OPEN
 from backend.chat.conversation_handler import ConversationHandler
+from backend.chat.hydration_clock import HydrationClockError
 from backend.chat.stream_events import Complete, StreamEvent, Token, WSEvent
 from backend.chat.turn_scope import CommitResult, TurnDelivery, TurnRequest, TurnScope
 from backend.errors import LLMConnectionError
+from backend.event_store.models import ConversationSession as EventStoreSession
 from backend.knowledge.retrieval.knowledge_retriever import KnowledgeRetriever
 from backend.knowledge.storage.graph_store import GraphStore
 from backend.llm.models import ToolCall as LLMToolCall
@@ -133,7 +138,17 @@ class TestStreamWritesNothing:
 
         await _stream_all(handler, scope)
 
-        assert provider.calls[0].messages[-1] == {"role": "user", "content": "what is my name"}
+        # The words go unchanged after a tag that holds only the date line.
+        last = provider.calls[0].messages[-1]
+        assert last["role"] == "user"
+        tag, separator, words = last["content"].rpartition("\n\n")
+        assert (separator, words) == ("\n\n", "what is my name")
+        assert tag.startswith(f"{CONTEXT_OPEN}\n")
+        assert tag.endswith(f"\n{CONTEXT_CLOSE}")
+        assert re.fullmatch(
+            r"Today is [A-Z][a-z]+day, \d{1,2} [A-Z][a-z]+ \d{4}\.",
+            tag[len(CONTEXT_OPEN) + 1 : -len(CONTEXT_CLOSE) - 1],
+        )
 
 
 class TestCommitCompleted:
@@ -398,3 +413,52 @@ class TestOpenTurnAndPrefetch:
         assert result is None
         assert handler.sessions == sessions_before
         assert handler.open_turn(_request()).turn_index == before + 1
+
+
+class TestEventTurnIndex:
+    """The event store's index for a session's next turn, read through one helper.
+
+    `_record_turn_event` records under it and a hydration clock is keyed on it,
+    so a read earlier in the turn must give the same index the commit uses.
+    """
+
+    def test_turn_index_of_a_missing_session_is_zero(self):
+        assert ConversationHandler._turn_index_of(None) == 0
+
+    def test_turn_index_of_an_existing_session_is_its_turn_count(self):
+        es_session = EventStoreSession(session_id="s1", started_at=datetime.now(UTC), turn_count=3)
+
+        assert ConversationHandler._turn_index_of(es_session) == 3
+
+    def test_event_turn_index_is_zero_for_a_session_the_store_has_not_seen(self):
+        handler, _ = _handler([])
+
+        assert handler._event_turn_index("s1") == 0
+
+    def test_event_turn_index_follows_the_recorded_turns(self):
+        handler, _ = _handler([])
+        handler._record_turn_event(session_id="s1", user_message="a", assistant_message="b")
+        handler._record_turn_event(session_id="s1", user_message="c", assistant_message="d")
+
+        assert handler._event_turn_index("s1") == 2
+        assert [row["turn_index"] for row in _rows(handler, "s1")] == [0, 1]
+
+    def test_event_turn_index_without_an_event_store_raises(self):
+        handler, _ = _handler([], event_store=False)
+
+        with pytest.raises(HydrationClockError):
+            handler._event_turn_index("s1")
+
+    def test_an_existing_empty_session_records_at_zero_without_starting_it_again(self):
+        handler, _ = _handler([])
+        handler.event_store.start_session("s1", input_modality="text")
+        started: list[str] = []
+        handler.event_store.start_session = lambda session_id, **kwargs: started.append(session_id)
+
+        event_id, _ = handler._record_turn_event(
+            session_id="s1", user_message="a", assistant_message="b"
+        )
+
+        assert event_id is not None
+        assert started == []
+        assert [row["turn_index"] for row in _rows(handler, "s1")] == [0]

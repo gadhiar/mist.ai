@@ -670,6 +670,26 @@ class TestKnowledgeConfigPersonaStyle:
         assert repr(value) in message
 
 
+class TestKnowledgeConfigDateLine:
+    """`MIST_DATE_LINE` turns the per-turn date line off; it is on by default."""
+
+    def test_default_is_on(self):
+        assert build_test_config().date_line is True
+
+    def test_from_env_unset_is_on(self):
+        with _env(MIST_DATE_LINE=None):
+            assert KnowledgeConfig.from_env().date_line is True
+
+    @pytest.mark.parametrize("value", ["false", "False", "FALSE"])
+    def test_from_env_false_turns_it_off(self, value):
+        with _env(MIST_DATE_LINE=value):
+            assert KnowledgeConfig.from_env().date_line is False
+
+    def test_from_env_true_keeps_it_on(self):
+        with _env(MIST_DATE_LINE="true"):
+            assert KnowledgeConfig.from_env().date_line is True
+
+
 class TestEmbeddingConfigDeviceDefault:
     """The embedding model stays off the GPU unless `EMBEDDING_DEVICE` asks for it.
 

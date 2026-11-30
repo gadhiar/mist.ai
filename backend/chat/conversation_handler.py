@@ -42,6 +42,7 @@ from backend.chat.slop_detector import SlopDetector
 from backend.chat.stream_events import Complete, StreamEvent, Token, WSEvent
 from backend.errors import CapabilityUnavailableError
 from backend.event_store.models import AnsweredBy, ConversationTurnEvent
+from backend.event_store.models import ConversationSession as EventStoreSession
 from backend.event_store.store import EventStore
 from backend.extraction_backlog.eligibility import policy_skip_reason
 from backend.knowledge.config import ContextBudgetConfig, KnowledgeConfig
@@ -3902,6 +3903,39 @@ class ConversationHandler:
             return self._hydration_clock.recorded_at_for(session_id, turn_index)
         return self._now_fn()
 
+    @staticmethod
+    def _turn_index_of(es_session: EventStoreSession | None) -> int:
+        """The event-store index the session's next turn is recorded under.
+
+        Kept pure, taking the already-read session, so `_record_turn_event`
+        keeps its single `get_session` read and still knows whether to call
+        `start_session`: a helper that returned only the index would hide
+        that, and `start_session` on an existing session raises an
+        IntegrityError the method swallows, dropping every later turn.
+        """
+        return 0 if es_session is None else es_session.turn_count
+
+    def _event_turn_index(self, session_id: str) -> int:
+        """The hydration clock's key for the session's next turn, read before the turn commits.
+
+        The same index `_record_turn_event` records the turn under, so a
+        read earlier in the turn and the commit key `_resolve_recorded_at`
+        identically. `TurnScope.turn_index` is not that key: it is the
+        handler-wide counter, starting at 1 and shared across sessions.
+
+        Raises:
+            HydrationClockError: the handler has no event store, so there is
+                no `turn_count` to key the clock on. Only a hydration-clock
+                caller reads this, and a hydration run without an event store
+                cannot keep its timeline.
+        """
+        if self.event_store is None:
+            raise HydrationClockError(
+                f"No event store to key the hydration clock for session={session_id!r}: "
+                "the corpus is keyed on the event store's turn_count. Refusing."
+            )
+        return self._turn_index_of(self.event_store.get_session(session_id))
+
     def _record_turn_event(
         self,
         session_id: str,
@@ -3983,9 +4017,7 @@ class ConversationHandler:
                     input_modality=turn_modality or "text",
                     origin=self._session_origin,
                 )
-                turn_index = 0
-            else:
-                turn_index = es_session.turn_count
+            turn_index = self._turn_index_of(es_session)
 
             # Build retrieval_context from RetrievalResult if present
             retrieval_context = None
@@ -4236,7 +4268,9 @@ class ConversationHandler:
           3. Capability actions block (when this turn's calls also need an
              answer), as one system message: it varies per turn, so it opens
              the tail, ahead of the delta.
-          4. Delta and user text: the interruption note, retrieval context,
+          4. Delta and user text: the date line (`config.date_line`, today
+             in `config.memory.tz`, no time of day), the interruption note,
+             retrieval context,
              live-data advisory and, on a voice turn on `tts`, the
              spoken-reply register in one `<context>` tag in the final user
              message ahead of the user's words (`delta_placement`
@@ -4338,9 +4372,32 @@ class ConversationHandler:
                 ),
             )
 
-        # Delta parts charged whole: the interruption note and the live-data
-        # advisory. Retrieval is added after planning, pruned to what is left.
+        # Delta parts charged whole: the date line, the interruption note and
+        # the live-data advisory. Retrieval is added after planning, pruned to
+        # what is left.
         whole_parts: list[TurnDeltaPart] = []
+        if self.config.date_line:
+            # The turn's fact-time, read once. Under a hydration clock it is the
+            # corpus's authored time, keyed as `_record_turn_event` keys it, so
+            # the prompt names the day the turn is recorded on; otherwise it is
+            # the handler's clock, and the event store is not read.
+            if scope is not None and self._hydration_clock is not None:
+                now = self._resolve_recorded_at(
+                    scope.session_id, self._event_turn_index(scope.session_id)
+                )
+            else:
+                now = self._now_fn()
+            today = now.astimezone(self.config.memory.tz).date()
+            whole_parts.append(
+                TurnDeltaPart(
+                    kind="clock",
+                    text=(
+                        f"Today is {today.strftime('%A')}, {today.day} "
+                        f"{today.strftime('%B')} {today.year}."
+                    ),
+                    prunable=False,
+                )
+            )
         if interruption_note is not None:
             whole_parts.append(
                 TurnDeltaPart(
