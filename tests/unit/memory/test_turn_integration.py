@@ -550,6 +550,9 @@ class TestRequest:
             markers.append("Speak plainly and briefly.")
         if "voice_guide" in setup:
             handler.config.persona_style = "voice_guide"
+            # The conversation block's identity line; the production block renders
+            # "You are MIST." and the pronouns on a line of their own.
+            markers.append("You are MIST (she/her).")
         if "voice" in setup:
             markers.append(SPOKEN_REGISTER_TEXT)
         if "interruption" in setup:
@@ -579,7 +582,6 @@ class TestRequest:
         )
         for marker in markers:
             assert marker in sent
-        [request] = fetcher.requests
         [request] = fetcher.requests
         planner = handler._budget_planner
         assert planner is not None
