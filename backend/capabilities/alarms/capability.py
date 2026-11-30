@@ -70,7 +70,7 @@ from .records import (
 )
 from .ringing import DESKTOP, RingDelivery
 from .scheduler import AlarmScheduler, SchedulerHealth
-from .timeparse import RepeatRule, next_occurrence, parse_alarm_time
+from .timeparse import RepeatRule, next_occurrence, normalise_time_text, parse_alarm_time
 
 logger = logging.getLogger(__name__)
 
@@ -1582,7 +1582,7 @@ def _wall_times(time_text: str, now: datetime, tz: tzinfo) -> frozenset[tuple[in
     """Return the wall times `time_text` may name: both halves of the day for a bare hour."""
     local = parse_alarm_time(time_text, None, now, tz).astimezone(tz)
     found = {(local.hour, local.minute)}
-    if _BARE_TWELVE_HOUR.fullmatch(time_text.strip()):
+    if _BARE_TWELVE_HOUR.fullmatch(normalise_time_text(time_text)):
         found.add(((local.hour + 12) % 24, local.minute))
     return frozenset(found)
 

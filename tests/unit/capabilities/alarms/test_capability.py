@@ -1527,6 +1527,32 @@ class TestAlarmsCancel:
 
         assert (outcome.status, outcome.summary) == ("ok", "Alarm for 7:00 PM tomorrow cancelled.")
 
+    @pytest.mark.parametrize(
+        ("set_time", "summary"),
+        [
+            # At T0, 07:00 Monday, "7" reads as 7 pm today, so the morning alarm is matched only
+            # because an o'clock hour names both halves of the day, as a bare hour does.
+            ("7am", "Alarm for 7:00 AM tomorrow cancelled."),
+            ("7pm", "Alarm for 7:00 PM tomorrow cancelled."),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_an_oclock_hour_cancels_like_a_bare_hour(self, rig, set_time, summary):
+        await _call(
+            rig.alarms, "alarms.set", {"time": set_time, "day": "tomorrow"}, clock=rig.clock
+        )
+
+        outcome = await _call(rig.alarms, "alarms.cancel", {"time": "7 o'clock"}, clock=rig.clock)
+
+        assert (outcome.status, outcome.summary) == ("ok", summary)
+        assert await rig.live() == []
+
+    @pytest.mark.asyncio
+    async def test_an_oclock_time_sets_an_alarm(self, rig):
+        outcome = await _call(rig.alarms, "alarms.set", {"time": "8 o'clock"}, clock=rig.clock)
+
+        assert (outcome.status, outcome.summary) == ("ok", "Alarm set for 8:00 AM today.")
+
     @pytest.mark.asyncio
     async def test_a_repeating_alarm_loses_its_series_and_stays_saved(self, rig):
         await _call(

@@ -52,6 +52,9 @@ _CLOCK = re.compile(r"(\d{1,2})[: ](\d{2})")
 _BARE_HOUR = re.compile(r"\d{1,2}")
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _NAMED_TIMES = {"noon": (12, 0), "midnight": (0, 0)}
+# "o'clock" with any of the apostrophes speech-to-text writes, or with none; it may follow
+# the digits directly ("7o'clock"), but not a letter, so no word ending in "o" loses its tail.
+_OCLOCK = re.compile("(?<![a-z])o['‘’ʼ]?clock\\b")
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +163,8 @@ def parse_alarm_time(time_text: str, day: str | None, now: datetime, tz: tzinfo)
     Days: "today", "tomorrow", a weekday name (its next date, today included while the time is
     still ahead) and an ISO date. With no day, a time that has already passed today rolls to
     tomorrow; with a day, a time already passed on it is an error. Case and surrounding space are
-    ignored, and "a.m." and "p.m." read as "am" and "pm".
+    ignored, "a.m." and "p.m." read as "am" and "pm", and "o'clock" is dropped, so "7 o'clock"
+    is the bare hour 7.
 
     Args:
         time_text: The time as the user said it.
@@ -178,8 +182,8 @@ def parse_alarm_time(time_text: str, day: str | None, now: datetime, tz: tzinfo)
     """
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("parse_alarm_time needs an aware now")
-    text = _normalise(time_text)
-    day_text = _normalise(day or "")
+    text = normalise_time_text(time_text)
+    day_text = normalise_time_text(day or "")
 
     relative = _RELATIVE.fullmatch(text)
     if relative is not None:
@@ -239,7 +243,7 @@ def parse_repeat(text: str, *, hour: int, minute: int) -> RepeatRule | None:
     Raises:
         ValueError: `hour` or `minute` is out of range, as in `RepeatRule`.
     """
-    phrase = _normalise(text.replace(",", " "))
+    phrase = normalise_time_text(text.replace(",", " "))
     preset = _PRESET_PHRASES.get(phrase)
     if preset is not None:
         return RepeatRule(kind=preset, hour=hour, minute=minute)
@@ -258,9 +262,15 @@ def _is_int_in(value: object, limit: int) -> bool:
     return not isinstance(value, bool) and isinstance(value, int) and 0 <= value <= limit
 
 
-def _normalise(text: str) -> str:
+def normalise_time_text(text: str) -> str:
+    """Return `text` as the parser reads it: lowercased, spacing collapsed, without "o'clock".
+
+    "O'clock" adds nothing to the hour it follows, so "7 o'clock" reads as the bare hour 7 and
+    "7 o'clock pm" as "7 pm". A caller that tests the shape of a time, such as a cancel by a bare
+    hour, normalises it the same way.
+    """
     lowered = text.lower().replace("a.m.", "am").replace("p.m.", "pm")
-    return " ".join(lowered.split())
+    return " ".join(_OCLOCK.sub(" ", lowered).split())
 
 
 def _relative(time_text: str, match: re.Match[str], day_text: str, now: datetime) -> datetime:
