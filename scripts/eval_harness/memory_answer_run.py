@@ -564,44 +564,23 @@ async def run_answers(
     out: Path,
     wiring: AnswerWiring,
     fixture: AnswerFixture,
-    runs: int = DEFAULT_RUNS,
-    handler_builder: Callable[..., Any] | None = None,
-    read_path_builder: Callable[..., Any] | None = None,
+    connection: GraphConnection,
+    graph_store: GraphStore,
+    graph: Mapping[str, int],
+    runs: int,
+    handler_builder: Callable[..., Any],
+    read_path_builder: Callable[..., Any],
 ) -> dict[str, object]:
-    """Seed the graph, build the stores, run both arms and write the run files.
+    """Build the stores over the seeded graph, run both arms and write the run files.
 
-    Args:
-        target: The eval Neo4j to wipe and seed.
-        out: Where the run files and the summary go; created if absent.
-        wiring: The graph, the embedder, the model and the vector store.
-        fixture: The facts, notes and probes.
-        runs: Runs per arm.
-        handler_builder: Stands in for `build_conversation_handler`; None is the backend's.
-        read_path_builder: Stands in for `build_memory_read_path`; None is the backend's.
+    The graph was seeded before the loop started; nothing here calls sync Neo4j, the index is
+    built through the wiring's executor.
 
     Returns:
         The summary written to `memory_answer_run.json`: counts only.
-
-    Raises:
-        EvalIsolationError: The target is refused.
-        ValueError: The probes do not share one `now`, or `runs` is not positive.
     """
-    assert_eval_target(target, rebuild=False)
     now = fixture.now
-    if runs < 1:
-        raise ValueError(f"runs must be positive, got {runs}")
-    if handler_builder is None or read_path_builder is None:
-        from backend.factories import build_conversation_handler, build_memory_read_path
-
-        handler_builder = handler_builder or build_conversation_handler
-        read_path_builder = read_path_builder or build_memory_read_path
-
-    connection = wiring.connect(target)
     embedder = wiring.embedder()
-    graph_store = GraphStore(connection=connection, embedding_generator=embedder)
-    facts = [fact for fact in fixture.facts if fact.recorded_at <= now]
-    graph = seed_graph(graph_store, facts, now=datetime.now(UTC))
-
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="memory-answer-run-") as scratch:
         store_dir = Path(scratch)
@@ -649,9 +628,67 @@ async def run_answers(
     return summary
 
 
-def run(**kwargs: Any) -> dict[str, object]:
-    """`run_answers` on a new event loop."""
-    return asyncio.run(run_answers(**kwargs))
+def run(
+    *,
+    target: str,
+    out: Path,
+    wiring: AnswerWiring,
+    fixture: AnswerFixture,
+    runs: int = DEFAULT_RUNS,
+    handler_builder: Callable[..., Any] | None = None,
+    read_path_builder: Callable[..., Any] | None = None,
+) -> dict[str, object]:
+    """Seed the graph, then run both arms on a new event loop; disconnect on every exit.
+
+    Seeding is sync Neo4j, so it runs here, before `asyncio.run`, never on the loop.
+
+    Args:
+        target: The eval Neo4j to wipe and seed.
+        out: Where the run files and the summary go; created if absent.
+        wiring: The graph, the embedder, the model and the vector store.
+        fixture: The facts, notes and probes.
+        runs: Runs per arm.
+        handler_builder: Stands in for `build_conversation_handler`; None is the backend's.
+        read_path_builder: Stands in for `build_memory_read_path`; None is the backend's.
+
+    Returns:
+        The summary written to `memory_answer_run.json`: counts only.
+
+    Raises:
+        EvalIsolationError: The target is refused.
+        ValueError: The probes do not share one `now`, or `runs` is not positive.
+    """
+    assert_eval_target(target, rebuild=False)
+    now = fixture.now
+    if runs < 1:
+        raise ValueError(f"runs must be positive, got {runs}")
+    if handler_builder is None or read_path_builder is None:
+        from backend.factories import build_conversation_handler, build_memory_read_path
+
+        handler_builder = handler_builder or build_conversation_handler
+        read_path_builder = read_path_builder or build_memory_read_path
+
+    connection = wiring.connect(target)
+    try:
+        graph_store = GraphStore(connection=connection, embedding_generator=wiring.embedder())
+        facts = [fact for fact in fixture.facts if fact.recorded_at <= now]
+        graph = seed_graph(graph_store, facts, now=datetime.now(UTC))
+        return asyncio.run(
+            run_answers(
+                target=target,
+                out=out,
+                wiring=wiring,
+                fixture=fixture,
+                connection=connection,
+                graph_store=graph_store,
+                graph=graph,
+                runs=runs,
+                handler_builder=handler_builder,
+                read_path_builder=read_path_builder,
+            )
+        )
+    finally:
+        connection.disconnect()
 
 
 def _positive_int(text: str) -> int:

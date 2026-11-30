@@ -10,6 +10,7 @@ allowlist.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -54,6 +55,14 @@ _EDGE_TYPE = re.compile(r"\[r:([A-Z_]+) ")
 # ---------------------------------------------------------------------------
 
 
+def _loop_running() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 class InMemoryGraph(FakeNeo4jConnection):
     """A graph that keeps the runner's entity and edge writes and answers the fact scan.
 
@@ -67,10 +76,23 @@ class InMemoryGraph(FakeNeo4jConnection):
         self.nodes: dict[str, dict[str, Any]] = {}
         self.edges: dict[str, dict[str, Any]] = {}
         self.wipes = 0
+        # Seeding writes (the wipe, entities, edges) made while an event loop ran. The factory's
+        # own `ensure_mist_identity` write (factories.py) runs inside the loop and is not counted.
+        self.writes_in_loop: list[str] = []
+        self.disconnects = 0
+
+    def disconnect(self) -> None:
+        self.disconnects += 1
+        super().disconnect()
 
     def execute_write(self, query, params=None):
         super().execute_write(query, params)
         params = params or {}
+        seeding = query == extraction_retrieval.WIPE_QUERY or {"node_id", "version_key"} & set(
+            params
+        )
+        if seeding and _loop_running():
+            self.writes_in_loop.append(query)
         if query == extraction_retrieval.WIPE_QUERY:
             self.wipes += 1
             self.nodes.clear()
@@ -161,6 +183,7 @@ class FakeWiring:
         self.embedding = FakeEmbedder()
         self.model_provider = FakeModel()
         self.connected: list[str] = []
+        self.connected_in_loop: bool | None = None
         self.config_env: list[dict[str, str | None]] = []
 
     def config(self):
@@ -173,6 +196,7 @@ class FakeWiring:
 
     def connect(self, target: str):
         self.connected.append(target)
+        self.connected_in_loop = _loop_running()
         return self.graph
 
     def embedder(self):
@@ -317,6 +341,33 @@ class TestGraphAndStores:
             "edges": len(facts),
             "noise_edges": len(load_noise_facts()),
         }
+
+    def test_the_graph_is_seeded_before_the_event_loop_starts(
+        self, tmp_path: Path, wiring: FakeWiring, fixture
+    ) -> None:
+        # Sync Neo4j never runs on the event loop: connect and every seeding write come first.
+        run(tmp_path, wiring, fixture, runs=1)
+
+        assert wiring.connected_in_loop is False
+        assert wiring.graph.wipes == 1
+        assert wiring.graph.writes_in_loop == []
+
+    def test_the_connection_is_closed_when_the_run_ends(
+        self, tmp_path: Path, wiring: FakeWiring, fixture
+    ) -> None:
+        run(tmp_path, wiring, fixture, runs=1)
+
+        assert wiring.graph.disconnects == 1
+
+    def test_the_connection_is_closed_when_the_run_fails(
+        self, tmp_path: Path, wiring: FakeWiring, fixture
+    ) -> None:
+        def broken(config, **kwargs):
+            raise ValueError("the handler cannot be built")
+
+        with pytest.raises(ValueError, match="cannot be built"):
+            run(tmp_path, wiring, fixture, runs=1, handler_spy=broken)
+        assert wiring.graph.disconnects == 1
 
     def test_edges_carry_the_shape_extraction_writes(
         self, tmp_path: Path, wiring: FakeWiring, fixture
