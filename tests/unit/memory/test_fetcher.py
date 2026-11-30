@@ -3018,10 +3018,16 @@ async def test_facet_members_carry_their_own_refs_whether_or_not_the_pools_retur
     for item in result.items:
         assert item.trace_ref == _ref(rows[names[item.item_id]])
     by_ref = _by_ref(result)
-    # Kestrel shares the selected facet's position; its ref is its own row, not the facet's.
+    # The facet's row takes block slot 1, Heron's: Heron's ref names Heron's own row at that
+    # slot, never the facet's, so a join on the slot alone would be ambiguous.
+    heron = result.items[0]
+    heron_ref = _ref(rows["heron"])
+    assert by_ref[f"facet:{_CLUBS}"].item == 1
+    assert heron.trace_ref == heron_ref and by_ref[heron_ref].ref == heron_ref
+    _assert_linked(result, heron, 1)
+    # Kestrel shares the facet's ranked position; its ref is its own row, not the facet's.
     kestrel_at = placed.index("kestrel") + 1
     kestrel = result.items[kestrel_at - 1]
-    assert by_ref[f"facet:{_CLUBS}"].item == 1
     _assert_linked(result, kestrel, kestrel_at)
     # Wren came only from the facet's member lookup: no stage row, but a graph ref all the same.
     wren = result.items[placed.index("wren")]
