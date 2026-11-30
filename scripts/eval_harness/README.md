@@ -286,7 +286,9 @@ python scripts/eval_harness/memory_answers.py --run runs/memory-answers/memory_a
 
 Times the memory fetch by itself, with no turn around it, over copies of the memory index, the
 vault sidecar and the event store. It copies the three files (and their `-wal`) into a temporary
-directory and opens only the copies, so the live backend's stores are never opened. The read
+directory and opens only the copies, so the live backend's stores are never opened. A file and
+its `-wal` copied while the backend writes can disagree, so each copy must pass
+`PRAGMA quick_check` or the run stops: copy from a stopped backend, or at a quiet moment. The read
 path is built through `build_memory_read_path` as the server builds it, with the reranker loaded
 before the first fetch. Each fetch is a new session at full power with the config's default
 budget, and every fetch's `now` is the copy's latest turn time, so dated words such as "today"

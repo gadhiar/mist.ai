@@ -386,6 +386,36 @@ class TestCopiesAndBuilder:
 
         assert code == 2
 
+    @pytest.mark.parametrize(
+        "torn", ["memory_index.db", "vault_sidecar.db", "event_store.db"], ids=lambda n: n[:-3]
+    )
+    def test_a_copy_that_fails_quick_check_refuses_the_run(
+        self, tmp_path, stores, monkeypatch, capsys, torn: str
+    ) -> None:
+        """A copy torn by a write mid-copy: every page after the first overwritten."""
+        real_copyfile = shutil.copyfile
+
+        def copyfile(source, dest, *args, **kwargs):
+            result = real_copyfile(source, dest, *args, **kwargs)
+            dest = Path(dest)
+            if dest.name == torn:
+                data = dest.read_bytes()
+                assert len(data) > 4096, "the store must have a page to tear"
+                dest.write_bytes(data[:4096] + b"\xff" * (len(data) - 4096))
+            return result
+
+        monkeypatch.setattr(shutil, "copyfile", copyfile)
+        builder = SpyBuilder()
+
+        code, report, _ = _run(tmp_path, stores, builder)
+
+        assert code == 2
+        assert report == {}
+        assert builder.calls == []
+        err = capsys.readouterr().err
+        assert "LatencyRunError" in err
+        assert "quick_check" in err
+
 
 # ---------------------------------------------------------------------------
 # The output

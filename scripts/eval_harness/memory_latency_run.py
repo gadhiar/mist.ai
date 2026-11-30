@@ -4,7 +4,9 @@ The answer run (`memory_answer_run.py`) times the fetch inside whole turns; this
 with nothing else on the path, over the stores a live backend holds, so its figures are the
 fetch's own. It never opens a live store: the memory index, the vault sidecar and the event
 store are copied, with any write-ahead log, into a temporary directory first, and only the
-copies are opened. The directory goes when the run ends.
+copies are opened. Each copy must pass `PRAGMA quick_check`, because a write between copying a
+file and its log can tear the copy: take it from a stopped backend or at a quiet moment. The
+directory goes when the run ends.
 
 The read path is built by `build_memory_read_path`, as the server builds it, with:
 
@@ -104,11 +106,36 @@ class StoreCopies:
     event_store: Path
 
 
-def copy_store(source: Path, directory: Path) -> Path:
-    """Copy a sqlite store and its write-ahead log as bytes into `directory`.
+def check_copy(copy: Path) -> None:
+    """Refuse a copy that fails `PRAGMA quick_check`.
+
+    The database and its write-ahead log are copied one after the other, so a backend writing
+    between the two can leave a copy whose pages disagree. Timing a torn copy would time
+    whatever its damage does to the fetch, so the run stops instead.
 
     Raises:
-        LatencyRunError: `source` is not a file.
+        LatencyRunError: The copy fails the check or cannot be opened.
+    """
+    try:
+        conn = sqlite3.connect(copy)
+        try:
+            rows = conn.execute("PRAGMA quick_check").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        rows = [(str(exc),)]
+    if rows != [("ok",)]:
+        raise LatencyRunError(
+            f"the copy of {copy.name} fails PRAGMA quick_check ({rows[0][0]}); copy the stores "
+            "from a stopped backend or at a quiet moment"
+        )
+
+
+def copy_store(source: Path, directory: Path) -> Path:
+    """Copy a sqlite store and its write-ahead log as bytes into `directory`, then check it.
+
+    Raises:
+        LatencyRunError: `source` is not a file, or its copy fails `check_copy`.
     """
     if not source.is_file():
         raise LatencyRunError(f"not a file: {source.name}")
@@ -117,6 +144,7 @@ def copy_store(source: Path, directory: Path) -> Path:
     wal = source.with_name(source.name + "-wal")
     if wal.is_file():
         shutil.copyfile(wal, dest.with_name(dest.name + "-wal"))
+    check_copy(dest)
     return dest
 
 
