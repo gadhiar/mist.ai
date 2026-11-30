@@ -17,6 +17,7 @@ import pytest
 
 from backend.capabilities import events as capability_events
 from backend.errors import MistError
+from backend.knowledge.models import graph_ref
 from backend.realtime import protocol
 from backend.realtime.errors import ProtocolError, RealtimeError, SpeechEngineError
 from backend.realtime.protocol import (
@@ -1902,6 +1903,11 @@ def test_the_memory_context_vector_carries_item_text_and_names_standing_without_
     ]
     assert [(item.ref, item.kind) for item in message.items] == [("m1", "fact"), ("m2", "note")]
     assert message.items[0].when == datetime(2026, 11, 20, 14, 5, tzinfo=UTC)
+    # A fetched item names its lead candidate's trace row; an item built elsewhere has none.
+    assert [item.trace_ref for item in message.items] == [
+        graph_ref("user", "WORKS_AT", "tidewater survey"),
+        None,
+    ]
     assert [(s.kind, s.ref) for s in message.standing] == [
         ("self_model", "mist-identity"),
         ("conventions", "MIST.md"),

@@ -770,6 +770,8 @@ async def test_prefetch_on_speech_start_each_partial_and_each_endpoint_candidate
 # -- memory_context (protocol 2.2.0) --------------------------------------------------------------
 
 _MEMORY_WHEN = datetime(2026, 11, 20, 14, 5, tzinfo=UTC)
+# The fetcher stamps an item with its lead candidate's ref; this is a graph ref's shape.
+_MEMORY_TRACE_REF = "graph:4f2a9c1e7b3d5a60c8e1"
 
 
 def memory_event(
@@ -793,6 +795,7 @@ def memory_event(
                 source=FactSource(
                     fact_key="fact-1", row_key="row-1", recorded_at=None, source_utterance_id=None
                 ),
+                trace_ref=_MEMORY_TRACE_REF,
             ),
         )
         standing = (
@@ -847,6 +850,7 @@ async def test_memory_context_reaches_a_subscribed_connection_before_the_first_s
         _MEMORY_WHEN,
         0.0325,
     )
+    assert item.trace_ref == _MEMORY_TRACE_REF
     assert [(s.kind, s.ref) for s in message.standing] == [
         ("self_model", "mist-identity"),
         ("profile", "users/user/profile.md"),
