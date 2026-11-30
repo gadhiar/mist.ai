@@ -23,7 +23,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from backend.knowledge.config import Neo4jConfig  # noqa: E402
+from backend.knowledge.config import Neo4jConfig, SidecarIndexConfig  # noqa: E402
+from backend.llm.models import ToolCall  # noqa: E402
+from backend.vault.sidecar_index import VaultSidecarIndex  # noqa: E402
 from scripts.eval_harness.naturalness import HarnessError, memory, runner  # noqa: E402
 from scripts.eval_harness.naturalness.readonly_graph import (  # noqa: E402
     GraphWriteRefusedError,
@@ -83,11 +85,14 @@ def _stores(vault: dict[str, Path]) -> list[str]:
 
 
 def _run(
-    vault: dict[str, Path], *extra: str, builder: Any = None, out: Path | None = None
+    vault: dict[str, Path],
+    *extra: str,
+    builder: Any = None,
+    out: Path | None = None,
+    first: list[ScriptedPass] | None = None,
 ) -> tuple[int, FakeStreamingLLMProvider]:
-    provider = FakeStreamingLLMProvider(
-        [ScriptedPass(chunks=["Grand, thanks."], finish_reason="stop") for _ in range(10)]
-    )
+    replies = [ScriptedPass(chunks=["Grand, thanks."], finish_reason="stop") for _ in range(10)]
+    provider = FakeStreamingLLMProvider([*(first or []), *replies])
     args = runner.build_parser().parse_args(
         ["--vault", str(vault["root"]), "--out-dir", str(out or vault["base"] / "out"),
          "--conv", "S2", "--channel", "voice", *extra]  # fmt: skip
@@ -145,6 +150,23 @@ class TestReadPath:
         assert meta["memory"] == "built, not attached"
         assert meta["event_store"] == "copy, read path only"
         assert meta["profile"] == "on"
+
+    def test_the_builder_gets_the_runs_sidecar_copy(self, vault: dict[str, Path]) -> None:
+        source = vault["base"] / "live" / "sidecar.db"
+        index = VaultSidecarIndex(
+            SidecarIndexConfig(enabled=True, db_path=str(source)), FakeEmbeddingGenerator()
+        )
+        index.initialize()
+        index.close()
+        for suffix in ("-wal", "-shm"):
+            Path(f"{source}{suffix}").unlink(missing_ok=True)
+        builder = FakeBuilder()
+        code, _ = _run(vault, *_stores(vault), "--sidecar", str(source), builder=builder)
+        assert code == 0
+        sidecar = builder.calls[0][1]["vault_sidecar"]
+        assert isinstance(sidecar, VaultSidecarIndex)
+        assert Path(sidecar.config.db_path).name == "sidecar.db"
+        assert Path(sidecar.config.db_path).resolve() != source.resolve()
 
     def test_budget_select_k_deadline_and_profile_off(self, vault: dict[str, Path]) -> None:
         builder = FakeBuilder()
@@ -315,10 +337,14 @@ class TestReadOnlyGraph:
 
         monkeypatch.setenv("NEO4J_URI", "bolt://localhost:7688")
         monkeypatch.setenv("NEO4J_PASSWORD", "x")
-        code, _ = _run(vault, "--graph-readonly")
+        # The first turn calls the graph tool, so the turn's reads reach the driver.
+        tool = ToolCall(id="c1", name="query_knowledge_graph", arguments={"query": "tea"})
+        asks = ScriptedPass(tool_calls=[tool], finish_reason="tool_calls")
+        code, _ = _run(vault, "--graph-readonly", first=[asks])
         assert code == 0
         assert fake_driver["uri"] == "bolt://localhost:7688"
         driver = fake_driver["driver"]
+        assert len(driver.sessions) >= 1
         assert all(s["default_access_mode"] == READ_ACCESS for s in driver.sessions)
         assert driver.closed is True
         assert _meta(vault)["graph"] == "read-only"
