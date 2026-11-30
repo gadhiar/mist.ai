@@ -24,7 +24,7 @@ TURN_MODALITIES: frozenset[str] = frozenset({"voice", "text"})
 
 # Who answered a turn. "capability": every tool call of the turn was a
 # capability call; the session note leaves it out. Such a turn made at least
-# one call, or the gaming-mode path answered it with no model pass. "model":
+# one call. "model":
 # everything else, the error backstop included. The memory writers read this
 # through one predicate, `backend.extraction_backlog.eligibility.policy_skip_reason`.
 AnsweredBy = Literal["model", "capability"]

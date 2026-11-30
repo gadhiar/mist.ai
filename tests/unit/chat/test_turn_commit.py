@@ -181,19 +181,15 @@ class TestCommitCompleted:
         assert handler._extraction_tasks == {}
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("mark", ["capability_calls", "capability_only_mark"])
-    async def test_a_marked_turn_without_dispatcher_starts_no_extraction_task(self, mark: str):
+    async def test_a_marked_turn_without_dispatcher_starts_no_extraction_task(self):
         # The in-process path sends the turn's text without its actions, so it skips a turn
-        # a capability answered, whether its tool calls or `handle_capability_only` marked it.
+        # a capability answered: one whose every tool call was a capability call.
         handler, _ = _handler([ScriptedPass(chunks=["Timer set."])])
         scope = handler.open_turn(_request(text="set a timer for ten minutes"))
         await _stream_all(handler, scope)
-        if mark == "capability_calls":
-            scope.tool_calls.append(
-                {"name": "timers.start", "args": {}, "kind": "capability", "actions": []}
-            )
-        else:
-            handler._capability_answered_turns.add(scope.turn_index)
+        scope.tool_calls.append(
+            {"name": "timers.start", "args": {}, "kind": "capability", "actions": []}
+        )
 
         result = handler.commit_turn(scope, _delivery("completed", scope.generated_text))
 

@@ -4,8 +4,7 @@ Turns gate on `PowerGate.model_available()`, the `interaction` tier's provider, 
 only shown. While the tier has no provider, every turn, typed or spoken, streams the refusal
 envelope alone, spoken on a `tts` turn, and voice stays open to speak it only when the setting is
 on and STT and TTS are both loaded on the CPU. The real controller runs against fakes: the
-responder that would reach the model fails if anything calls it, and records any call to the
-capability-only method the conversation handler still has, which no turn may reach.
+responder that would reach the model fails if anything calls it.
 """
 
 from __future__ import annotations
@@ -95,18 +94,10 @@ class Level:
 
 
 class FailingResponder:
-    """The model path fails if called; a capability-only call is recorded and answers None.
+    """The model path fails if called.
 
-    Any model call means a turn reached a provider that is not there. `ConversationHandler`
-    still carries `handle_capability_only`, so this fake does too, and `capability_calls` shows
-    whether anything on the realtime path reached a capability through it.
+    Any model call means a turn reached a provider that is not there.
     """
-
-    def __init__(self) -> None:
-        self.capability_calls: list[tuple[str, str]] = []
-
-    async def handle_capability_only(self, text: str, session_id: str) -> None:
-        self.capability_calls.append((text, session_id))
 
     def open_turn(self, request: TurnRequest) -> TurnScope:
         raise AssertionError("open_turn reached the model path")
@@ -364,7 +355,6 @@ class TestTypedTurns:
 
         await rig.send({"type": "text", "text": text})
 
-        assert responder.capability_calls == []
         starts = rig.of("stream_start")
         assert [(s["channel"], s["origin"]) for s in starts] == [("text", "text")]
         turn = [n for n in rig.names() if n in ("stream_start", "error", "stream_complete")]
@@ -449,7 +439,6 @@ class TestVoiceAtOff:
 
         await rig.utterance(text)
 
-        assert responder.capability_calls == []
         starts = rig.of("stream_start")
         assert [(s["channel"], s["origin"]) for s in starts] == [("tts", "voice")]
         assert [e["message"] for e in rig.errors()] == [NO_MODEL_MESSAGE]
@@ -597,7 +586,7 @@ class TestServices:
 
         assert services.power_gate is None
         assert services.alarm_ringing() is False
-        assert not hasattr(services, "capability_only")  # the responder's port carries it
+        assert not hasattr(services, "capability_only")
 
 
 async def say(rig: PowerRig, text: str) -> None:
@@ -647,7 +636,6 @@ class TestAlarmStop:
             await say(rig, "stop")
 
         assert [b["reason"] for b in rig.of("voice_decision:barge_in")] == ["keyword"]
-        assert responder.capability_calls == []
         starts = rig.of("stream_start")
         assert [(s["channel"], s["origin"]) for s in starts] == [("tts", "voice")] * 2
         assert [e["message"] for e in rig.errors()] == [NO_MODEL_MESSAGE] * 2

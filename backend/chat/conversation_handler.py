@@ -22,7 +22,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -947,51 +947,6 @@ class _PassEmitter:
         return Token(text=text, pass_num=self._pass_num)
 
 
-@dataclass(slots=True)
-class _PreTurnResult:
-    """What the capability pre-LLM step decided, read by the turn after it.
-
-    `answered` is True when the turn is complete without the model. `utterance` is the text
-    the rest of the turn routes and decodes: the user message, or the remainder after a
-    handled leading "yes". The session keeps the whole user message either way.
-
-    `used` collects the capability of every call the turn made, on either path, in order and
-    without repeats, for the one `record_turn` the turn reports.
-    """
-
-    utterance: str
-    answered: bool = False
-    used: list[str] = field(default_factory=list)
-
-    def note_records(self, records: Sequence[ActionRecord]) -> None:
-        """Add the capabilities of `records` that `used` does not hold yet."""
-        for record in records:
-            if record.capability not in self.used:
-                self.used.append(record.capability)
-
-
-@dataclass(frozen=True, slots=True)
-class CapabilityOnlyTurn:
-    """What `ConversationHandler.handle_capability_only` made of one message at the off level.
-
-    `handled` says whether the host's model-free step answered the message, so the caller
-    does not have to infer it from the shape of `events`. An unhandled message can still
-    carry events: the session's in-turn payloads that the pre-LLM step drained, such as the
-    `action_resolved` of a proposal the message superseded. They are the host's, and every
-    connected client needs them, whether or not the message is then refused.
-
-    Attributes:
-        handled: True when the message was answered and recorded as a turn.
-        events: For a handled message, the turn's events in the order
-            `handle_message_streaming` yields them (tool-event pairs and drained payloads,
-            the reply as Tokens, then one Complete). For an unhandled one, only the drained
-            payloads as `WSEvent`s, in order, with no Token and no Complete.
-    """
-
-    handled: bool
-    events: tuple[StreamEvent, ...]
-
-
 # Statuses whose completed tool event carries no `error`: the call ran, or waits for a yes.
 _NON_ERROR_STATUSES = frozenset({"ok", "pending_confirmation"})
 
@@ -1358,13 +1313,6 @@ class ConversationHandler:
         self._capability_host: CapabilityTurnPort | None = None
         self._capability_tiers: TierProviders | None = None
         self._capability_history: dict[str, list[tuple[str, str]]] = {}
-        # `TurnScope.turn_index` of each turn `handle_capability_only` answered with no model
-        # pass, so `commit_turn` records it as `answered_by="capability"` and starts no
-        # in-process extraction for it. A streamed turn needs no mark: `commit_turn` reads its
-        # tool calls. Held here rather than on `TurnScope` because the scope is the contract the
-        # realtime controller shares; `commit_turn` removes the index, and the text path removes
-        # it again in its `finally` for a turn that never commits.
-        self._capability_answered_turns: set[int] = set()
 
         logger.info("ConversationHandler initialized with model: %s", llm_provider.model)
 
@@ -2458,63 +2406,6 @@ class ConversationHandler:
         segments = [*gate.feed_segments(text), *gate.flush_segments()]
         return [token for segment in segments if (token := emitter.emit(segment)) is not None]
 
-    async def _capability_pre_llm(
-        self,
-        host: CapabilityTurnPort,
-        *,
-        session_id: str,
-        turn_id: str,
-        received_at: float,
-        state: StreamTurnState,
-        result: _PreTurnResult,
-    ) -> AsyncIterator[StreamEvent]:
-        """Ask the host to answer the turn before the model, and stream what it answered.
-
-        Runs `host.pre_llm` on `result.utterance`. A handled resolution yields a tool-event
-        pair per record, its own and the session's drained in-turn payloads, then its reply as
-        Tokens. A remainder (the text after a leading "yes") runs through `pre_llm` once more in
-        the same turn, as the Design doc's pre-LLM order says; a remainder on that second
-        resolution is not re-entered, because the first pass already popped the proposal.
-
-        The session's in-turn payloads are drained after every `pre_llm` call, handled or not,
-        because a superseded proposal buffers its `action_resolved` and then lets the turn
-        continue.
-
-        Mutates `result` (async generators cannot return a value): `answered` when no model
-        call is needed, else `utterance` is the text the rest of the turn reads.
-        """
-        for attempt in (1, 2):
-            resolution = await host.pre_llm(
-                session_id, turn_id, result.utterance, received_at=received_at
-            )
-            if resolution is None or not resolution.handled:
-                for payload in host.drain_events(session_id):
-                    yield WSEvent(payload=payload)
-                return
-            result.note_records(resolution.records)
-            for record in resolution.records:
-                for payload in _capability_tool_events(record, host.redact):
-                    yield WSEvent(payload=payload)
-            for payload in (*resolution.events, *host.drain_events(session_id)):
-                yield WSEvent(payload=payload)
-            for token in self._template_tokens(
-                resolution.reply or "", session_id=session_id, state=state
-            ):
-                yield token
-            remainder = (resolution.remainder or "").strip()
-            if not remainder:
-                result.answered = True
-                return
-            if attempt == 2:
-                logger.warning(
-                    "Capability pre-LLM: a remainder on the second resolution is not re-entered"
-                    " (session=%s)",
-                    session_id,
-                )
-                result.answered = True
-                return
-            result.utterance = remainder
-
     async def handle_message(
         self, user_message: str, session_id: str, user_id: str = "User", max_history: int = 10
     ) -> str:
@@ -2688,24 +2579,19 @@ class ConversationHandler:
                 max_history=max_history,
             )
         )
-        try:
-            async with aclosing(self.stream_turn(scope)) as events:
-                async for event in events:
-                    if isinstance(event, Complete):
-                        self.commit_turn(
-                            scope,
-                            TurnDelivery(
-                                outcome="error" if scope.error is not None else "completed",
-                                delivered_text=event.final_response,
-                                stt_model=None,
-                                tts_model=None,
-                            ),
-                        )
-                    yield event
-        finally:
-            # `commit_turn` removes the turn's capability mark; a turn that
-            # stopped before Complete commits nothing, so it is removed here.
-            self._capability_answered_turns.discard(scope.turn_index)
+        async with aclosing(self.stream_turn(scope)) as events:
+            async for event in events:
+                if isinstance(event, Complete):
+                    self.commit_turn(
+                        scope,
+                        TurnDelivery(
+                            outcome="error" if scope.error is not None else "completed",
+                            delivered_text=event.final_response,
+                            stt_model=None,
+                            tts_model=None,
+                        ),
+                    )
+                yield event
 
     async def stream_turn(self, scope: TurnScope) -> AsyncIterator[StreamEvent]:
         """Run one opened turn's pipeline and stream its events; write nothing durable.
@@ -3057,90 +2943,6 @@ class ConversationHandler:
             duration_ms=duration_ms,
         )
 
-    async def handle_capability_only(self, text: str, session_id: str) -> CapabilityOnlyTurn | None:
-        """Answer `text` from the capability host alone, for while gaming mode holds the GPU.
-
-        Runs only `host.pre_llm`, through `_capability_pre_llm` (a ringing item, a proposal
-        decision, the fast path), so no path here reaches the provider, retrieval or the
-        action decode. A handled message is committed through `commit_turn` as a marked turn:
-        history (after any decisions made on screen), the vault path, and the event-store row
-        with `answered_by="capability"`, which an attached dispatcher is woken for and the
-        backlog's policy skips; with no dispatcher, no in-process extraction starts. A leading
-        "yes" that resolved a proposal counts as handled even when its remainder is not,
-        because the proposal already ran; the remainder gets no answer.
-
-        A message nothing handles is not recorded: no history, no row, no turn index and no
-        `record_turn`, so the caller can refuse it as before. The pre-LLM step may still have
-        superseded a live proposal, which buffers its `action_resolved`. `drain_events` clears
-        that buffer, so a later turn cannot send it; the result carries those payloads for the
-        caller to send before its refusal, so no client keeps showing the proposal as waiting.
-
-        Returns:
-            None only when no host is attached. Otherwise a `CapabilityOnlyTurn`: handled, with
-            the turn's events as `handle_message_streaming` yields them for the same turn
-            (tool-event pairs and drained payloads, the reply as Tokens, then one Complete);
-            or unhandled, with only the `WSEvent`s of the payloads the pre-LLM step drained.
-        """
-        host = self._capability_host
-        if host is None:
-            return None
-        received_at = time.monotonic()
-        state = StreamTurnState()
-        pre = _PreTurnResult(utterance=text)
-        events: list[StreamEvent] = []
-        tool_calls_used = 0
-        async for stream_event in self._capability_pre_llm(
-            host,
-            session_id=session_id,
-            turn_id=str(uuid.uuid4()),
-            received_at=received_at,
-            state=state,
-            result=pre,
-        ):
-            if (
-                isinstance(stream_event, WSEvent)
-                and stream_event.payload.get("type") == "tool_call_started"
-            ):
-                tool_calls_used += 1
-            events.append(stream_event)
-        # `_capability_pre_llm` replaces `utterance` only after a handled resolution that left a
-        # remainder; a remainder is a strict suffix of the message, so it never equals it.
-        if not pre.answered and pre.utterance == text:
-            # Only the unhandled branch of `_capability_pre_llm` ran, and it yields drained
-            # payloads alone.
-            return CapabilityOnlyTurn(handled=False, events=tuple(events))
-
-        host.record_turn(session_id, pre.used)
-        session = self.get_or_create_session(session_id)
-        for role, content in self._capability_history.pop(session_id, []):
-            session.add_message(role, content)
-        # Opened only now, so an unhandled message takes no turn index. The scope carries the
-        # streamed text and a fresh trace builder, and the commit writes what `commit_turn`
-        # writes for a streamed turn the pre-LLM step answered.
-        scope = self.open_turn(
-            TurnRequest(session_id=session_id, user_text=text, origin="text", channel="text")
-        )
-        scope.stream = state
-        self._capability_answered_turns.add(scope.turn_index)
-        self.commit_turn(
-            scope,
-            TurnDelivery(
-                outcome="completed",
-                delivered_text=state.emitted,
-                stt_model=None,
-                tts_model=None,
-            ),
-        )
-        events.extend(WSEvent(payload=payload) for payload in host.drain_events(session_id))
-        events.append(
-            Complete(
-                final_response=state.emitted,
-                tool_calls_used=tool_calls_used,
-                duration_ms=(time.monotonic() - received_at) * 1000,
-            )
-        )
-        return CapabilityOnlyTurn(handled=True, events=tuple(events))
-
     def commit_turn(self, scope: TurnScope, delivery: TurnDelivery) -> CommitResult:
         """Write a streamed turn to session history and the event log, once.
 
@@ -3166,11 +2968,11 @@ class ConversationHandler:
         window, retrieval context and tool calls, history carries the tool
         calls and results, the debug turn record covers every pass the turn
         ran, and an attached extraction dispatcher is woken. A turn whose
-        every tool call was a capability call (at least one), or that
-        `handle_capability_only` marked, records the same way with
-        `answered_by="capability"`; that mark changes one other thing: with
-        no dispatcher attached, no in-process extraction task starts for it,
-        because that path sends the turn's text without its actions. Any
+        every tool call was a capability call (at least one) records the
+        same way with `answered_by="capability"`, which changes one other
+        thing: with no dispatcher attached, no in-process extraction task
+        starts for it, because that path sends the turn's text without its
+        actions. Any
         other turn records `answered_by="model"` and, with no dispatcher,
         starts the in-process task.
 
@@ -3195,11 +2997,8 @@ class ConversationHandler:
             return scope.commit_result
         if scope.request is None:
             raise ValueError("commit_turn needs a scope created by open_turn")
-        # Removed whatever the outcome, so the mark never outlives its turn.
-        answered_by_capability = scope.turn_index in self._capability_answered_turns
-        self._capability_answered_turns.discard(scope.turn_index)
-        # A streamed turn carries no mark: its tool calls say who answered it.
-        answered_by_capability = answered_by_capability or _only_capability_calls(scope.tool_calls)
+        # The turn's tool calls say who answered it.
+        answered_by_capability = _only_capability_calls(scope.tool_calls)
         request = scope.request
         session_id = request.session_id
         user_message = request.user_text
@@ -3994,8 +3793,7 @@ class ConversationHandler:
             stt_model: Speech-to-text model for a voice turn.
             tts_model: Text-to-speech model for a spoken reply.
             answered_by: `"capability"` only for a turn whose every tool call
-                was a capability call, or one `handle_capability_only`
-                answered with no model pass; such a turn stays out of
+                was a capability call (at least one); such a turn stays out of
                 extraction, self-reflection and session notes
                 (`backend.extraction_backlog.eligibility`). The default
                 `"model"` keeps every other caller's turns eligible, the error

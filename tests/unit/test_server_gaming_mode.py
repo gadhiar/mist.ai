@@ -96,21 +96,6 @@ DEVICE = "example-room"
 """The room endpoint `ROOM`'s token names."""
 
 
-class CapabilityGuardHandler(RecordingConversationHandler):
-    """The recording handler, recording any call to the capability-only method.
-
-    `ConversationHandler` still has `handle_capability_only`; no realtime path may call it, so
-    `capability_calls` stays empty unless something reached a capability outside the model.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.capability_calls: list[tuple[str, str]] = []
-
-    async def handle_capability_only(self, text: str, session_id: str) -> None:
-        self.capability_calls.append((text, session_id))
-
-
 def _noop() -> None:
     return None
 
@@ -151,7 +136,7 @@ def _names(frames: list[dict]) -> list[str]:
 async def test_every_typed_turn_while_yielded_gets_the_yield_refusal_alone(
     monkeypatch, tmp_path, text
 ):
-    handler = CapabilityGuardHandler()
+    handler = RecordingConversationHandler()
     install_runtime(
         monkeypatch,
         handler,
@@ -172,14 +157,13 @@ async def test_every_typed_turn_while_yielded_gets_the_yield_refusal_alone(
         "stream_start",
         "stream_complete",
     ]
-    assert handler.capability_calls == [], "a capability was reached while yielded"
     assert handler.requests == [], "the model path was reached while yielded"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("configured", [True, False], ids=["gaming-mode-normal", "no-gaming-mode"])
 async def test_a_typed_turn_reaches_the_model_when_not_yielded(monkeypatch, tmp_path, configured):
-    handler = CapabilityGuardHandler()
+    handler = RecordingConversationHandler()
     gpu = normal_gpu(tmp_path) if configured else None
     install_runtime(monkeypatch, handler, power_gate=_gate(monkeypatch, gpu), llm_provider=PROVIDER)
     connection = await connect()
@@ -188,7 +172,6 @@ async def test_a_typed_turn_reaches_the_model_when_not_yielded(monkeypatch, tmp_
     await connection.leave()
 
     assert [r.user_text for r in handler.requests] == ["hello"]
-    assert handler.capability_calls == []
     assert _errors(connection.ws.frames) == []
     assert "stream_complete" in _names(connection.ws.frames)
 
@@ -197,7 +180,7 @@ async def test_a_typed_turn_reaches_the_model_when_not_yielded(monkeypatch, tmp_
 async def test_before_the_runtime_has_a_provider_the_refusal_names_the_missing_model(
     monkeypatch, tmp_path
 ):
-    handler = CapabilityGuardHandler()
+    handler = RecordingConversationHandler()
     install_runtime(monkeypatch, handler, power_gate=_gate(monkeypatch, normal_gpu(tmp_path)))
     connection = await connect()
 
@@ -205,7 +188,6 @@ async def test_before_the_runtime_has_a_provider_the_refusal_names_the_missing_m
     await connection.leave()
 
     assert [e["message"] for e in _errors(connection.ws.frames)] == [NO_MODEL_MESSAGE]
-    assert handler.capability_calls == []
     assert handler.requests == []
 
 
@@ -340,7 +322,7 @@ async def alarm_stack(monkeypatch, tmp_path):
 @pytest.fixture
 def no_model_runtime(monkeypatch, tmp_path):
     """A runtime with no `interaction` provider: every turn would be refused."""
-    handler = CapabilityGuardHandler()
+    handler = RecordingConversationHandler()
     gate = _gate(monkeypatch, normal_gpu(tmp_path))
     install_runtime(monkeypatch, handler, power_gate=gate)
     assert gate.model_available() is False
@@ -420,10 +402,9 @@ async def _manual(side_type, tmp_path: Path, message: dict[str, object]):
         await side.close()
 
 
-def _assert_no_turn(handler: CapabilityGuardHandler, frames: list[dict[str, object]]) -> None:
-    """No turn opened, no model or capability-only call, no refusal envelope."""
+def _assert_no_turn(handler: RecordingConversationHandler, frames: list[dict[str, object]]) -> None:
+    """No turn opened, no model call, no refusal envelope."""
     assert handler.requests == []
-    assert handler.capability_calls == []
     assert _errors(frames) == []
     assert not [name for name in _names(frames) if name.startswith("stream_")]
     assert NO_MODEL_MESSAGE not in json.dumps(frames)
