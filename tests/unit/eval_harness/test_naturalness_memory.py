@@ -344,6 +344,13 @@ class TestReadOnlyGraph:
         assert "WRITE" not in driver.log
         assert issubclass(GraphWriteRefusedError, HarnessError)
 
+    def test_the_drivers_execute_query_is_refused(self, connection) -> None:
+        conn, driver = connection
+        driver.execute_query = lambda *a, **kw: driver.log.append("DRIVER QUERY")
+        with pytest.raises(GraphWriteRefusedError):
+            conn._driver.execute_query("CREATE (n)")
+        assert driver.log == []
+
     def test_the_runner_connects_from_the_neo4j_environment(
         self,
         vault: dict[str, Path],

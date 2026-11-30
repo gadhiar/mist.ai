@@ -3,8 +3,8 @@
 The knowledge tools read the graph the way the server does, so a run against a real graph has
 to be unable to change it. Two layers refuse a write: every session opens with
 `default_access_mode=READ_ACCESS`, so the server rejects a write Cypher statement, and the
-write entry points (`execute_write` on the connection, `execute_write` and `write_transaction` on
-a session) raise `GraphWriteRefusedError` before anything reaches the driver. The eval isolation
+write entry points (`execute_write` on the connection, `execute_query` on the driver, which opens
+its own session, and `execute_write` and `write_transaction` on a session) raise `GraphWriteRefusedError` before anything reaches the driver. The eval isolation
 check of `Neo4jConnection.connect` still runs first.
 """
 
@@ -59,6 +59,9 @@ class _ReadOnlyDriver:
 
         kwargs["default_access_mode"] = READ_ACCESS
         return _ReadOnlySession(self._driver.session(**kwargs))
+
+    # The driver's own `execute_query` opens a write-routed session outside `session()`.
+    execute_query = _refuse
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._driver, name)
