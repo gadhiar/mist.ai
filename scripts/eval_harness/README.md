@@ -282,6 +282,30 @@ Score each run file separately:
 python scripts/eval_harness/memory_answers.py --run runs/memory-answers/memory_answers-on-run1.jsonl
 ```
 
+### The fetch alone, timed over a copy (`memory_latency_run.py`)
+
+Times the memory fetch by itself, with no turn around it, over copies of the memory index, the
+vault sidecar and the event store. It copies the three files (and their `-wal`) into a temporary
+directory and opens only the copies, so the live backend's stores are never opened. The read
+path is built through `build_memory_read_path` as the server builds it, with the reranker loaded
+before the first fetch. Each fetch is a new session at full power with the config's default
+budget, and every fetch's `now` is the copy's latest turn time, so dated words such as "today"
+resolve against the day the copy was taken.
+
+```bash
+python -m scripts.eval_harness.memory_latency_run \
+    --memory-index <index.db> --sidecar data/vault_sidecar.db --event-store <events.db> \
+    --queries queries.jsonl \
+    --deadline-ms 50 --rerank-device cuda --warmup 5 --repeat 3 --out runs/memory-latency.json
+```
+
+The event store is the file `EVENT_STORE_DB_PATH` names, and the index the one
+`MIST_MEMORY_INDEX_PATH` names, else `memory_index.db` beside the event store. `--queries` is JSONL with one `query` per row. The report holds counts and milliseconds only, no
+query or item text: P50, P95 and maximum per fetch stage, the degraded share by reason, the
+reranked pairs per fetch, the session-window pool's hits, and the device the reranker loaded on.
+A reranker asked for `cuda` that fell back to the CPU is marked `cpu_fallback` and warned about
+on stderr, because its timings are not GPU timings.
+
 ## Not in scope for V1
 
 - Batch inference (one request at a time).
