@@ -3201,6 +3201,9 @@ class ConversationHandler:
                     fact_time=fact_time,
                     standing=standing,
                 )
+                if scope.context_built is not None:
+                    # The prompt is built: the caller's `context_built` mark ends here.
+                    scope.context_built()
                 carried: MemoryResult | None = None
                 if memory_result is not None:
                     carried = memory_served[-1]
