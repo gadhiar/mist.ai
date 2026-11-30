@@ -1771,7 +1771,7 @@ class TurnController:
         turn.token.set()
         turn.kept.clear()
         await self._cancel_tasks(turn)
-        self._finish(turn)
+        self._finish(turn, log_metrics=False)
 
     async def _on_utterance_dropped(self, event: UtteranceDropped) -> None:
         if not self._accept(event):
@@ -2941,6 +2941,7 @@ class TurnController:
             answered=answered,
         )
         turn.scene = _TurnScene(self._scene, turn)
+        scope.context_built = lambda: turn.mark("context_built", self._clock.now_ms())
         self._turn = turn
         self._send_turn_control(turn, StateCycleMessage(state="think", turn_id=turn_id))
         if channel == "tts":
@@ -3801,9 +3802,15 @@ class TurnController:
             self._note = None
         return result
 
-    def _finish(self, turn: _Turn) -> None:
-        """The turn is over: back to `idle`, with the follow-up window open if configured."""
+    def _finish(self, turn: _Turn, *, log_metrics: bool = True) -> None:
+        """The turn is over: back to `idle`, with the follow-up window open if configured.
+
+        `log_metrics` False is a held turn cancelled without trace: it sent nothing, and its
+        `outcome` still reads `completed`, so it writes no `[TURN-METRICS]` line.
+        """
         self._log_states(turn)
+        if log_metrics:
+            self._log_metrics(turn)
         if self._turn is turn:
             self._turn = None
             self._phase = "idle"
@@ -3821,6 +3828,40 @@ class TurnController:
             self._synthesizer.engine_id,
         )
 
+    def _log_metrics(self, turn: _Turn) -> None:
+        """One INFO line per finished turn: ids, enums and its `turn_metrics` timings in ms.
+
+        A room session withholds `turn_metrics` and a disconnect-cut turn sends none, so this
+        line is where those turns' timings are kept. It carries no user or reply text.
+        """
+        timings = " ".join(f"{key}={value}" for key, value in self._timings(turn).items())
+        logger.info(
+            "[TURN-METRICS] session=%s turn=%s origin=%s channel=%s kind=%s outcome=%s%s",
+            self._session_id,
+            turn.turn_id,
+            turn.origin,
+            turn.channel,
+            self._kind(turn),
+            turn.outcome,
+            f" {timings}" if timings else "",
+        )
+
+    @staticmethod
+    def _timings(turn: _Turn) -> dict[str, int]:
+        """The turn's `turn_metrics.timings`: each mark, in ms from the turn's base."""
+        timings = {key: value - turn.base_ms for key, value in turn.marks.items()}
+        ledger = turn.ledger
+        if "first_played" not in timings and ledger is not None and ledger.recorded_samples > 0:
+            timings["first_played"] = ledger.scheduled_play_ms(0) - turn.base_ms
+        if turn.handoff_ack_ms is not None:
+            timings["handoff_ack_ms"] = turn.handoff_ack_ms
+        timings.update(turn.wake_timings)
+        return timings
+
+    @staticmethod
+    def _kind(turn: _Turn) -> Literal["plain", "tool"]:
+        return "tool" if turn.tool or turn.scope.tool_dispatched else "plain"
+
     def _metrics(self, turn: _Turn) -> TurnMetricsMessage:
         """The turn's `turn_metrics`; a typed turn's timings are not judged against the budget.
 
@@ -3829,16 +3870,8 @@ class TurnController:
         `total_p50_ms` for its reasoning alone; its `over_budget` is empty and its timings are
         still reported.
         """
-        timings = {key: value - turn.base_ms for key, value in turn.marks.items()}
-        ledger = turn.ledger
-        if "first_played" not in timings and ledger is not None and ledger.recorded_samples > 0:
-            timings["first_played"] = ledger.scheduled_play_ms(0) - turn.base_ms
-        if turn.handoff_ack_ms is not None:
-            timings["handoff_ack_ms"] = turn.handoff_ack_ms
-        timings.update(turn.wake_timings)
-        kind: Literal["plain", "tool"] = (
-            "tool" if turn.tool or turn.scope.tool_dispatched else "plain"
-        )
+        timings = self._timings(turn)
+        kind = self._kind(turn)
         budget = turn.placement.budget
         result = turn.commit_result
         over_budget = (

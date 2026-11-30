@@ -2930,7 +2930,9 @@ async def _serve_session(
         endpoint=endpoint,
         endpoint_kind=endpoint_kind,
     )
-    logger.info("Client connected: %s (total: %d)", endpoint, registry.count())
+    logger.info(
+        "Client connected: %s session=%s (total: %d)", endpoint, session_id, registry.count()
+    )
     try:
         session.send_control(
             SessionStartedMessage(

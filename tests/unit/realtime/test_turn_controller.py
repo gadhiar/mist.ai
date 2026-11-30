@@ -1152,7 +1152,13 @@ async def test_an_engine_without_the_state_voices_neutral_and_one_info_counts_it
     )
     await run_voice_turns(h)
 
-    infos = [r for r in caplog.records if r.name == TURN_LOGGER and r.levelno == logging.INFO]
+    infos = [
+        r
+        for r in caplog.records
+        if r.name == TURN_LOGGER
+        and r.levelno == logging.INFO
+        and not r.getMessage().startswith("[TURN-METRICS]")
+    ]
     assert len(infos) == 1
     message = infos[0].getMessage()
     assert "requested=2" in message and "voiced=0" in message and "engine=fake" in message

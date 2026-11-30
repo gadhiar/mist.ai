@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from backend.knowledge.models import RetrievalResult
     from backend.llm.models import ToolCall, UsageMetadata
 
@@ -184,6 +186,9 @@ class TurnScope:
             gets `trace_failed()` and later feeds are skipped.
         tool_call_index: 1-based position of the tool call being
             dispatched, which the trace records as `call`.
+        context_built: Called once by `stream_turn`, right after the prompt
+            is built, so a caller timing the turn can mark the end of context
+            building on its own clock. None leaves the turn untimed.
     """
 
     session_id: str
@@ -204,6 +209,7 @@ class TurnScope:
     trace: TurnTraceBuilder | None = None
     trace_failed: bool = False
     tool_call_index: int = 0
+    context_built: Callable[[], None] | None = None
 
     @property
     def generated_text(self) -> str:
