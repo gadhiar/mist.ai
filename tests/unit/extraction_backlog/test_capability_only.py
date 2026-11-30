@@ -669,44 +669,47 @@ def _tmp_world(tmp_path: Path) -> BacklogWorld:
     )
 
 
-class _CapabilityPort:
-    """A `CapabilityTurnPort` that answers the timer command and leaves the rest to the model."""
+class _TimerHost:
+    """A `CapabilityTurnPort` that owns `timers.start` and runs it with an ok outcome."""
 
-    def __init__(self) -> None:
-        from backend.capabilities.contracts import ActionRecord, PreTurnResolution, ToolOutcome
+    def tool_surface(self) -> Any:
+        from backend.capabilities.catalog import ToolSurface
 
-        self._resolution = PreTurnResolution(
-            handled=True,
-            reply="Timer set.",
-            remainder=None,
-            records=(
-                ActionRecord(
-                    tool_call_id="call-1",
-                    tool="timers.start",
-                    capability="timers",
-                    risk="reversible",
-                    args_summary="minutes=10",
-                    outcome=ToolOutcome(status="ok", summary="Timer set.", data=None, reason=None),
-                    duration_ms=12,
-                    power_level="full",
-                    ack="Setting a timer.",
-                    view="timers",
-                    source="fastpath",
-                ),
-            ),
-            events=(),
-        )
+        schema = {"type": "function", "function": {"name": "timers.start", "parameters": {}}}
+        return ToolSurface(schemas=(schema,), index=None, fingerprint="fp")
 
-    async def pre_llm(
-        self, session_id: str, turn_id: str, utterance: str, *, received_at: float | None = None
+    def turn_context(self, session_id: str) -> str | None:
+        return None
+
+    def owns(self, tool_name: str) -> bool:
+        return tool_name == "timers.start"
+
+    def owner(self, call: Any, session_id: str) -> str | None:
+        return "alarms" if call.name == "timers.start" else None
+
+    async def call(
+        self,
+        session_id: str,
+        turn_id: str,
+        utterance: str,
+        call: Any,
+        *,
+        call_index: int,
+        received_at: float | None = None,
     ) -> Any:
-        return self._resolution if utterance == _CAPABILITY_UTTERANCE else None
+        from backend.capabilities.contracts import ActionRecord, ToolCallResult, ToolOutcome
 
-    def plan_turn(self, *args: Any, **kwargs: Any):  # noqa: ANN201
-        raise AssertionError("no tiers are attached, so the turn is not routed")
-
-    async def run_actions(self, *args: Any, **kwargs: Any):  # noqa: ANN201
-        raise AssertionError("no tiers are attached, so no action decode runs")
+        record = ActionRecord(
+            tool_call_id=call.id,
+            tool="timers.start",
+            capability="alarms",
+            risk="reversible",
+            args_summary="10 minutes",
+            outcome=ToolOutcome(status="ok", summary="Timer set."),
+            duration_ms=12,
+            power_level="full",
+        )
+        return ToolCallResult(record.outcome.to_llm_json(), (record,), ())
 
     async def decide(self, *args: Any, **kwargs: Any):  # noqa: ANN201
         raise AssertionError("no proposal is decided here")
@@ -717,19 +720,17 @@ class _CapabilityPort:
     def redact(self, text: str) -> str:
         return text
 
-    def record_turn(self, session_id: str, used: Any) -> None:
-        return None
-
     def drain_events(self, session_id: str) -> list[dict[str, object]]:
         return []
 
 
 class TestEndToEnd:
     @pytest.mark.asyncio
-    async def test_a_handled_capability_turn_sends_no_job_and_a_model_turn_does(self, tmp_path):
+    async def test_a_capability_only_turn_sends_no_job_and_a_model_turn_does(self, tmp_path):
         from backend.chat.conversation_handler import ConversationHandler
         from backend.knowledge.retrieval.knowledge_retriever import KnowledgeRetriever
         from backend.knowledge.storage.graph_store import GraphStore
+        from backend.llm.models import ToolCall
         from tests.mocks.config import build_test_config
         from tests.mocks.neo4j import FakeNeo4jConnection
         from tests.mocks.streaming_llm import FakeStreamingLLMProvider, ScriptedPass
@@ -738,18 +739,26 @@ class TestEndToEnd:
         world = _tmp_world(tmp_path)
         config = build_test_config()
         graph_store = GraphStore(FakeNeo4jConnection(), FakeEmbeddingGenerator())
+        # The command turn: pass 1 calls the timer tool, pass 2 answers from its result.
+        passes = [
+            ScriptedPass(
+                tool_calls=[ToolCall(id="call-1", name="timers.start", arguments={"minutes": 10})]
+            ),
+            ScriptedPass(chunks=["Timer set."]),
+            ScriptedPass(chunks=["Rust it is."]),
+        ]
         handler = ConversationHandler(
             config=config,
             graph_store=graph_store,
             extraction_pipeline=world.build_pipeline(),
             retriever=KnowledgeRetriever(config=config, graph_store=graph_store),
-            llm_provider=FakeStreamingLLMProvider([ScriptedPass(chunks=["Rust it is."])]),
+            llm_provider=FakeStreamingLLMProvider(passes),
             conventions_loader=make_test_conventions_loader(),
         )
         handler.event_store = world.event_store
         dispatcher = world.build_dispatcher()
         handler.attach_extraction_dispatcher(dispatcher)
-        handler.attach_capability_host(_CapabilityPort())  # type: ignore[arg-type]
+        handler.attach_capability_host(_TimerHost())  # type: ignore[arg-type]
         try:
             async for _event in handler.handle_message_streaming(
                 user_message=_CAPABILITY_UTTERANCE, session_id="e2e"
@@ -760,6 +769,9 @@ class TestEndToEnd:
             epoch = world.store.active_epoch()
             turns = world.event_store.get_turns("e2e")
             assert [t["answered_by"] for t in turns] == ["capability"]
+            # Recorded in full, as a model turn is; the backlog's policy alone skips it.
+            assert [entry["name"] for entry in turns[0]["tool_calls"]] == ["timers.start"]
+            assert turns[0]["context_window"]
             capability = turns[0]["event_id"]
             assert world.service.received == []
             assert world.store.get_cached(capability, epoch)["skip_reason"] == SKIP_CAPABILITY_ONLY

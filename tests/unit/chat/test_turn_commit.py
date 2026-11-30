@@ -180,6 +180,29 @@ class TestCommitCompleted:
         assert dispatcher.wakes == 1
         assert handler._extraction_tasks == {}
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mark", ["capability_calls", "capability_only_mark"])
+    async def test_a_marked_turn_without_dispatcher_starts_no_extraction_task(self, mark: str):
+        # The in-process path sends the turn's text without its actions, so it skips a turn
+        # a capability answered, whether its tool calls or `handle_capability_only` marked it.
+        handler, _ = _handler([ScriptedPass(chunks=["Timer set."])])
+        scope = handler.open_turn(_request(text="set a timer for ten minutes"))
+        await _stream_all(handler, scope)
+        if mark == "capability_calls":
+            scope.tool_calls.append(
+                {"name": "timers.start", "args": {}, "kind": "capability", "actions": []}
+            )
+        else:
+            handler._capability_answered_turns.add(scope.turn_index)
+
+        result = handler.commit_turn(scope, _delivery("completed", scope.generated_text))
+
+        assert result.recorded is True
+        assert [r["answered_by"] for r in _rows(handler, "s1")] == ["capability"]
+        assert handler._extraction_tasks == {}
+        await handler._drain_extraction_tasks()
+        assert handler._extraction_pipeline.utterances == []
+
 
 class TestHandleMessageStreamingRecordsAsBefore:
     @pytest.mark.asyncio
@@ -224,7 +247,9 @@ class TestHandleMessageStreamingRecordsAsBefore:
             "user_utterance": "what do I know",
             "system_response": "You know Rust.",
             "context_window": provider.calls[1].messages,
-            "tool_calls": [{"name": "query_knowledge_graph", "args": {"query": "rust"}}],
+            "tool_calls": [
+                {"name": "query_knowledge_graph", "args": {"query": "rust"}, "kind": "knowledge"}
+            ],
             "audio_hash": None,
             "audio_format": None,
             "audio_duration_ms": None,

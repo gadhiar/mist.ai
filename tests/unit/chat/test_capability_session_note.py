@@ -1,14 +1,15 @@
 """The live session note leaves capability-only turns out (T31).
 
-`end_session` synthesizes the note from the session's logged turns. A turn a
-capability answered alone is a command and a template, so only the turns
+`end_session` synthesizes the note from the session's logged turns. A turn
+whose every tool call was a capability call is a command, so only the turns
 `policy_skip_reason` leaves eligible reach `synthesize`. The note path is still
 the one allocated at the session's first turn, capability turn or not, because
 session catch-up derives the same path from the first logged turn.
 
 These tests drive whole turns through `handle_message_streaming` with a real
-in-memory `EventStore`, a fake capability port, the real `SessionSynthesizer`
-over a recording LLM, and a recording vault writer.
+in-memory `EventStore`, scripted tool calls, a fake capability host that owns
+the command tools, the real `SessionSynthesizer` over a recording LLM, and a
+recording vault writer.
 """
 
 from __future__ import annotations
@@ -18,56 +19,71 @@ from typing import Any
 
 import pytest
 
-from backend.capabilities.contracts import ActionRecord, PreTurnResolution, ToolOutcome
+from backend.capabilities.catalog import ToolSurface
+from backend.capabilities.contracts import ActionRecord, ToolCallResult, ToolOutcome
 from backend.chat.conversation_handler import ConversationHandler
 from backend.chat.session_synthesizer import SessionSynthesis, SessionSynthesizer
 from backend.knowledge.retrieval.knowledge_retriever import KnowledgeRetriever
 from backend.knowledge.storage.graph_store import GraphStore
+from backend.llm.models import ToolCall
 from tests.mocks.config import build_test_config
 from tests.mocks.embeddings import FakeEmbeddingGenerator
 from tests.mocks.neo4j import FakeNeo4jConnection
 from tests.mocks.streaming_llm import FakeStreamingLLMProvider, ScriptedPass
 from tests.unit.conftest import make_test_conventions_loader
 
-_COMMANDS = {
-    "set a timer for ten minutes": "Timer set.",
-    "stop the alarm": "Alarm stopped.",
-}
+# Tool name -> owning capability.
+_OWNERS = {"timers.start": "alarms", "alarms.stop": "alarms"}
 
 
-def _resolution(reply: str) -> PreTurnResolution:
-    record = ActionRecord(
-        tool_call_id="call-1",
-        tool="timers.start",
-        capability="timers",
-        risk="reversible",
-        args_summary="minutes=10",
-        outcome=ToolOutcome(status="ok", summary=reply, data=None, reason=None),
-        duration_ms=12,
-        power_level="full",
-        ack="On it.",
-        view="timers",
-        source="fastpath",
-    )
-    return PreTurnResolution(
-        handled=True, reply=reply, remainder=None, records=(record,), events=()
-    )
+def _command(tool: str, reply: str) -> list[ScriptedPass]:
+    """The two passes of a command turn: the tool call, then the reply after its result."""
+    return [
+        ScriptedPass(tool_calls=[ToolCall(id=f"call-{tool}", name=tool, arguments={})]),
+        ScriptedPass(chunks=[reply]),
+    ]
 
 
-class _CommandPort:
-    """A `CapabilityTurnPort` that answers `_COMMANDS` and leaves the rest to the model."""
+class _CommandHost:
+    """A `CapabilityTurnPort` that owns `_OWNERS` and runs each call with an ok outcome."""
 
-    async def pre_llm(
-        self, session_id: str, turn_id: str, utterance: str, *, received_at: float | None = None
-    ) -> PreTurnResolution | None:
-        reply = _COMMANDS.get(utterance)
-        return None if reply is None else _resolution(reply)
+    def tool_surface(self) -> ToolSurface:
+        schemas = tuple(
+            {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
+            for name in _OWNERS
+        )
+        return ToolSurface(schemas=schemas, index=None, fingerprint="fp")
 
-    def plan_turn(self, *args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("no tiers are attached, so the turn is not routed")
+    def turn_context(self, session_id: str) -> str | None:
+        return None
 
-    async def run_actions(self, *args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("no tiers are attached, so no action decode runs")
+    def owns(self, tool_name: str) -> bool:
+        return tool_name in _OWNERS
+
+    def owner(self, call: ToolCall, session_id: str) -> str | None:
+        return _OWNERS.get(call.name)
+
+    async def call(
+        self,
+        session_id: str,
+        turn_id: str,
+        utterance: str,
+        call: ToolCall,
+        *,
+        call_index: int,
+        received_at: float | None = None,
+    ) -> ToolCallResult:
+        record = ActionRecord(
+            tool_call_id=call.id,
+            tool=call.name,
+            capability=_OWNERS[call.name],
+            risk="reversible",
+            args_summary="",
+            outcome=ToolOutcome(status="ok", summary="Done."),
+            duration_ms=12,
+            power_level="full",
+        )
+        return ToolCallResult(record.outcome.to_llm_json(), (record,), ())
 
     async def decide(self, *args: Any, **kwargs: Any) -> Any:
         raise AssertionError("no proposal is decided here")
@@ -77,9 +93,6 @@ class _CommandPort:
 
     def redact(self, text: str) -> str:
         return text
-
-    def record_turn(self, session_id: str, used: Any) -> None:
-        return None
 
     def drain_events(self, session_id: str) -> list[dict[str, object]]:
         return []
@@ -159,7 +172,7 @@ def _make_handler(
         SessionSynthesizer(llm, temperature=0.3, max_tokens=256)  # type: ignore[arg-type]
     )
     handler.session_synthesizer = synthesizer  # type: ignore[assignment]
-    handler.attach_capability_host(_CommandPort())  # type: ignore[arg-type]
+    handler.attach_capability_host(_CommandHost())  # type: ignore[arg-type]
     return handler, synthesizer, llm, writer
 
 
@@ -173,7 +186,9 @@ async def _turn(handler: ConversationHandler, message: str, session_id: str = "s
 class TestLiveSessionNote:
     @pytest.mark.asyncio
     async def test_a_session_of_capability_turns_only_makes_no_synthesis_call(self):
-        handler, synthesizer, llm, writer = _make_handler([])
+        handler, synthesizer, llm, writer = _make_handler(
+            [*_command("timers.start", "Timer set."), *_command("alarms.stop", "Alarm stopped.")]
+        )
         await _turn(handler, "set a timer for ten minutes")
         await _turn(handler, "stop the alarm")
         assert [t["answered_by"] for t in handler.event_store.get_turns("s1")] == [
@@ -190,7 +205,11 @@ class TestLiveSessionNote:
     @pytest.mark.asyncio
     async def test_a_mixed_session_synthesizes_only_eligible_turns_at_the_first_turns_path(self):
         handler, synthesizer, llm, writer = _make_handler(
-            [ScriptedPass(chunks=["It has three layers."])]
+            [
+                *_command("timers.start", "Timer set."),
+                ScriptedPass(chunks=["It has three layers."]),
+                *_command("alarms.stop", "Alarm stopped."),
+            ]
         )
         await _turn(handler, "set a timer for ten minutes")
         path = handler._vault_paths["s1"]

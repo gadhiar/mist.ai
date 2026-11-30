@@ -22,11 +22,11 @@ TurnModality = Literal["voice", "text"]
 TURN_OUTCOMES: frozenset[str] = frozenset({"completed", "interrupted", "superseded", "error"})
 TURN_MODALITIES: frozenset[str] = frozenset({"voice", "text"})
 
-# Who answered a turn. "capability": a capability's template was the whole
-# reply and no model pass ran, so the text is a command and a template, not
-# knowledge. "model": everything else, the error backstop included. The memory
-# writers read this through one predicate,
-# `backend.extraction_backlog.eligibility.policy_skip_reason`.
+# Who answered a turn. "capability": every tool call of the turn was a
+# capability call; the session note leaves it out. Such a turn made at least
+# one call, or the gaming-mode path answered it with no model pass. "model":
+# everything else, the error backstop included. The memory writers read this
+# through one predicate, `backend.extraction_backlog.eligibility.policy_skip_reason`.
 AnsweredBy = Literal["model", "capability"]
 ANSWERED_BY_VALUES: frozenset[str] = frozenset({"model", "capability"})
 
@@ -111,7 +111,15 @@ class ConversationTurnEvent:
     # RAG context (what retrieval injected)
     retrieval_context: dict[str, Any] | None = None
 
-    # Tool usage
+    # Tool usage: one entry per call, in call order:
+    #   {"name": str, "args": dict, "kind": "knowledge" | "capability",
+    #    "actions": [{"tool": str, "capability": str, "status": str, "args": str}],
+    #    "effect_unknown": true}
+    # `actions` is on capability entries only: one per record the call produced, `args`
+    # being the record's redacted `args_summary`. `use_tool` records its inner tool,
+    # `confirmation.decide` what its yes ran (a no, nothing), `find_tools` nothing, and a
+    # call past the round limit nothing. `effect_unknown` is on an entry still running at
+    # commit, which carries no `actions`.
     tool_calls: list[dict[str, Any]] | None = None
 
     # Audio reference

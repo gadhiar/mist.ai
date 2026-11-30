@@ -228,9 +228,9 @@ class TestVoiceTurnThinking:
         await _tokens(_handler(recorder), origin="text", channel="text")
 
         assert [call.thinking for call in recorder.calls] == [None, None]
-        # Pass 1 carries tools, so the wrapper budgets it; pass 2 has none and passes through.
+        # Every pass carries tools, so the wrapper budgets both.
         assert inner.calls[0].thinking.budget_tokens == 1024
-        assert inner.calls[1].thinking is None
+        assert inner.calls[1].thinking.budget_tokens == 1024
 
     @pytest.mark.asyncio
     async def test_a_typed_turn_with_playback_on_tts_leaves_thinking_unset(self):
