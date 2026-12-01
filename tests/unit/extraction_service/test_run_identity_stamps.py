@@ -16,6 +16,7 @@ from types import MappingProxyType, ModuleType
 
 import httpx
 import pytest
+from openai import Timeout
 
 from backend.extraction_contract.models import ExpectStamps
 from backend.extraction_service import app as app_module
@@ -242,7 +243,7 @@ class TestBuildAppFromEnv:
         app_module.build_app_from_env()
 
         assert seen["settings"].llm_timeout_seconds == 1500.0
-        assert seen["llm"]._async_client.timeout == httpx.Timeout(1500.0, connect=5.0)
+        assert seen["llm"]._async_client.timeout == Timeout(1500.0, connect=5.0)
 
 
 # ---------------------------------------------------------------------------
