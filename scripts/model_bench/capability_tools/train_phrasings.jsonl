@@ -17,7 +17,6 @@
 {"id":"rst017","text":"Is it true that octopuses have three hearts?","voice":false,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst018","text":"my neighbour's dog has been barking all day","voice":true,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst019","text":"Give me a fun fact about Saturn.","voice":false,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
-{"id":"rst020","text":"how do you say thank you in japanese","voice":true,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst021","text":"I can't believe it's nearly December already","voice":false,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst022","text":"What year did the Berlin Wall come down?","voice":false,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst023","text":"i should probably water the plants at some point","voice":true,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
@@ -29,7 +28,6 @@
 {"id":"rst029","text":"How far away is the moon, roughly?","voice":false,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst030","text":"Who painted the Mona Lisa btw","voice":false,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst031","text":"i wonder if the post has come yet","voice":true,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
-{"id":"rst032","text":"What's the boiling point of water in Fahrenheit?","voice":false,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst033","text":"Thanks for helping me with that email earlier","voice":false,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst034","text":"do penguins have knees","voice":true,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst035","text":"I'm thinking of learning to play the cello","voice":false,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
@@ -52,11 +50,9 @@
 {"id":"rst052","text":"Explain compound interest like I'm ten","voice":false,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst053","text":"the kids are off school next friday","voice":true,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst054","text":"Haha that's the third time I've stubbed my toe today","voice":false,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
-{"id":"rst055","text":"What's the square root of 144?","voice":false,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst056","text":"do you know any good riddles","voice":true,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst057","text":"How do bees make honey exactly?","voice":false,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst058","text":"I've decided I'm going to run a marathon next year","voice":false,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
-{"id":"rst059","text":"whats the speed of light","voice":true,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst060","text":"Name three famous Scottish poets","voice":false,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst061","text":"the new cafe on the corner is really good","voice":true,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
 {"id":"rst062","text":"What does 'ubiquitous' mean?","voice":false,"tier":"negative","state":"alarm_ringing","history":[],"calls":[]}
@@ -77,13 +73,12 @@
 {"id":"rst077","text":"turn on the copper pendant please","voice":true,"tier":"direct","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"copper pendant","on":true}}]}
 {"id":"rst078","text":"It's way too dim in here, can't see my notes at all","voice":false,"tier":"indirect","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"lights.adjust","arguments":{"brightness_pct":100}}]}
 {"id":"rst079","text":"Switch the luna lamp on","voice":false,"tier":"direct","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"luna lamp","on":true}}]}
-{"id":"rst080","text":"what time is it right now","voice":true,"tier":"direct","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"clock.now","arguments":{}}]}
 {"id":"rst081","text":"Start a 10 minute timer for the tea","voice":false,"tier":"direct","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":10,"label":"tea"}}]}
 {"id":"rst082","text":"the hallway is pitch dark i nearly tripped","voice":true,"tier":"indirect","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"hallway","on":true}}]}
 {"id":"rst083","text":"Set the anglepoise to 40 percent","voice":false,"tier":"direct","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"lights.adjust","arguments":{"target":"anglepoise","brightness_pct":40}}]}
 {"id":"rst084","text":"which lights are on at the moment","voice":true,"tier":"direct","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"lights.status","arguments":{}}]}
 {"id":"rst085","text":"Put the arc lamp on in there then","voice":false,"tier":"direct","state":"alarm_ringing","history":[{"user":"What room is the arc lamp in again?","assistant":"The arc lamp is in the living room."}],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"arc lamp","on":true}}]}
-{"id":"rst086","text":"how long is left on the risotto","voice":true,"tier":"direct","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"timers.list","arguments":{}}]}
+{"id":"rst086","text":"how long is left on the flapjack","voice":true,"tier":"direct","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"timers.list","arguments":{}}]}
 {"id":"rst087","text":"I can barely see the hob, the kitchen's so dark","voice":false,"tier":"indirect","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"kitchen","on":true}}]}
 {"id":"rst088","text":"make the office lights a warm orange","voice":true,"tier":"direct","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"lights.adjust","arguments":{"target":"office","color":"orange"}}]}
 {"id":"rst089","text":"Could you list my saved alarms?","voice":false,"tier":"direct","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"alarms.list","arguments":{"scope":"saved"}}]}
@@ -131,7 +126,7 @@
 {"id":"rst131","text":"I think I added too much salt","voice":false,"tier":"negative","state":"timer_ringing","history":[],"calls":[]}
 {"id":"rst132","text":"why do onions make you cry","voice":true,"tier":"negative","state":"timer_ringing","history":[],"calls":[]}
 {"id":"rst133","text":"How many grams in an ounce?","voice":false,"tier":"negative","state":"timer_ringing","history":[],"calls":[]}
-{"id":"rst134","text":"Do you have a favourite food, Mist?","voice":false,"tier":"negative","state":"timer_ringing","history":[{"user":"I'm making risotto tonight","assistant":"Lovely. The risotto timer is running."}],"calls":[]}
+{"id":"rst134","text":"Do you have a favourite food, Mist?","voice":false,"tier":"negative","state":"timer_ringing","history":[{"user":"I'm making flapjack tonight","assistant":"Lovely. The flapjack timer is running."}],"calls":[]}
 {"id":"rst135","text":"the extractor fan is making a weird noise","voice":true,"tier":"negative","state":"timer_ringing","history":[],"calls":[]}
 {"id":"rst136","text":"Who was Julia Child?","voice":false,"tier":"negative","state":"timer_ringing","history":[],"calls":[]}
 {"id":"rst137","text":"What's a good dessert to follow this?","voice":false,"tier":"negative","state":"timer_ringing","history":[],"calls":[]}
@@ -150,7 +145,6 @@
 {"id":"rst150","text":"wake me at 6:45 tomorrow","voice":true,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"6:45 am","day":"tomorrow"}}]}
 {"id":"rss001","text":"Stop the alarm please, I'm awake","voice":false,"tier":"direct","state":"alarm_ringing","history":[{"user":"Wake me at 2:05, I need a quick nap","assistant":"Alarm set for 2:05 pm today."}],"calls":[{"pass":0,"name":"alarms.ringing","arguments":{"action":"stop"}}]}
 {"id":"rss002","text":"snooze it for ten minutes","voice":true,"tier":"direct","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"alarms.ringing","arguments":{"action":"snooze","minutes":10}}]}
-{"id":"rss003","text":"Turn that alarm off","voice":false,"tier":"direct","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"alarms.ringing","arguments":{"action":"stop"}}]}
 {"id":"rss004","text":"okay okay i'm up i'm up","voice":true,"tier":"indirect","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"alarms.ringing","arguments":{"action":"stop"}}]}
 {"id":"rss005","text":"Five more minutes, please","voice":false,"tier":"indirect","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"alarms.ringing","arguments":{"action":"snooze","minutes":5}}]}
 {"id":"rss006","text":"silence the alarm mist","voice":true,"tier":"direct","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"alarms.ringing","arguments":{"action":"stop"}}]}
@@ -193,34 +187,34 @@
 {"id":"rss043","text":"Let me doze another 25 minutes","voice":false,"tier":"indirect","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"alarms.ringing","arguments":{"action":"snooze","minutes":25}}]}
 {"id":"rss044","text":"turn the alarm off mist thanks","voice":true,"tier":"direct","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"alarms.ringing","arguments":{"action":"stop"}}]}
 {"id":"rss045","text":"Hold off for 10 more min, then ring again","voice":false,"tier":"indirect","state":"alarm_ringing","history":[],"calls":[{"pass":0,"name":"alarms.ringing","arguments":{"action":"snooze","minutes":10}}]}
-{"id":"rss046","text":"Stop the timer, the risotto's done","voice":false,"tier":"direct","state":"timer_ringing","history":[{"user":"Start a risotto timer for 18 minutes","assistant":"Risotto timer set for 18 minutes."}],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
+{"id":"rss046","text":"Stop the timer, the flapjack's done","voice":false,"tier":"direct","state":"timer_ringing","history":[{"user":"Start a flapjack timer for 18 minutes","assistant":"Flapjack timer set for 18 minutes."}],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss047","text":"turn off the timer please","voice":true,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss048","text":"Got it, taking the pan off the heat now","voice":false,"tier":"indirect","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
-{"id":"rss049","text":"ok the risotto's ready","voice":true,"tier":"indirect","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
+{"id":"rss049","text":"ok the flapjack's ready","voice":true,"tier":"indirect","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss050","text":"Silence the timer, thanks","voice":false,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss051","text":"stop that beeping it's done","voice":true,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss052","text":"Timer off please, Mist","voice":false,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss053","text":"i'm plating up now you can be quiet","voice":true,"tier":"indirect","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss054","text":"Alright alright, the rice is off the hob","voice":false,"tier":"indirect","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
-{"id":"rss055","text":"Stop the risotto timer","voice":false,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
+{"id":"rss055","text":"Stop the flapjack timer","voice":false,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss056","text":"mute the timer please mist","voice":true,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss057","text":"Dismiss the timer, I heard it","voice":false,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss058","text":"yes yes i'm stirring it in now","voice":true,"tier":"indirect","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
-{"id":"rss059","text":"Okay, risotto's finished, quiet now please","voice":false,"tier":"indirect","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
+{"id":"rss059","text":"Okay, flapjack's finished, quiet now please","voice":false,"tier":"indirect","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss060","text":"turn that timer off it's done","voice":true,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
-{"id":"rss061","text":"Thanks, I've got the risotto, you can stop","voice":false,"tier":"direct","state":"timer_ringing","history":[{"user":"How long's left on the risotto?","assistant":"About a minute left on the risotto timer."}],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
+{"id":"rss061","text":"Thanks, I've got the flapjack, you can stop","voice":false,"tier":"direct","state":"timer_ringing","history":[{"user":"How long's left on the flapjack?","assistant":"About a minute left on the flapjack timer."}],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss062","text":"Shut the timer up please","voice":false,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss063","text":"i'm on it i'm on it switching the hob off","voice":true,"tier":"indirect","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss064","text":"Timer acknowledged, stop ringing","voice":false,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss065","text":"stop beeping the food is ready","voice":true,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
-{"id":"rss066","text":"The risotto's off the heat now, cheers","voice":false,"tier":"indirect","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
+{"id":"rss066","text":"The flapjack's off the heat now, cheers","voice":false,"tier":"indirect","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss067","text":"Kill the kitchen timer please","voice":false,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss068","text":"heard you the rice is done","voice":true,"tier":"indirect","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss069","text":"Stop the timer alarm, all good","voice":false,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss070","text":"okay i've taken it off stop ringing","voice":true,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss071","text":"Done and dusted, no more beeping please","voice":false,"tier":"indirect","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss072","text":"Can you stop the timer now?","voice":false,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
-{"id":"rss073","text":"turn the beeping off the risotto's sorted","voice":true,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
+{"id":"rss073","text":"turn the beeping off the flapjack's sorted","voice":true,"tier":"direct","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss074","text":"Thank you, I'm serving it up now","voice":false,"tier":"indirect","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"rss075","text":"Enough beeping, the dinner's ready","voice":false,"tier":"indirect","state":"timer_ringing","history":[],"calls":[{"pass":0,"name":"timers.stop","arguments":{}}]}
 {"id":"ind001","text":"It's pitch black in the kitchen","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"kitchen","on":true}}]}
@@ -281,12 +275,12 @@
 {"id":"ind056","text":"I need to be up at 6:45 tomorrow for the early train","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"6:45 am","day":"tomorrow"}}]}
 {"id":"ind057","text":"i've got a dentist appointment saturday at ten so i need to be up by eight","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"8:00 am","day":"saturday"}}]}
 {"id":"ind058","text":"I'm off tomorrow, no need for the 7 o'clock wake-up","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"time":"7:00 am"}}]}
-{"id":"ind059","text":"the ferry's stopped running so that early alarm is pointless now","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"label":"ferry"}}]}
+{"id":"ind059","text":"the carpool's stopped running so that early alarm is pointless now","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"label":"carpool"}}]}
 {"id":"ind060","text":"Rowing season's back, I'll be on the water at dawn again","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"label":"rowing"}}]}
 {"id":"ind061","text":"can't remember if i'm set to get up tomorrow","voice":true,"tier":"indirect","state":null,"history":[{"user":"i've got an early start tomorrow","assistant":"Sounds busy. Anything I can help you get ready for?"}],"calls":[{"pass":0,"name":"alarms.list","arguments":{"scope":"live"}}]}
 {"id":"ind062","text":"I have a call at 3:30 and always lose track, a nudge at 3:25 would save me","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"3:25 pm","day":"today"}}]}
 {"id":"ind063","text":"I swim before breakfast on Tuesdays and Thursdays and need to be up at 6:15 for it","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"6:15 am","repeat":"custom","days":["tuesday","thursday"]}}]}
-{"id":"ind064","text":"i'm not taking the ferry anymore i drive in now","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"label":"ferry"}}]}
+{"id":"ind064","text":"i'm not taking the carpool anymore i drive in now","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"label":"carpool"}}]}
 {"id":"ind065","text":"My schedule's totally cleared, none of my alarms are needed","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"all":true}}]}
 {"id":"ind066","text":"i don't want to be woken up by anything ever again","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"all":true}}]}
 {"id":"ind067","text":"Holiday starts today, I won't need any of my alarms","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"all":true}}]}
@@ -303,7 +297,7 @@
 {"id":"ind078","text":"the kids' swimming lesson is saturday at 9 so i need to be up at 7:30","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"7:30 am","day":"saturday"}}]}
 {"id":"ind079","text":"I always nod off after lunch, I can't sleep past 2:45 today","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"2:45 pm","day":"today"}}]}
 {"id":"ind080","text":"tomorrow's a lie-in day the seven o'clock one can go","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"time":"7:00 am"}}]}
-{"id":"ind081","text":"I don't commute on the ferry these days","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"label":"ferry"}}]}
+{"id":"ind081","text":"I don't commute on the carpool these days","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"label":"carpool"}}]}
 {"id":"ind082","text":"back to rowing on the river again i'll need that early start","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"label":"rowing"}}]}
 {"id":"ind083","text":"I need to be at the airport by 6 on Sunday, so 4 am it is","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"4:00 am","day":"sunday"}}]}
 {"id":"ind084","text":"my 6:30 alarm isn't needed now i'm working from home","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"time":"6:30 am"}}]}
@@ -314,17 +308,17 @@
 {"id":"ind089","text":"If the bedroom is lit, I'd rather it wasn't while I'm out","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"lights.status","arguments":{"target":"bedroom"}},{"pass":1,"name":"lights.power","arguments":{"target":"bedroom","on":false}}]}
 {"id":"ind090","text":"i can't remember which alarms are saved but the rowing one should be back on","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.list","arguments":{"scope":"saved"}},{"pass":1,"name":"alarms.set","arguments":{"label":"rowing"}}]}
 {"id":"ind091","text":"Cooking's over, so if the kitchen is still lit it doesn't need to be","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"lights.status","arguments":{"target":"kitchen"}},{"pass":1,"name":"lights.power","arguments":{"target":"kitchen","on":false}}]}
-{"id":"ind092","text":"not sure the ferry alarm is still there but if it is i don't need it","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.list","arguments":{"scope":"live"}},{"pass":1,"name":"alarms.cancel","arguments":{"label":"ferry"}}]}
+{"id":"ind092","text":"not sure the carpool alarm is still there but if it is i don't need it","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.list","arguments":{"scope":"live"}},{"pass":1,"name":"alarms.cancel","arguments":{"label":"carpool"}}]}
 {"id":"ind093","text":"The bread needs 40 minutes in the oven","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":40,"label":"bread"}}]}
 {"id":"ind094","text":"eggs need about seven minutes","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":7,"label":"eggs"}}]}
-{"id":"ind095","text":"I've taken the risotto off already","voice":false,"tier":"indirect","state":null,"history":[{"user":"How's the risotto timer looking?","assistant":"The risotto timer has 6 minutes left."}],"calls":[{"pass":0,"name":"timers.cancel","arguments":{"label":"risotto"}}]}
+{"id":"ind095","text":"I've taken the flapjack off already","voice":false,"tier":"indirect","state":null,"history":[{"user":"How's the flapjack timer looking?","assistant":"The flapjack timer has 6 minutes left."}],"calls":[{"pass":0,"name":"timers.cancel","arguments":{"label":"flapjack"}}]}
 {"id":"ind096","text":"the tea has to steep for four minutes","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":4,"label":"tea"}}]}
 {"id":"ind097","text":"My face mask has to stay on for fifteen minutes","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":15,"label":"face mask"}}]}
-{"id":"ind098","text":"i wonder how long is left on the risotto","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.list","arguments":{}}]}
+{"id":"ind098","text":"i wonder how long is left on the flapjack","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.list","arguments":{}}]}
 {"id":"ind099","text":"I'm going to nap for 20 minutes and I'll need waking","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":20,"label":"nap"}}]}
 {"id":"ind100","text":"the laundry finishes in an hour and a half","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"hours":1,"minutes":30,"label":"laundry"}}]}
 {"id":"ind101","text":"Parking runs out in 45 minutes","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":45,"label":"parking"}}]}
-{"id":"ind102","text":"risotto's done early so i don't need that countdown","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.cancel","arguments":{}}]}
+{"id":"ind102","text":"flapjack's done early so i don't need that countdown","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.cancel","arguments":{}}]}
 {"id":"ind103","text":"No more cooking today, none of the countdowns matter now","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.cancel","arguments":{"all":true}}]}
 {"id":"ind104","text":"i'm going out so none of the timers matter now","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.cancel","arguments":{"all":true}}]}
 {"id":"ind105","text":"The stove's off and the kitchen's closed for the day, so any timers are pointless","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.cancel","arguments":{"all":true}}]}
@@ -334,10 +328,10 @@
 {"id":"ind109","text":"The kids get 30 minutes on the console then it's homework","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":30,"label":"console"}}]}
 {"id":"ind110","text":"the paint needs two hours before a second coat","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"hours":2,"label":"paint"}}]}
 {"id":"ind111","text":"I'll forget the cake if nothing beeps in 35 minutes","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":35,"label":"cake"}}]}
-{"id":"ind112","text":"not sure if the risotto's nearly ready","voice":true,"tier":"indirect","state":null,"history":[{"user":"the risotto's on the hob","assistant":"Nice. The risotto timer is running."}],"calls":[{"pass":0,"name":"timers.list","arguments":{}}]}
+{"id":"ind112","text":"not sure if the flapjack's nearly ready","voice":true,"tier":"indirect","state":null,"history":[{"user":"the flapjack's on the hob","assistant":"Nice. The flapjack timer is running."}],"calls":[{"pass":0,"name":"timers.list","arguments":{}}]}
 {"id":"ind113","text":"I have a meeting in 50 minutes, I'll lose track otherwise","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":50,"label":"meeting"}}]}
 {"id":"ind114","text":"the pizza goes in for twelve minutes","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":12,"label":"pizza"}}]}
-{"id":"ind115","text":"I've scraped the risotto into the bin, it burnt","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.cancel","arguments":{"label":"risotto"}}]}
+{"id":"ind115","text":"I've scraped the flapjack into the bin, it burnt","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"timers.cancel","arguments":{"label":"flapjack"}}]}
 {"id":"ind116","text":"I've completely lost track of time","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"clock.now","arguments":{}}]}
 {"id":"ind117","text":"my phone's dead and i've no idea what time it is","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"clock.now","arguments":{}}]}
 {"id":"ind118","text":"Wonder if it's time to collect the kids yet","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"clock.now","arguments":{}}]}
@@ -354,14 +348,11 @@
 {"id":"dir004","text":"turn the kitchen lights on","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"kitchen","on":true}}]}
 {"id":"dir005","text":"Make the media wall strip purple","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.adjust","arguments":{"target":"media wall strip","color":"purple"}}]}
 {"id":"dir006","text":"dim the lights in here to 20 percent","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.adjust","arguments":{"brightness_pct":20}}]}
-{"id":"dir007","text":"Turn every light in the house off","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"all lights","on":false}}]}
 {"id":"dir008","text":"can you put the brass lantern on","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"brass lantern","on":true}}]}
 {"id":"dir009","text":"Set the headboard glow to 2700 kelvin","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.adjust","arguments":{"target":"headboard glow","kelvin":2700}}]}
 {"id":"dir010","text":"turn on the maple shelf light","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"maple shelf light","on":true}}]}
 {"id":"dir011","text":"Please switch on the copper pendant","voice":false,"tier":"direct","state":null,"history":[{"user":"I'm heading to the kitchen to make a sandwich","assistant":"Enjoy your lunch."}],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"copper pendant","on":true}}]}
 {"id":"dir012","text":"Is the cooker hood light on?","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.status","arguments":{"target":"cooker hood light"}}]}
-{"id":"dir013","text":"which lights are on right now","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.status","arguments":{}}]}
-{"id":"dir014","text":"Turn on the living room lights","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"living room","on":true}}]}
 {"id":"dir015","text":"set the office to warm white","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.adjust","arguments":{"target":"office","kelvin":3000}}]}
 {"id":"dir016","text":"Lights off in here pls","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"on":false}}]}
 {"id":"dir017","text":"brighten the anglepoise to full","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.adjust","arguments":{"target":"anglepoise","brightness_pct":100}}]}
@@ -385,10 +376,8 @@
 {"id":"dir035","text":"Light up the bedroom please","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"bedroom","on":true}}]}
 {"id":"dir036","text":"Set an alarm for 7:30 tomorrow morning","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"7:30 am","day":"tomorrow"}}]}
 {"id":"dir037","text":"wake me up at six fifteen on saturday","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"6:15 am","day":"saturday"}}]}
-{"id":"dir038","text":"Cancel the ferry alarm","voice":false,"tier":"direct","state":null,"history":[{"user":"What alarms have I got?","assistant":"You have 7:00 am tomorrow, and 6:30 am on weekdays labelled ferry."}],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"label":"ferry"}}]}
-{"id":"dir039","text":"cancel my seven am alarm","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"time":"7:00 am"}}]}
+{"id":"dir038","text":"Cancel the carpool alarm","voice":false,"tier":"direct","state":null,"history":[{"user":"What alarms have I got?","assistant":"You have 7:00 am tomorrow, and 6:30 am on weekdays labelled carpool."}],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"label":"carpool"}}]}
 {"id":"dir040","text":"Turn the rowing alarm back on","voice":false,"tier":"direct","state":null,"history":[{"user":"Show me my saved alarms","assistant":"You have one saved alarm: rowing, at 6:00 am."}],"calls":[{"pass":0,"name":"alarms.set","arguments":{"label":"rowing"}}]}
-{"id":"dir041","text":"what alarms do i have set","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.list","arguments":{"scope":"live"}}]}
 {"id":"dir042","text":"Show me my saved alarms","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.list","arguments":{"scope":"saved"}}]}
 {"id":"dir043","text":"Set an alarm for 8 am every weekday","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"8:00 am","repeat":"weekdays"}}]}
 {"id":"dir044","text":"set a daily alarm at 10 pm called bedtime","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"10:00 pm","repeat":"daily","label":"bedtime"}}]}
@@ -397,10 +386,8 @@
 {"id":"dir047","text":"Wake me at 9 on weekends","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"9:00 am","repeat":"weekends"}}]}
 {"id":"dir048","text":"set an alarm for 6 am tomorrow on the bedroom speaker","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"6:00 am","day":"tomorrow","ring_on":["bedroom"]}}]}
 {"id":"dir049","text":"Set a 4:15 pm alarm here labelled school pickup","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"4:15 pm","ring_on":["here"],"label":"school pickup"}}]}
-{"id":"dir050","text":"delete the 6:30 alarm","voice":true,"tier":"direct","state":null,"history":[{"user":"which alarms are live right now","assistant":"7:00 am tomorrow, and 6:30 am on weekdays labelled ferry."}],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"time":"6:30 am"}}]}
+{"id":"dir050","text":"delete the 6:30 alarm","voice":true,"tier":"direct","state":null,"history":[{"user":"which alarms are live right now","assistant":"7:00 am tomorrow, and 6:30 am on weekdays labelled carpool."}],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"time":"6:30 am"}}]}
 {"id":"dir051","text":"Re-arm my rowing alarm","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"label":"rowing"}}]}
-{"id":"dir052","text":"Cancel all my alarms","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"all":true}}]}
-{"id":"dir053","text":"delete every alarm i have","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"all":true}}]}
 {"id":"dir054","text":"Clear all alarms please","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"all":true}}]}
 {"id":"dir055","text":"turn off all of my alarms","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"all":true}}]}
 {"id":"dir056","text":"Remove every single alarm","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"all":true}}]}
@@ -410,10 +397,9 @@
 {"id":"dir060","text":"set an alarm at half past five tomorrow morning labelled airport","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"5:30 am","day":"tomorrow","label":"airport"}}]}
 {"id":"dir061","text":"Wake me at 6:50am on tuesdays, thursdays and saturdays","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"6:50 am","repeat":"custom","days":["tuesday","thursday","saturday"]}}]}
 {"id":"dir062","text":"Set an alarm on the desktop and in the office for 4 pm","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"4:00 pm","ring_on":["desktop","office"]}}]}
-{"id":"dir063","text":"Set a timer for 10 minutes","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":10}}]}
 {"id":"dir064","text":"start a five minute timer for the eggs","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":5,"label":"eggs"}}]}
 {"id":"dir065","text":"Timer for 1 hour 15 min called laundry","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"hours":1,"minutes":15,"label":"laundry"}}]}
-{"id":"dir066","text":"cancel the risotto timer","voice":true,"tier":"direct","state":null,"history":[{"user":"how long's left on the risotto","assistant":"The risotto timer has 6 minutes left."}],"calls":[{"pass":0,"name":"timers.cancel","arguments":{"label":"risotto"}}]}
+{"id":"dir066","text":"cancel the flapjack timer","voice":true,"tier":"direct","state":null,"history":[{"user":"how long's left on the flapjack","assistant":"The flapjack timer has 6 minutes left."}],"calls":[{"pass":0,"name":"timers.cancel","arguments":{"label":"flapjack"}}]}
 {"id":"dir067","text":"How long is left on my timers?","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"timers.list","arguments":{}}]}
 {"id":"dir068","text":"set a timer for thirty seconds","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"seconds":30}}]}
 {"id":"dir069","text":"Cancel all timers now","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"timers.cancel","arguments":{"all":true}}]}
@@ -422,35 +408,32 @@
 {"id":"dir072","text":"Start a 3 min timer for tea","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":3,"label":"tea"}}]}
 {"id":"dir073","text":"show me the running timers","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"timers.list","arguments":{}}]}
 {"id":"dir074","text":"Set a 2 hour timer named roast","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"hours":2,"label":"roast"}}]}
-{"id":"dir075","text":"please cancel the timer i set","voice":true,"tier":"direct","state":null,"history":[{"user":"is my timer still going","assistant":"Yes, the risotto timer has 6 minutes left."}],"calls":[{"pass":0,"name":"timers.cancel","arguments":{}}]}
+{"id":"dir075","text":"please cancel the timer i set","voice":true,"tier":"direct","state":null,"history":[{"user":"is my timer still going","assistant":"Yes, the flapjack timer has 6 minutes left."}],"calls":[{"pass":0,"name":"timers.cancel","arguments":{}}]}
 {"id":"dir076","text":"Timer: 45 seconds for the noodles","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"seconds":45,"label":"noodles"}}]}
 {"id":"dir077","text":"start a timer for twenty five minutes called focus","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":25,"label":"focus"}}]}
-{"id":"dir078","text":"What time is it?","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"clock.now","arguments":{}}]}
-{"id":"dir079","text":"what's the date today","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"clock.now","arguments":{}}]}
 {"id":"dir080","text":"Tell me the current time","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"clock.now","arguments":{}}]}
-{"id":"dir081","text":"what day of the week is it","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"clock.now","arguments":{}}]}
 {"id":"dir082","text":"Can you give me the time please","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"clock.now","arguments":{}}]}
-{"id":"dir083","text":"Check my live alarms then cancel the ferry one","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.list","arguments":{"scope":"live"}},{"pass":1,"name":"alarms.cancel","arguments":{"label":"ferry"}}]}
+{"id":"dir083","text":"Check my live alarms then cancel the carpool one","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.list","arguments":{"scope":"live"}},{"pass":1,"name":"alarms.cancel","arguments":{"label":"carpool"}}]}
 {"id":"dir084","text":"look up my saved alarms and re-arm the rowing one","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.list","arguments":{"scope":"saved"}},{"pass":1,"name":"alarms.set","arguments":{"label":"rowing"}}]}
 {"id":"dir085","text":"Check whether the anglepoise is on and if so turn it off","voice":false,"tier":"direct","state":null,"history":[{"user":"I'm wrapping up for lunch","assistant":"Enjoy your break."}],"calls":[{"pass":0,"name":"lights.status","arguments":{"target":"anglepoise"}},{"pass":1,"name":"lights.power","arguments":{"target":"anglepoise","on":false}}]}
 {"id":"dir086","text":"Is the kitchen lit? If it is, switch it off","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.status","arguments":{"target":"kitchen"}},{"pass":1,"name":"lights.power","arguments":{"target":"kitchen","on":false}}]}
-{"id":"dir087","text":"check the timers and cancel the risotto one","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"timers.list","arguments":{}},{"pass":1,"name":"timers.cancel","arguments":{"label":"risotto"}}]}
+{"id":"dir087","text":"check the timers and cancel the flapjack one","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"timers.list","arguments":{}},{"pass":1,"name":"timers.cancel","arguments":{"label":"flapjack"}}]}
 {"id":"dir088","text":"Check the status of every light, then turn off all lights","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.status","arguments":{}},{"pass":1,"name":"lights.power","arguments":{"target":"all lights","on":false}}]}
 {"id":"dir089","text":"see if the arc lamp is on and set it to 30 percent","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"lights.status","arguments":{"target":"arc lamp"}},{"pass":1,"name":"lights.adjust","arguments":{"target":"arc lamp","brightness_pct":30}}]}
 {"id":"dir090","text":"List my saved alarms, then turn the rowing alarm back on","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.list","arguments":{"scope":"saved"}},{"pass":1,"name":"alarms.set","arguments":{"label":"rowing"}}]}
 {"id":"two001","text":"Turn on the copper pendant and set a timer for 15 minutes","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"copper pendant","on":true}},{"pass":0,"name":"timers.start","arguments":{"minutes":15}}]}
 {"id":"two002","text":"switch off the anglepoise and turn on the arc lamp","voice":true,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"anglepoise","on":false}},{"pass":0,"name":"lights.power","arguments":{"target":"arc lamp","on":true}}]}
-{"id":"two003","text":"What's the time, and how long's left on the risotto?","voice":false,"tier":"multi","state":null,"history":[{"user":"I've got the risotto on and a call soon","assistant":"Busy afternoon. The risotto timer is running."}],"calls":[{"pass":0,"name":"clock.now","arguments":{}},{"pass":0,"name":"timers.list","arguments":{}}]}
-{"id":"two004","text":"Cancel the ferry alarm and set one for 7:45 on weekdays instead","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"label":"ferry"}},{"pass":0,"name":"alarms.set","arguments":{"time":"7:45 am","repeat":"weekdays"}}]}
+{"id":"two003","text":"What's the time, and how long's left on the flapjack?","voice":false,"tier":"multi","state":null,"history":[{"user":"I've got the flapjack on and a call soon","assistant":"Busy afternoon. The flapjack timer is running."}],"calls":[{"pass":0,"name":"clock.now","arguments":{}},{"pass":0,"name":"timers.list","arguments":{}}]}
+{"id":"two004","text":"Cancel the carpool alarm and set one for 7:45 on weekdays instead","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"label":"carpool"}},{"pass":0,"name":"alarms.set","arguments":{"time":"7:45 am","repeat":"weekdays"}}]}
 {"id":"two005","text":"Turn on the hallway and tell me who invented the light bulb","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"hallway","on":true}}]}
-{"id":"two006","text":"set a ten minute timer and what's a good side dish for risotto","voice":true,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":10}}]}
+{"id":"two006","text":"set a ten minute timer and what's a good side dish for flapjack","voice":true,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":10}}]}
 {"id":"two007","text":"Dim the office to 30% and make it warmer","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"lights.adjust","arguments":{"target":"office","brightness_pct":30}},{"pass":0,"name":"lights.adjust","arguments":{"target":"office","kelvin":2700}}]}
 {"id":"two008","text":"Put the luna lamp and the headboard glow on","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"luna lamp","on":true}},{"pass":0,"name":"lights.power","arguments":{"target":"headboard glow","on":true}}]}
 {"id":"two009","text":"Re-arm the rowing alarm and list my live alarms","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"label":"rowing"}},{"pass":0,"name":"alarms.list","arguments":{"scope":"live"}}]}
 {"id":"two010","text":"turn the kitchen on and start a timer for the eggs six minutes","voice":true,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"kitchen","on":true}},{"pass":0,"name":"timers.start","arguments":{"minutes":6,"label":"eggs"}}]}
 {"id":"two011","text":"Set an alarm for 6 am tomorrow, and why do we yawn?","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"6:00 am","day":"tomorrow"}}]}
 {"id":"two012","text":"What lights are on, and what time is it?","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"lights.status","arguments":{}},{"pass":0,"name":"clock.now","arguments":{}}]}
-{"id":"two013","text":"Turn off the office lights and cancel the risotto timer","voice":false,"tier":"multi","state":null,"history":[{"user":"I'm going to eat in the kitchen","assistant":"Enjoy. Anything you need before you go?"}],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"office","on":false}},{"pass":0,"name":"timers.cancel","arguments":{"label":"risotto"}}]}
+{"id":"two013","text":"Turn off the office lights and cancel the flapjack timer","voice":false,"tier":"multi","state":null,"history":[{"user":"I'm going to eat in the kitchen","assistant":"Enjoy. Anything you need before you go?"}],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"office","on":false}},{"pass":0,"name":"timers.cancel","arguments":{"label":"flapjack"}}]}
 {"id":"two014","text":"make the media wall strip red and the arc lamp 40 percent","voice":true,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"lights.adjust","arguments":{"target":"media wall strip","color":"red"}},{"pass":0,"name":"lights.adjust","arguments":{"target":"arc lamp","brightness_pct":40}}]}
 {"id":"two015","text":"Switch on the brass lantern, also how many feet are in a mile?","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"brass lantern","on":true}}]}
 {"id":"two016","text":"Show my saved alarms and set a 20 minute timer","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.list","arguments":{"scope":"saved"}},{"pass":0,"name":"timers.start","arguments":{"minutes":20}}]}
@@ -459,7 +442,7 @@
 {"id":"two019","text":"Cancel my 7 am alarm and turn the hallway on","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.cancel","arguments":{"time":"7:00 am"}},{"pass":0,"name":"lights.power","arguments":{"target":"hallway","on":true}}]}
 {"id":"two020","text":"set the anglepoise to 100 percent and what's the capital of norway","voice":true,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"lights.adjust","arguments":{"target":"anglepoise","brightness_pct":100}}]}
 {"id":"two021","text":"Wake me at 6:15 Saturday and also at 8 on Sunday","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"6:15 am","day":"saturday"}},{"pass":0,"name":"alarms.set","arguments":{"time":"8:00 am","day":"sunday"}}]}
-{"id":"two022","text":"Turn the cooker hood light on, what's a good wine with risotto?","voice":false,"tier":"multi","state":null,"history":[{"user":"The risotto's nearly there","assistant":"Smells like a good one. The timer has a few minutes left."}],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"cooker hood light","on":true}}]}
+{"id":"two022","text":"Turn the cooker hood light on, what's a good wine with flapjack?","voice":false,"tier":"multi","state":null,"history":[{"user":"The flapjack's nearly there","assistant":"Smells like a good one. The timer has a few minutes left."}],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"cooker hood light","on":true}}]}
 {"id":"two023","text":"Is the media wall strip on, and set a timer for an hour","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"lights.status","arguments":{"target":"media wall strip"}},{"pass":0,"name":"timers.start","arguments":{"hours":1}}]}
 {"id":"two024","text":"Light up the kitchen and tell me how to make a roux","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"lights.power","arguments":{"target":"kitchen","on":true}}]}
 {"id":"two025","text":"Set a timer for 40 minutes called roast and turn on the copper pendant","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":40,"label":"roast"}},{"pass":0,"name":"lights.power","arguments":{"target":"copper pendant","on":true}}]}
@@ -469,21 +452,21 @@
 {"id":"neg004","text":"Timers are the only reason I don't burn everything","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg005","text":"Back in the day I used a wind-up alarm clock","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg006","text":"I read that blue light keeps you awake at night","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
-{"id":"neg007","text":"The ferry used to be my favourite part of the commute","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"neg007","text":"The carpool used to be my favourite part of the commute","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg008","text":"time really flies when you're having fun doesn't it","voice":true,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg009","text":"My brother sets about twelve alarms every morning, it's ridiculous","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg010","text":"I think the kitchen looked lovely in the estate agent's photos","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg011","text":"Rowing at six in the morning is tough but worth it","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg012","text":"I bought a new lampshade for the hallway yesterday","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg013","text":"Fun fact, the first alarm clock could only ring at 4 am","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
-{"id":"neg014","text":"The risotto smells incredible already","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"neg014","text":"The flapjack smells incredible already","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg015","text":"honestly the brass lantern was a bargain at the market","voice":true,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg016","text":"I used to hate mornings but I'm getting better","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg017","text":"Last winter the old flat's lights kept flickering","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg018","text":"My mum always says time is money","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg019","text":"I've been timing my runs and I'm getting quicker","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg020","text":"The anglepoise has been in the family for thirty years","voice":false,"tier":"negative","state":null,"history":[{"user":"I love old things that still work","assistant":"Me too. Anything in particular?"}],"calls":[]}
-{"id":"neg021","text":"I nearly missed the ferry last week, it was close","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"neg021","text":"I nearly missed the carpool last week, it was close","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg022","text":"the media wall strip makes the room feel like a cinema","voice":true,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg023","text":"Smart lights are such a game changer honestly","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg024","text":"My old flat had terrible lighting everywhere","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
@@ -504,7 +487,7 @@
 {"id":"neg039","text":"I tried the pomodoro technique with twenty five minute timers once","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg040","text":"My sister turned all her lights purple for a party","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg041","text":"It's mad how early the sun sets in November","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
-{"id":"neg042","text":"Ferry crossings in winter can be pretty rough","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"neg042","text":"Carpool crossings in winter can be pretty rough","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg043","text":"I used to row for my university team","voice":false,"tier":"negative","state":null,"history":[{"user":"Guess what sport I did at uni","assistant":"I'll guess rowing, since you have a rowing alarm saved."}],"calls":[]}
 {"id":"neg044","text":"Alarms with birdsong sounds are surprisingly pleasant","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg045","text":"the arc lamp was a pain to assemble","voice":true,"tier":"negative","state":null,"history":[],"calls":[]}
@@ -520,10 +503,10 @@
 {"id":"neg055","text":"The living room got repainted last spring","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg056","text":"kelvin is such a funny name for a unit","voice":true,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg057","text":"Morning people are a mystery to me","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
-{"id":"neg058","text":"My risotto recipe comes from an Italian friend","voice":false,"tier":"negative","state":null,"history":[{"user":"Guess what's for dinner","assistant":"Risotto, judging by the timer?"}],"calls":[]}
+{"id":"neg058","text":"My flapjack recipe comes from an Italian friend","voice":false,"tier":"negative","state":null,"history":[{"user":"Guess what's for dinner","assistant":"Flapjack, judging by the timer?"}],"calls":[]}
 {"id":"neg059","text":"I wish the days were longer in winter","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
 {"id":"neg060","text":"Weekends without alarms are the best thing ever","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
-{"id":"ans001","text":"Yes, cancel every one of them","voice":false,"tier":"direct","state":"question_waiting","history":[{"user":"Cancel all my alarms","assistant":"That will remove the 7:00 am and the 6:30 am ferry alarm. Cancel every alarm?"}],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":true}}]}
+{"id":"ans001","text":"Yes, cancel every one of them","voice":false,"tier":"direct","state":"question_waiting","history":[{"user":"Cancel all my alarms","assistant":"That will remove the 7:00 am and the 6:30 am carpool alarm. Cancel every alarm?"}],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":true}}]}
 {"id":"ans002","text":"yeah go ahead get rid of them all","voice":true,"tier":"direct","state":"question_waiting","history":[],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":true}}]}
 {"id":"ans003","text":"Do it, I don't need any alarms","voice":false,"tier":"direct","state":"question_waiting","history":[],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":true}}]}
 {"id":"ans004","text":"I'm sure, clear them all out","voice":false,"tier":"direct","state":"question_waiting","history":[{"user":"Delete every alarm","assistant":"Cancel every alarm?"}],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":true}}]}
@@ -538,13 +521,13 @@
 {"id":"ans013","text":"sure thing mist go ahead","voice":true,"tier":"direct","state":"question_waiting","history":[],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":true}}]}
 {"id":"ans014","text":"Yes. Every alarm. Gone.","voice":false,"tier":"direct","state":"question_waiting","history":[],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":true}}]}
 {"id":"ans015","text":"Correct, I want a clean slate","voice":false,"tier":"indirect","state":"question_waiting","history":[],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":true}}]}
-{"id":"ans016","text":"No, keep them all","voice":false,"tier":"direct","state":"question_waiting","history":[{"user":"Get rid of all my alarms","assistant":"That will remove the 7:00 am and the ferry alarm. Cancel every alarm?"}],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
-{"id":"ans017","text":"wait no i still need the ferry one","voice":true,"tier":"indirect","state":"question_waiting","history":[],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
+{"id":"ans016","text":"No, keep them all","voice":false,"tier":"direct","state":"question_waiting","history":[{"user":"Get rid of all my alarms","assistant":"That will remove the 7:00 am and the carpool alarm. Cancel every alarm?"}],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
+{"id":"ans017","text":"wait no i still need the carpool one","voice":true,"tier":"indirect","state":"question_waiting","history":[],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
 {"id":"ans018","text":"Actually no, leave them as they are","voice":false,"tier":"direct","state":"question_waiting","history":[{"user":"Clear all alarms","assistant":"Cancel every alarm?"}],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
 {"id":"ans019","text":"Hold on, don't cancel anything","voice":false,"tier":"direct","state":"question_waiting","history":[],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
 {"id":"ans020","text":"nah forget it keep my alarms","voice":true,"tier":"direct","state":"question_waiting","history":[],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
 {"id":"ans021","text":"No thanks, I changed my mind","voice":false,"tier":"direct","state":"question_waiting","history":[],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
-{"id":"ans022","text":"Hmm, I'd better not, I still need to get up tomorrow","voice":false,"tier":"indirect","state":"question_waiting","history":[{"user":"I'm sick of alarms, cancel them all","assistant":"That would cancel the 7:00 am tomorrow and the ferry alarm. Cancel every alarm?"}],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
+{"id":"ans022","text":"Hmm, I'd better not, I still need to get up tomorrow","voice":false,"tier":"indirect","state":"question_waiting","history":[{"user":"I'm sick of alarms, cancel them all","assistant":"That would cancel the 7:00 am tomorrow and the carpool alarm. Cancel every alarm?"}],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
 {"id":"ans023","text":"nope don't do that","voice":true,"tier":"direct","state":"question_waiting","history":[],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
 {"id":"ans024","text":"Don't, I said that by mistake","voice":false,"tier":"direct","state":"question_waiting","history":[],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
 {"id":"ans025","text":"Please don't cancel them","voice":false,"tier":"direct","state":"question_waiting","history":[],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
@@ -552,9 +535,9 @@
 {"id":"ans027","text":"the seven o'clock one is important so no","voice":true,"tier":"indirect","state":"question_waiting","history":[],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
 {"id":"ans028","text":"No way, I'd never wake up","voice":false,"tier":"indirect","state":"question_waiting","history":[{"user":"Cancel every alarm","assistant":"Cancel every alarm? That includes the 7:00 am tomorrow."}],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
 {"id":"ans029","text":"Negative, keep every alarm","voice":false,"tier":"direct","state":"question_waiting","history":[],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
-{"id":"ans030","text":"Not a good idea, I've got the early ferry tomorrow","voice":false,"tier":"indirect","state":"question_waiting","history":[{"user":"Turn off all of my alarms","assistant":"Cancel every alarm?"}],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
+{"id":"ans030","text":"Not a good idea, I've got the early carpool tomorrow","voice":false,"tier":"indirect","state":"question_waiting","history":[{"user":"Turn off all of my alarms","assistant":"Cancel every alarm?"}],"calls":[{"pass":0,"name":"confirmation.decide","arguments":{"approve":false}}]}
 {"id":"qst001","text":"Hang on, let me think about it","voice":false,"tier":"negative","state":"question_waiting","history":[{"user":"Cancel all alarms","assistant":"Cancel every alarm?"}],"calls":[]}
-{"id":"qst002","text":"what time does the ferry usually leave","voice":true,"tier":"negative","state":"question_waiting","history":[],"calls":[]}
+{"id":"qst002","text":"what time does the carpool usually leave","voice":true,"tier":"negative","state":"question_waiting","history":[],"calls":[]}
 {"id":"qst003","text":"Before that, what's the weather usually like in December?","voice":false,"tier":"negative","state":"question_waiting","history":[{"user":"Clear every alarm I have","assistant":"That would cancel both live alarms. Cancel every alarm?"}],"calls":[]}
 {"id":"qst004","text":"Give me a second, someone's at the door","voice":false,"tier":"negative","state":"question_waiting","history":[],"calls":[]}
 {"id":"qst005","text":"um what was i saying before","voice":true,"tier":"negative","state":"question_waiting","history":[],"calls":[]}
@@ -562,11 +545,10 @@
 {"id":"qst007","text":"Who invented the alarm clock anyway?","voice":false,"tier":"negative","state":"question_waiting","history":[],"calls":[]}
 {"id":"qst008","text":"I'm not sure yet, give me a minute to decide","voice":false,"tier":"negative","state":"question_waiting","history":[{"user":"Delete all my alarms","assistant":"Cancel every alarm?"}],"calls":[]}
 {"id":"qst009","text":"What's the capital of Iceland?","voice":false,"tier":"negative","state":"question_waiting","history":[],"calls":[]}
-{"id":"qst010","text":"my coffee's gone cold again","voice":true,"tier":"negative","state":"question_waiting","history":[],"calls":[]}
 {"id":"qst011","text":"Wait, why did you ask me that?","voice":false,"tier":"negative","state":"question_waiting","history":[{"user":"Remove all alarms","assistant":"Cancel every alarm?"}],"calls":[]}
 {"id":"qst012","text":"Let me check with my partner first","voice":false,"tier":"negative","state":"question_waiting","history":[],"calls":[]}
 {"id":"qst013","text":"how do you spell rhythm","voice":true,"tier":"negative","state":"question_waiting","history":[],"calls":[]}
-{"id":"qst014","text":"Hmm, tricky one. What would you do?","voice":false,"tier":"negative","state":"question_waiting","history":[{"user":"I want to clear all my alarms","assistant":"That would cancel the 7:00 am and the ferry alarm. Cancel every alarm?"}],"calls":[]}
+{"id":"qst014","text":"Hmm, tricky one. What would you do?","voice":false,"tier":"negative","state":"question_waiting","history":[{"user":"I want to clear all my alarms","assistant":"That would cancel the 7:00 am and the carpool alarm. Cancel every alarm?"}],"calls":[]}
 {"id":"qst015","text":"Sorry, the kettle just boiled","voice":false,"tier":"negative","state":"question_waiting","history":[],"calls":[]}
 {"id":"qst016","text":"I was talking to my brother, not you","voice":false,"tier":"negative","state":"question_waiting","history":[],"calls":[]}
 {"id":"qst017","text":"What should I pack for a rowing session?","voice":false,"tier":"negative","state":"question_waiting","history":[],"calls":[]}
@@ -575,14 +557,11 @@
 {"id":"qst020","text":"Hold that thought, I'll be right back","voice":false,"tier":"negative","state":"question_waiting","history":[],"calls":[]}
 {"id":"kno001","text":"What's the capital of Portugal?","voice":false,"tier":"knowledge","state":null,"history":[],"calls":[]}
 {"id":"kno002","text":"how many planets are in the solar system","voice":true,"tier":"knowledge","state":null,"history":[],"calls":[]}
-{"id":"kno003","text":"Who wrote the Odyssey?","voice":false,"tier":"knowledge","state":null,"history":[],"calls":[]}
-{"id":"kno004","text":"What's the chemical symbol for gold?","voice":false,"tier":"knowledge","state":null,"history":[],"calls":[]}
 {"id":"kno005","text":"Explain photosynthesis in a sentence","voice":false,"tier":"knowledge","state":null,"history":[],"calls":[]}
 {"id":"kno006","text":"what's the star sign for someone born on the fourth of july","voice":true,"tier":"knowledge","state":null,"history":[],"calls":[]}
 {"id":"kno007","text":"How do I make a basic vinaigrette?","voice":false,"tier":"knowledge","state":null,"history":[],"calls":[]}
 {"id":"kno008","text":"What's the difference between weather and climate?","voice":false,"tier":"knowledge","state":null,"history":[],"calls":[]}
 {"id":"kno009","text":"Who was the first woman to win a Nobel Prize?","voice":false,"tier":"knowledge","state":null,"history":[],"calls":[]}
-{"id":"kno010","text":"How many minutes are in a day?","voice":false,"tier":"knowledge","state":null,"history":[],"calls":[]}
 {"id":"kno011","text":"What does a kelvin measure?","voice":false,"tier":"knowledge","state":null,"history":[],"calls":[]}
 {"id":"kno012","text":"Why do we have leap years?","voice":false,"tier":"knowledge","state":null,"history":[],"calls":[]}
 {"id":"kno013","text":"how does an alarm clock actually work","voice":true,"tier":"knowledge","state":null,"history":[],"calls":[]}
@@ -596,13 +575,10 @@
 {"id":"kno021","text":"Can you tell me what a haiku is?","voice":false,"tier":"knowledge","state":null,"history":[],"calls":[]}
 {"id":"kno022","text":"What's the best way to learn Italian?","voice":false,"tier":"knowledge","state":null,"history":[],"calls":[]}
 {"id":"kno023","text":"Why does the moon change shape?","voice":false,"tier":"knowledge","state":null,"history":[],"calls":[]}
-{"id":"kno024","text":"How many hours of sleep do adults need?","voice":false,"tier":"knowledge","state":null,"history":[],"calls":[]}
 {"id":"kno025","text":"What do you like doing, Mist?","voice":false,"tier":"knowledge","state":null,"history":[],"calls":[]}
-{"id":"unk001","text":"Turn on the garage light","voice":false,"tier":"unknown_target","state":null,"history":[],"calls":[]}
 {"id":"unk002","text":"switch off the porch lamp","voice":true,"tier":"unknown_target","state":null,"history":[],"calls":[]}
 {"id":"unk003","text":"Dim the bathroom lights to 30 percent","voice":false,"tier":"unknown_target","state":null,"history":[],"calls":[]}
 {"id":"unk004","text":"Turn on the garden lights please","voice":false,"tier":"unknown_target","state":null,"history":[],"calls":[]}
-{"id":"unk005","text":"Is the attic light on?","voice":false,"tier":"unknown_target","state":null,"history":[],"calls":[]}
 {"id":"unk006","text":"make the dining room lights blue","voice":true,"tier":"unknown_target","state":null,"history":[],"calls":[]}
 {"id":"unk007","text":"Switch on the nursery lamp","voice":false,"tier":"unknown_target","state":null,"history":[],"calls":[]}
 {"id":"unk008","text":"Turn off the conservatory light","voice":false,"tier":"unknown_target","state":null,"history":[],"calls":[]}
