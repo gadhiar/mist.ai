@@ -867,8 +867,9 @@ class TestHeldCallsJoin:
         assert [call["tool"] for call in resent["calls"]] == ["music.stop", "lights.power"]
         assert resent["summary"] == "stop the music, then turn off the bedroom lights"
         assert rig.host.turn_context(SESSION) == (
-            "MIST asked: stop the music, then turn off the bedroom lights. "
-            f"Waiting for the user's yes or no ({CONFIRM_TOOL})."
+            "MIST asked: stop the music, then turn off the bedroom lights. The user's next words"
+            " answer it: record their yes or no with confirmation.decide. Calling the waiting tool"
+            " again does not answer it; it only asks again."
         )
 
         approved = await rig.host.call(SESSION, "turn-2", "yes", _decide(True), call_index=1)
@@ -1208,8 +1209,9 @@ class TestTurnContext:
 
         assert context == (
             "Alarm 'wake' is ringing.\n"
-            "MIST asked: turn off the bedroom lights. Waiting for the user's yes or no "
-            "(confirmation.decide)."
+            "MIST asked: turn off the bedroom lights. The user's next words answer it: record"
+            " their yes or no with confirmation.decide. Calling the waiting tool again does not"
+            " answer it; it only asks again."
         )
 
     @pytest.mark.asyncio

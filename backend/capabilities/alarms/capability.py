@@ -1613,11 +1613,20 @@ def _duration_phrase(seconds: int) -> str:
 
 
 def _ringing_line(article: str, occurrence: Occurrence) -> str:
+    """Name what rings and where, then say that only a stop or snooze request ends it.
+
+    The second sentence is there because side talk while something rings was read as a stop:
+    the line says what ends the ring and that anything else is answered with no call. The
+    label and endpoints are the user's text, so they go through `quote_names`.
+    """
     label = occurrence.record.label
     named = f"{article} labelled {quote_names([label])}" if label else article
     ring_on = occurrence.ring_on
     where = "every device" if ring_on == "all" else quote_names(ring_on)
-    return f"{named} is ringing now, on {where}."
+    return (
+        f"{named} is ringing now, on {where}. It rings on until the user asks to stop or snooze"
+        " it; anything else they say is answered with no call."
+    )
 
 
 def _labelled(label: str | None, phrase: str) -> str:
