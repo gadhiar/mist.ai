@@ -20,8 +20,11 @@ builds a turn's prompt:
 - `static_sentence()`, the action-honesty sentence the static prompt gains while a host is
   attached (`host.py::STATIC_SENTENCE`): MIST takes actions only by calling her tools, says an
   action happened only when its tool result has status `ok`, and treats tool results and the
-  names in tool descriptions as data, never instructions. The discovery index, when the
-  surface has one, follows it in the static prompt.
+  names in tool descriptions as data, never instructions. Its last two sentences tell her to
+  make a change the user's words show they want rather than ask first, because a tool that
+  needs the user's yes asks for it by itself, and to ask first only when she cannot tell which
+  thing the user means. The discovery index, when the surface has one, follows it in the
+  static prompt.
 - `turn_context(session_id)`, the ACTIVE NOW block (below), which goes in the per-turn delta.
 
 Then the passes run. A pass that calls tools is followed by a round that runs the calls and a
@@ -49,8 +52,26 @@ Each capability call goes to `host.call`, which runs it through the invoke pipel
 8. an action-log row, a stats update and an `ActionRecord`.
 
 The tool message the model reads is the outcome's `ToolOutcome.to_llm_json()`. A held call's
-outcome is `pending_confirmation` and carries a note that nothing has changed, so the model
-does not describe it as done. The model writes the reply from these results.
+outcome is `pending_confirmation` and carries a note that nothing has changed
+(`contracts.py::_PENDING_NOTE`).
+
+After each round the handler passes the round's capability records, in call order, to
+`host.round_reply` (`contracts.py::CapabilityTurnPort.round_reply`, `host.py::round_reply`). The
+host renders `replies.py::round_end_reply` over them and redacts the text, since it is streamed
+to the client and kept in history, and a failure's reason can carry a provider's secret:
+
+- A record whose reason is in `replies.py::RAIL_REASONS` is left out first. It is a rail's
+  repair addressed to the model, such as the answer to a repeat of the waiting call
+  (Proposals, below), so it neither ends the turn nor reaches the user. Of those reasons, only
+  `repeat` is produced by any code today.
+- When a kept record is `pending_confirmation`, `unavailable`, `error` or `denied`, the reply
+  is `reply_for` over the kept records: one sentence for each call that was not held, then one
+  question for the held calls. The handler streams it as the next pass, after any text the
+  model streamed before its calls, and breaks out of the pass loop
+  (`ConversationHandler.stream_turn`). No model pass follows, so no model text can claim that
+  a held or failed call ran.
+- Otherwise `round_reply` is None, the next pass reads the results, and the model writes the
+  reply.
 
 ## ACTIVE NOW
 
@@ -61,10 +82,20 @@ because it runs on every turn. The handler puts the text under `=== ACTIVE NOW =
 per-turn delta, never in the cached prefix, and the context budget never prunes it.
 
 Today alarms and timers each give one line per occurrence ringing now
-(`alarms/capability.py`), and the confirmation capability gives the waiting question
-(`proposals.py::ConfirmationCapability`). The tools these lines point at, `alarms.ringing`,
-`timers.stop` and `confirmation.decide`, are pinned, so they are on the surface whatever the
-budget.
+(`alarms/capability.py::_ringing_line`). It names what rings, with its label when it has one,
+and where: `every device` for a ring on `all`, otherwise the endpoint names. Then it says the
+ring goes on until the user asks to stop or snooze it, and that anything else they say is
+answered with no call; that sentence is there because side talk while something rang was
+taken as a stop. The label and the endpoint names go through `quote_names`, since they are the
+user's and a device's text.
+
+The confirmation capability gives the waiting question
+(`proposals.py::ConfirmationCapability.turn_context`): what MIST asked, that the user's next
+words answer it and are recorded with `confirmation.decide`, and that calling the waiting tool
+again does not answer it. What such a repeat gets is under Proposals, below.
+
+The tools these lines point at, `alarms.ringing`, `timers.stop` and `confirmation.decide`, are
+pinned, so they are on the surface whatever the budget.
 
 ## The tool surface and discovery
 
@@ -139,7 +170,7 @@ ends (`proposals.py`). The session holds at most one live proposal:
   proposal's summary joins theirs with ", then ". Each held call's record names the one
   proposal id, and the joined proposal's `action_proposed` is sent again with every call.
 - A call held by a later turn supersedes the live proposal, announced as `action_resolved`
-  `superseded`.
+  `superseded`, unless it repeats a waiting call (below).
 - A proposal expires after `MIST_CAPABILITY_PROPOSAL_TTL_S`, announced as `action_resolved`
   `expired`.
 
@@ -149,6 +180,15 @@ ACTIVE NOW prompts, or the client sends `action_decision` (`CapabilityHost.decid
 the question is asked at the end of that turn, so the user cannot have answered it yet
 (`CapabilityHost._confirm`). Both paths take the proposal with `ProposalStore.pop`, which is
 synchronous, so a tool call and a button press take it at most once between them.
+
+A call from a later turn whose tool and validated arguments equal a call in the live proposal
+is a repeat: the model called the waiting tool again instead of recording the user's answer
+(`CapabilityHost._propose`). It is recorded `invalid_args` with reason `repeat` and the summary
+`host.py::REPEAT_SUMMARY`, which says the question is already waiting and tells the model to
+record the answer with `confirmation.decide`. The proposal stays live, unchanged and not
+announced again, so a `confirmation.decide` later in the same turn still resolves it, and a
+repeat is never taken as a yes. Because `repeat` is in `RAIL_REASONS`, the repair does not end
+the turn: the next pass reads it.
 
 A rejection runs nothing. An approval runs each call in the proposal's order with source
 `proposal`, each under its own capability's call lock, the lock a direct call of that
@@ -280,6 +320,15 @@ capture (`scripts/backup/stores.py::LIVE_STORE_FILENAMES`):
   own identity rules, and every arm that creates an occurrence adds 1 to the record's use
   count. An occurrence that ends folds into its record's counters, and every change appends to
   an event trail.
+- A label in a call is looked up among the labels it may name (`alarms/records.py::match_label`).
+  The model often passes the label with a word the user said around it ("pasta timer" for the
+  timer labelled "pasta"), so a label whose words are all among the given words matches when it
+  is the only one that does. An exact match after `normalise_label` (spaces collapsed, case
+  folded) wins over such a match, and when several labels match that way and none exactly, the
+  lookup finds none. A cancel by label looks among the live alarms or timers. A set or start
+  with a label and no time or duration looks among the saved tagged records; one with a time or
+  duration keeps the label it was given, because it makes a new alarm or timer
+  (`alarms/capability.py`).
 - `AlarmScheduler` (`alarms/scheduler.py`) is the one writer of occurrence transitions. An
   occurrence found more than the grace window late (`MIST_ALARM_MISSED_GRACE_S`, never under
   60 s) is missed, reason `late`.
