@@ -1,0 +1,38 @@
+# /opt/venv-finetune: the LoRA trainer for Gemma 4 E4B and llama.cpp's LoRA converter, one venv.
+# Pins unverified until H7 step 1: the worker that wrote them had no network, so no pin here was
+# resolved, installed or run when it was written. H7 step 1 builds the image and runs `smoke`; a
+# pin that step changes comes back as a fix commit to this file.
+#
+# The release that added Gemma 4 support to each, from memory and unverified:
+#   transformers 5.5.0 added the `gemma4` model (Gemma4ForConditionalGeneration); 4.57.6, the
+#     worker image's and llama.cpp's converter pin, has no `gemma4` module. 5.19.0 is pinned
+#     because the voice images already resolve it with torch 2.8.0 and accelerate 1.8.1
+#     (requirements-omnivoice.txt), and it declares huggingface-hub>=1.31.0,<3.0 and
+#     safetensors>=0.8.0 (tests/unit/voice_data/test_dockerfiles.py UPSTREAM_BOUNDS).
+#   peft: LoRA on plain nn.Linear projections needs no model-specific support; 0.18 is the first
+#     line that names transformers 5 compatibility. The trainer names its targets itself and
+#     leaves the vision and audio towers out, so no tower layer type has to be supported.
+#   bitsandbytes: 4-bit (NF4) loading is model-agnostic; 0.49.1 supports torch 2.8 on CUDA 12.8.
+#   accelerate: needed by transformers for device_map and quantized loading; no model support.
+# llama.cpp's converter chain at b11151 (requirements-convert_lora_to_gguf.txt) asks for
+# torch==2.11.0 (CPU), numpy~=2.2.6, transformers==4.57.6, gguf, sentencepiece and protobuf. The
+# LoRA converter reads the adapter's safetensors with torch, the base's config.json, and writes
+# with gguf-py (installed from the b11151 tree with --no-deps); it builds no vocabulary, so the
+# training stack below serves it, and the build runs `convert_lora_to_gguf.py --help` to show it
+# imports. numpy is held at 2.2.6 to meet the converter's ~=2.2.6.
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.8.0  # license: BSD-3-Clause
+transformers==5.19.0  # license: Apache-2.0
+tokenizers==0.23.2  # license: Apache-2.0
+safetensors==0.8.0  # license: Apache-2.0
+huggingface-hub==1.31.0  # license: Apache-2.0
+accelerate==1.8.1  # license: Apache-2.0
+peft==0.18.1  # license: Apache-2.0
+bitsandbytes==0.49.1  # license: MIT
+numpy==2.2.6  # license: BSD-3-Clause
+jinja2==3.1.6  # license: BSD-3-Clause
+pyyaml==6.0.2  # license: MIT
+tqdm==4.67.1  # license: MPL-2.0 AND MIT
+requests==2.32.4  # license: Apache-2.0
+sentencepiece==0.2.1  # license: Apache-2.0
+protobuf==4.25.8  # license: BSD-3-Clause

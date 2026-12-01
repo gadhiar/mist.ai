@@ -1,0 +1,627 @@
+"""The LoRA trainer's logic, without the trainer stack.
+
+The worker image has transformers 4.57.6 with no `gemma4` module and no peft, trl, datasets or
+accelerate, so these tests drive the parts that need none of them: argument parsing, the example
+loader, rendering over a fake tokenizer (the loss mask and the positions whose logits are
+computed), the `--max-seq` refusal, the `check` arithmetic, the bf16 or 4-bit choice, the LoRA
+target names and the converter's command line. Whether the pinned stack loads and trains E4B is
+H7 step 1's `smoke`.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from scripts.model_bench.finetune import train_lora as tl
+
+REPO = Path(__file__).resolve().parents[3]
+BOS = 2
+
+
+class FakeTokenizer:
+    """A character tokenizer with one special token and a small chat template.
+
+    `<bos>` is one token (id 2); every other character is its code point. The template writes
+    the tools, then each message as `<role>content` plus its tool calls and `<end>`, and the
+    generation prompt is `<assistant>`, so a prompt render is a prefix of the render with the
+    assistant's message appended, as a well-formed chat template is.
+    """
+
+    bos_token_id = BOS
+    chat_template = "fake"
+
+    def __init__(self, *, write_bos: bool = True, generation_prompt: str = "<assistant>") -> None:
+        self.write_bos = write_bos
+        self.generation_prompt = generation_prompt
+        self.calls: list[dict] = []
+
+    def apply_chat_template(
+        self,
+        messages: list[dict],
+        *,
+        tools: list[dict] | None = None,
+        add_generation_prompt: bool = False,
+        tokenize: bool = False,
+        **kwargs: object,
+    ) -> str:
+        assert tokenize is False
+        self.calls.append(
+            {"messages": messages, "tools": tools, "generation": add_generation_prompt, **kwargs}
+        )
+        out = "<bos>" if self.write_bos else ""
+        if tools:
+            out += "[" + ",".join(t["function"]["name"] for t in tools) + "]"
+        if kwargs.get("enable_thinking") is False:
+            out += "{no-thinking}"
+        for message in messages:
+            out += f"<{message['role']}>{message.get('content') or ''}"
+            for call in message.get("tool_calls") or []:
+                function = call["function"]
+                args = function["arguments"]
+                assert isinstance(args, dict), "the template is given argument objects"
+                out += f"call:{function['name']}{json.dumps(args, sort_keys=True)}"
+            out += "<end>"
+        if add_generation_prompt:
+            out += self.generation_prompt
+        return out
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+        assert add_special_tokens is False
+        ids: list[int] = []
+        rest = text
+        while rest:
+            if rest.startswith("<bos>"):
+                ids.append(BOS)
+                rest = rest[len("<bos>") :]
+            else:
+                ids.append(ord(rest[0]))
+                rest = rest[1:]
+        return ids
+
+
+TOOLS = [{"type": "function", "function": {"name": "stop_alarm", "parameters": {}}}]
+
+
+def example_object(**overrides: object) -> dict:
+    obj: dict = {
+        "id": "p001/0",
+        "voice": True,
+        "request": {
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "stop it"},
+            ],
+            "tools": TOOLS,
+            "temperature": 0.7,
+            "max_tokens": 512,
+            "top_p": 0.95,
+            "extra_body": {
+                "chat_template_kwargs": {"enable_thinking": False},
+                "reasoning_budget_tokens": 0,
+            },
+        },
+        "target": {"content": "", "tool_calls": [{"name": "stop_alarm", "arguments": {}}]},
+        "prompt_tokens": 0,
+    }
+    obj.update(overrides)
+    return obj
+
+
+def write_jsonl(path: Path, objects: list[object]) -> Path:
+    path.write_text("".join(json.dumps(o) + "\n" for o in objects), encoding="utf-8")
+    return path
+
+
+def one_example(**overrides: object) -> tl.Example:
+    return tl.example_from_object(example_object(**overrides), line=1)
+
+
+# --- argument parsing -----------------------------------------------------------------------
+
+
+def test_parser_reads_each_command_as_interfaces_gives_it() -> None:
+    parser = tl.build_parser()
+    check = parser.parse_args(["check", "--base", "/b", "--data", "/d.jsonl"])
+    assert (check.command, check.base, check.data) == ("check", Path("/b"), Path("/d.jsonl"))
+    smoke = parser.parse_args(["smoke", "--base", "/b", "--tokens", "6144"])
+    assert (smoke.command, smoke.base, smoke.tokens) == ("smoke", Path("/b"), 6144)
+    train = parser.parse_args(
+        [
+            "train",
+            *("--base", "/b", "--data", "/d.jsonl", "--out", "/o"),
+            *("--max-hours", "4", "--max-seq", "6144"),
+        ]
+    )
+    assert (train.command, train.out, train.max_hours, train.max_seq) == (
+        "train",
+        Path("/o"),
+        4.0,
+        6144,
+    )
+    convert = parser.parse_args(["convert", "--adapter", "/a", "--base", "/b", "--out", "/x.gguf"])
+    assert (convert.command, convert.adapter, convert.base, convert.out) == (
+        "convert",
+        Path("/a"),
+        Path("/b"),
+        Path("/x.gguf"),
+    )
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["check", "--base", "/b"],
+        ["smoke", "--base", "/b"],
+        ["smoke", "--base", "/b", "--tokens", "1"],
+        ["train", "--base", "/b", "--data", "/d", "--out", "/o", "--max-hours", "4"],
+        ["train", "--base", "/b", "--data", "/d", "--out", "/o", "--max-seq", "6144"],
+        [
+            *("train", "--base", "/b", "--data", "/d", "--out", "/o"),
+            *("--max-hours", "0", "--max-seq", "6144"),
+        ],
+        [
+            *("train", "--base", "/b", "--data", "/d", "--out", "/o"),
+            *("--max-hours", "4", "--max-seq", "0"),
+        ],
+        ["convert", "--adapter", "/a", "--base", "/b"],
+    ],
+)
+def test_parser_refuses_a_missing_or_non_positive_argument(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as raised:
+        tl.build_parser().parse_args(argv)
+    assert raised.value.code == 2
+
+
+# --- the example loader ---------------------------------------------------------------------
+
+
+def test_loader_reads_the_example_format(tmp_path: Path) -> None:
+    second = example_object(
+        id="p002/1",
+        voice=False,
+        target={
+            "content": "",
+            "tool_calls": [{"name": "set_light", "arguments": {"name": "lamp", "on": True}}],
+        },
+        prompt_tokens=77,
+    )
+    path = write_jsonl(tmp_path / "e.jsonl", [example_object(), second])
+    examples = tl.load_examples(path)
+    assert [e.id for e in examples] == ["p001/0", "p002/1"]
+    assert [e.voice for e in examples] == [True, False]
+    assert examples[1].prompt_tokens == 77
+    assert examples[1].target_tool_calls == (
+        tl.ToolCall(name="set_light", arguments={"name": "lamp", "on": True}),
+    )
+    assert examples[0].tools == TOOLS
+    assert examples[0].template_kwargs == {"enable_thinking": False}
+
+
+def test_loader_skips_blank_lines(tmp_path: Path) -> None:
+    path = tmp_path / "e.jsonl"
+    path.write_text("\n" + json.dumps(example_object()) + "\n\n", encoding="utf-8")
+    assert len(tl.load_examples(path)) == 1
+
+
+def test_loader_accepts_a_request_without_tools_or_template_kwargs(tmp_path: Path) -> None:
+    obj = example_object()
+    del obj["request"]["tools"]
+    del obj["request"]["extra_body"]
+    obj["target"] = {"content": "Sure.", "tool_calls": []}
+    [example] = tl.load_examples(write_jsonl(tmp_path / "e.jsonl", [obj]))
+    assert example.tools is None
+    assert example.template_kwargs == {}
+    assert example.target_content == "Sure."
+
+
+def _broken(key_path: tuple[str, ...], value: object) -> dict:
+    obj = example_object()
+    holder = obj
+    for key in key_path[:-1]:
+        holder = holder[key]
+    if value is KeyError:
+        del holder[key_path[-1]]
+    else:
+        holder[key_path[-1]] = value
+    return obj
+
+
+@pytest.mark.parametrize(
+    ("key_path", "value"),
+    [
+        (("id",), KeyError),
+        (("id",), 7),
+        (("voice",), "yes"),
+        (("request",), KeyError),
+        (("request", "messages"), KeyError),
+        (("request", "messages"), "hi"),
+        (("request", "tools"), {"a": 1}),
+        (("request", "extra_body"), []),
+        (("request", "extra_body", "chat_template_kwargs"), "x"),
+        (("target",), KeyError),
+        (("target", "content"), None),
+        (("target", "tool_calls"), KeyError),
+        (("target", "tool_calls"), [{"name": "x"}]),
+        (("target", "tool_calls"), [{"name": "x", "arguments": "{}"}]),
+        (("prompt_tokens",), KeyError),
+        (("prompt_tokens",), "12"),
+        (("prompt_tokens",), True),
+        (("prompt_tokens",), -1),
+    ],
+)
+def test_loader_refuses_a_malformed_line_naming_its_line(
+    tmp_path: Path, key_path: tuple[str, ...], value: object
+) -> None:
+    path = write_jsonl(tmp_path / "e.jsonl", [example_object(id="ok/0"), _broken(key_path, value)])
+    with pytest.raises(tl.ExampleError, match=r"line 2"):
+        tl.load_examples(path)
+
+
+def test_loader_refuses_invalid_json_a_duplicate_id_and_an_empty_file(tmp_path: Path) -> None:
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text("{not json\n", encoding="utf-8")
+    with pytest.raises(tl.ExampleError, match=r"line 1"):
+        tl.load_examples(bad)
+    dup = write_jsonl(tmp_path / "dup.jsonl", [example_object(), example_object()])
+    with pytest.raises(tl.ExampleError, match=r"line 2.*p001/0"):
+        tl.load_examples(dup)
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("\n", encoding="utf-8")
+    with pytest.raises(tl.ExampleError, match="no examples"):
+        tl.load_examples(empty)
+
+
+# --- rendering, the loss mask and the target positions --------------------------------------
+
+
+def test_prompt_render_passes_the_requests_tools_and_template_kwargs() -> None:
+    tokenizer = FakeTokenizer()
+    ids = tl.prompt_ids(tokenizer, one_example())
+    [call] = tokenizer.calls
+    assert call["tools"] == TOOLS
+    assert call["generation"] is True
+    assert call["enable_thinking"] is False
+    text = "<bos>[stop_alarm]{no-thinking}<system>sys<end><user>stop it<end><assistant>"
+    assert ids == tokenizer.encode(text, add_special_tokens=False)
+    assert ids[0] == BOS and ids.count(BOS) == 1
+
+
+def test_prompt_render_adds_one_bos_when_the_template_writes_none() -> None:
+    with_bos = tl.prompt_ids(FakeTokenizer(write_bos=True), one_example())
+    without = tl.prompt_ids(FakeTokenizer(write_bos=False), one_example())
+    assert with_bos == without
+    assert without[0] == BOS and without.count(BOS) == 1
+
+
+def test_history_tool_call_arguments_reach_the_template_as_objects() -> None:
+    obj = example_object()
+    obj["request"]["messages"] += [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "list_alarms", "arguments": '{"state": "ringing"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "[]"},
+    ]
+    tokenizer = FakeTokenizer()
+    tl.prompt_ids(tokenizer, tl.example_from_object(obj, line=1))
+    sent = tokenizer.calls[0]["messages"][2]["tool_calls"][0]["function"]["arguments"]
+    assert sent == {"state": "ringing"}
+    # The loaded request is left as the server received it.
+    assert obj["request"]["messages"][2]["tool_calls"][0]["function"]["arguments"] == (
+        '{"state": "ringing"}'
+    )
+
+
+def test_render_marks_only_the_targets_tokens() -> None:
+    tokenizer = FakeTokenizer()
+    example = one_example()
+    rendered = tl.render_example(tokenizer, example)
+    prompt = tl.prompt_ids(FakeTokenizer(), example)
+    target = tokenizer.encode("<assistant>call:stop_alarm{}<end>", add_special_tokens=False)
+    target = target[len("<assistant>") :]
+    assert rendered.input_ids[: len(prompt)] == tuple(prompt)
+    assert rendered.input_ids[len(prompt) :] == tuple(target)
+    assert rendered.prompt_len == len(prompt)
+    assert rendered.loss_mask == (0,) * len(prompt) + (1,) * len(target)
+    assert rendered.length == len(prompt) + len(target)
+    # The appended message is the target, as an assistant turn with argument objects.
+    final = tokenizer.calls[-1]
+    assert final["generation"] is False
+    assert final["messages"][-1] == {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"type": "function", "function": {"name": "stop_alarm", "arguments": {}}}],
+    }
+
+
+def test_render_of_a_reply_without_calls_has_no_tool_calls_key() -> None:
+    tokenizer = FakeTokenizer()
+    rendered = tl.render_example(
+        tokenizer, one_example(target={"content": "Hi.", "tool_calls": []})
+    )
+    assert tokenizer.calls[-1]["messages"][-1] == {"role": "assistant", "content": "Hi."}
+    target = rendered.input_ids[rendered.prompt_len :]
+    assert target == tuple(ord(c) for c in "Hi.<end>")
+
+
+def test_render_refuses_a_target_not_rendered_after_its_prompt() -> None:
+    # A generation prompt the full render does not repeat (a thinking channel opened only for
+    # generation, say) would train on a prompt the server never sent.
+    tokenizer = FakeTokenizer(generation_prompt="<assistant><think>")
+    with pytest.raises(tl.RenderError, match="p001/0"):
+        tl.render_example(tokenizer, one_example())
+
+
+def test_render_refuses_a_target_with_no_tokens() -> None:
+    # A template that drops the final assistant message renders the prompt twice.
+    class Same(FakeTokenizer):
+        def apply_chat_template(self, messages: list[dict], **kwargs: object) -> str:
+            if not kwargs.get("add_generation_prompt"):
+                messages = messages[:-1]
+                kwargs["add_generation_prompt"] = True
+            return super().apply_chat_template(messages, **kwargs)
+
+    with pytest.raises(tl.RenderError, match="no target tokens"):
+        tl.render_example(Same(), one_example())
+
+
+def test_target_positions_are_the_positions_that_predict_each_target_token() -> None:
+    ids = (2, 10, 11, 12, 20, 21, 22)
+    mask = (0, 0, 0, 0, 1, 1, 1)
+    positions, labels = tl.target_positions(ids, mask)
+    assert positions == [3, 4, 5]
+    assert labels == [20, 21, 22]
+
+
+def test_target_positions_refuse_a_mask_on_the_first_token_or_of_the_wrong_length() -> None:
+    with pytest.raises(ValueError, match="first"):
+        tl.target_positions((1, 2), (1, 1))
+    with pytest.raises(ValueError, match="length"):
+        tl.target_positions((1, 2, 3), (0, 1))
+
+
+def test_target_positions_over_a_rendered_example_select_exactly_the_target() -> None:
+    rendered = tl.render_example(FakeTokenizer(), one_example())
+    positions, labels = tl.target_positions(rendered.input_ids, rendered.loss_mask)
+    assert positions == list(range(rendered.prompt_len - 1, rendered.length - 1))
+    assert labels == list(rendered.input_ids[rendered.prompt_len :])
+
+
+# --- the --max-seq refusal ------------------------------------------------------------------
+
+
+def test_max_seq_refuses_only_examples_longer_than_it() -> None:
+    rendered = [tl.Rendered(id=f"e{n}", input_ids=(1,) * n, prompt_len=1) for n in (5, 10, 7, 8)]
+    kept, refused = tl.select_by_length(rendered, max_seq=7)
+    assert [r.id for r in kept] == ["e5", "e7"]
+    assert [r.id for r in refused] == ["e10", "e8"]
+
+
+def test_train_prints_the_refused_count_and_stops_when_nothing_is_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(tl, "load_tokenizer", lambda base: FakeTokenizer())
+    data = write_jsonl(tmp_path / "e.jsonl", [example_object()])
+    code = tl.main(
+        [
+            *("train", "--base", str(tmp_path), "--data", str(data), "--out", str(tmp_path / "o")),
+            *("--max-hours", "1", "--max-seq", "8"),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "train: 0 kept, 1 refused longer than --max-seq 8" in out
+    assert not (tmp_path / "o").exists()
+
+
+def test_train_stops_on_a_render_error_before_loading_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        tl, "load_tokenizer", lambda base: FakeTokenizer(generation_prompt="<assistant><t>")
+    )
+    data = write_jsonl(tmp_path / "e.jsonl", [example_object()])
+    code = tl.main(
+        [
+            *("train", "--base", str(tmp_path), "--data", str(data), "--out", str(tmp_path / "o")),
+            *("--max-hours", "1", "--max-seq", "6144"),
+        ]
+    )
+    assert code == 1
+    assert "train: FAIL" in capsys.readouterr().out
+
+
+# --- check ----------------------------------------------------------------------------------
+
+
+def test_check_counts_rendered_and_mismatched_prompts() -> None:
+    tokenizer = FakeTokenizer()
+    right = len(tl.prompt_ids(tokenizer, one_example()))
+    examples = [
+        one_example(id="a/0", prompt_tokens=right),
+        one_example(id="b/0", prompt_tokens=right + 1),
+        one_example(id="c/0", prompt_tokens=right),
+        one_example(id="d/0", prompt_tokens=right - 3),
+    ]
+    result = tl.check_examples(tokenizer, examples)
+    assert result.rendered == 4
+    assert result.mismatched == (("b/0", right, right + 1), ("d/0", right, right - 3))
+
+
+def test_check_command_prints_the_summary_and_exits_on_a_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(tl, "load_tokenizer", lambda base: FakeTokenizer())
+    right = len(tl.prompt_ids(FakeTokenizer(), one_example()))
+    good = write_jsonl(
+        tmp_path / "good.jsonl",
+        [
+            example_object(id="a/0", prompt_tokens=right),
+            example_object(id="b/0", prompt_tokens=right),
+        ],
+    )
+    assert tl.main(["check", "--base", str(tmp_path), "--data", str(good)]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == "check: 2 rendered, 0 mismatched"
+    bad = write_jsonl(
+        tmp_path / "bad.jsonl",
+        [example_object(id="a/0", prompt_tokens=right), example_object(id="b/0", prompt_tokens=5)],
+    )
+    assert tl.main(["check", "--base", str(tmp_path), "--data", str(bad)]) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert out[-1] == "check: 2 rendered, 1 mismatched"
+    assert f"check: b/0 rendered {right}, server 5" in out
+
+
+def test_check_command_exits_1_on_a_malformed_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(tl, "load_tokenizer", lambda base: FakeTokenizer())
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text("[]\n", encoding="utf-8")
+    assert tl.main(["check", "--base", str(tmp_path), "--data", str(bad)]) == 1
+    assert "check: FAIL" in capsys.readouterr().out
+
+
+# --- the load mode and the LoRA targets -----------------------------------------------------
+
+GIB = 1024**3
+
+
+def test_load_mode_is_bf16_only_when_weights_and_reserve_fit_free_memory() -> None:
+    reserve = tl.TRAIN_RESERVE_BYTES
+    assert tl.choose_load_mode(weight_bytes=8 * GIB, free_bytes=8 * GIB + reserve) == "bf16"
+    assert tl.choose_load_mode(weight_bytes=8 * GIB, free_bytes=8 * GIB + reserve - 1) == "4-bit"
+    # E4B's bf16 safetensors on the 12 GB card: 4-bit.
+    assert tl.choose_load_mode(weight_bytes=15 * GIB, free_bytes=11 * GIB) == "4-bit"
+
+
+def test_weight_bytes_sums_the_safetensors_files(tmp_path: Path) -> None:
+    (tmp_path / "model-00001-of-00002.safetensors").write_bytes(b"a" * 10)
+    (tmp_path / "model-00002-of-00002.safetensors").write_bytes(b"b" * 5)
+    (tmp_path / "tokenizer.json").write_bytes(b"c" * 100)
+    assert tl.weight_bytes(tmp_path) == 15
+
+
+def test_weight_bytes_refuses_a_directory_without_safetensors(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="safetensors"):
+        tl.weight_bytes(tmp_path)
+
+
+def test_architecture_comes_from_the_config(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text(
+        json.dumps({"architectures": ["Gemma4ForConditionalGeneration"]}), encoding="utf-8"
+    )
+    assert tl.architecture(tmp_path) == "Gemma4ForConditionalGeneration"
+    (tmp_path / "config.json").write_text(json.dumps({}), encoding="utf-8")
+    with pytest.raises(ValueError, match="architectures"):
+        tl.architecture(tmp_path)
+
+
+def test_lora_targets_the_language_models_projections_only() -> None:
+    names = [
+        "model.language_model.layers.0.self_attn.q_proj",
+        "model.language_model.layers.0.self_attn.k_proj",
+        "model.language_model.layers.0.self_attn.v_proj",
+        "model.language_model.layers.0.self_attn.o_proj",
+        "model.language_model.layers.0.mlp.gate_proj",
+        "model.language_model.layers.0.mlp.up_proj",
+        "model.language_model.layers.0.mlp.down_proj",
+        "model.language_model.layers.0.per_layer_input_gate",
+        "model.vision_tower.encoder.layers.0.self_attn.q_proj",
+        "model.audio_tower.conformer.0.attention.attn.q_proj",
+        "model.embed_vision.embedding_projection",
+        "model.multi_modal_projector.down_proj",
+        "lm_head",
+    ]
+    assert tl.lora_target_modules(names) == names[:7]
+
+
+def test_lora_targets_refuse_a_model_with_none() -> None:
+    with pytest.raises(ValueError, match="no LoRA target"):
+        tl.lora_target_modules(["lm_head", "model.vision_tower.q_proj"])
+
+
+# --- convert --------------------------------------------------------------------------------
+
+
+def test_converter_command_line_is_llama_cpps_lora_converter() -> None:
+    command = tl.convert_command(
+        Path("/finetune/adapter"), Path("/finetune/base"), Path("/f/a.gguf")
+    )
+    assert command == [
+        sys.executable,
+        "/opt/llama.cpp/convert_lora_to_gguf.py",
+        "--base",
+        "/finetune/base",
+        "--outfile",
+        "/f/a.gguf",
+        "--outtype",
+        "f16",
+        "/finetune/adapter",
+    ]
+
+
+def test_convert_runs_the_converter_and_returns_its_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    (adapter / "adapter_config.json").write_text("{}", encoding="utf-8")
+    seen: list[list[str]] = []
+
+    def fake_run(command: list[str], check: bool) -> subprocess.CompletedProcess[bytes]:
+        assert check is False
+        seen.append(command)
+        return subprocess.CompletedProcess(command, 3)
+
+    monkeypatch.setattr(tl.subprocess, "run", fake_run)
+    argv = ["convert", "--adapter", str(adapter), "--base", "/b", "--out", str(tmp_path / "x.gguf")]
+    assert tl.main(argv) == 3
+    assert seen == [tl.convert_command(adapter, Path("/b"), tmp_path / "x.gguf")]
+
+
+def test_convert_refuses_a_directory_without_an_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(tl.subprocess, "run", lambda *a, **k: pytest.fail("converter ran"))
+    argv = ["convert", "--adapter", str(tmp_path), "--base", "/b", "--out", str(tmp_path / "x")]
+    assert tl.main(argv) == 1
+    assert "convert: FAIL" in capsys.readouterr().out
+
+
+# --- the import contract ----------------------------------------------------------------------
+
+
+def test_module_imports_without_the_trainer_stack() -> None:
+    # The worker image has no peft, trl, datasets or accelerate; the module imports them inside
+    # the functions that train, so importing it pulls in none of them, nor torch or transformers.
+    code = (
+        "import sys, scripts.model_bench.finetune.train_lora; "
+        "heavy = {'torch', 'transformers', 'peft', 'trl', 'datasets', 'accelerate', "
+        "'bitsandbytes'} & set(sys.modules); print(sorted(heavy))"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "[]"
+
+
+def test_llama_cpp_commit_is_the_b11151_tags_commit() -> None:
+    commit = tl.LLAMA_CPP_COMMIT
+    converter = tl.CONVERTER
+    assert commit == "bd4f514db14d87fded667787a7a963bfbaa98e89"
+    assert converter == Path("/opt/llama.cpp/convert_lora_to_gguf.py")
