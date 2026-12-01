@@ -1915,6 +1915,229 @@ class TestTimers:
         assert rig.timers.active() is False
 
 
+# -- Labels said with a word more -------------------------------------------------------------
+
+SEED_AT = datetime(2026, 11, 26, 13, 55, tzinfo=UTC)
+"""The capability harness's seed time, ten minutes before its turn (Thursday 14:05 UTC)."""
+
+
+async def _seed_like_the_harness(rig: Rig, *, timer_rings: bool = False) -> None:
+    """Seed the world the capability harness's `seed_world` builds, then reach its turn time.
+
+    Live: a 7:00 am alarm tomorrow, a 6:30 am weekday alarm labelled work, and a pasta timer
+    with 6 minutes left, or ringing at the turn with `timer_rings`. Saved: the gym alarm, set
+    and then cancelled.
+    """
+    await _call(rig.alarms, "alarms.set", {"time": "7:00 am", "day": "tomorrow"}, clock=rig.clock)
+    await _call(
+        rig.alarms,
+        "alarms.set",
+        {"time": "6:30 am", "repeat": "weekdays", "label": "work"},
+        clock=rig.clock,
+    )
+    await _call(
+        rig.alarms,
+        "alarms.set",
+        {"time": "6:00 am", "day": "tomorrow", "label": "gym"},
+        clock=rig.clock,
+    )
+    await _call(rig.alarms, "alarms.cancel", {"label": "gym"}, clock=rig.clock)
+    minutes = 10 if timer_rings else 16
+    await _call(rig.timers, "timers.start", {"minutes": minutes, "label": "pasta"}, clock=rig.clock)
+    await rig.clock.advance(600)
+    if timer_rings:
+        [pasta] = [o for o in await rig.live() if o.record.kind == "timer"]
+        await rig.ring(pasta.occurrence_id)
+
+
+@pytest_asyncio.fixture()
+async def seeded(tmp_path) -> Rig:
+    built = _rig(tmp_path / "capabilities.db", start=SEED_AT)
+    await built.alarms.start()
+    await built.timers.start()
+    await _seed_like_the_harness(built)
+    return built
+
+
+async def _labels(rig: Rig, kind: str) -> list[str | None]:
+    return [o.record.label for o in await rig.live() if o.record.kind == kind]
+
+
+class TestLabelMatch:
+    @pytest.mark.parametrize("timer_rings", [False, True])
+    @pytest.mark.asyncio
+    async def test_cancelling_pasta_timer_in_the_harness_world_cancels_pasta(
+        self, tmp_path, timer_rings
+    ):
+        rig = _rig(tmp_path / "capabilities.db", start=SEED_AT)
+        await rig.alarms.start()
+        await rig.timers.start()
+        await _seed_like_the_harness(rig, timer_rings=timer_rings)
+
+        outcome = await _call(
+            rig.timers, "timers.cancel", {"label": "pasta timer"}, clock=rig.clock
+        )
+
+        assert (outcome.status, outcome.summary) == ("ok", "Timer cancelled.")
+        assert await _labels(rig, "timer") == []
+        assert await _labels(rig, "alarm") == ["work", None]
+
+    @pytest.mark.asyncio
+    async def test_cancelling_work_alarm_in_the_harness_world_cancels_work(self, seeded):
+        outcome = await _call(
+            seeded.alarms, "alarms.cancel", {"label": "Work  alarm"}, clock=seeded.clock
+        )
+
+        assert outcome.status == "ok"
+        assert outcome.summary.startswith("Alarm for 6:30 AM")
+        assert await _labels(seeded, "alarm") == [None]
+        assert await _labels(seeded, "timer") == ["pasta"]
+
+    @pytest.mark.parametrize(
+        ("owner", "tool", "label", "summary"),
+        [
+            ("timers", "timers.cancel", "eggs timer", "No timer is called eggs timer."),
+            ("alarms", "alarms.cancel", "nap alarm", "No alarm is called nap alarm."),
+            # The saved gym alarm is not live, so a cancel does not find it.
+            ("alarms", "alarms.cancel", "gym alarm", "No alarm is called gym alarm."),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_cancel_matching_no_live_label_keeps_todays_text(
+        self, seeded, owner, tool, label, summary
+    ):
+        outcome = await _call(getattr(seeded, owner), tool, {"label": label}, clock=seeded.clock)
+
+        assert (outcome.status, outcome.summary) == ("invalid_args", summary)
+        assert len(await seeded.live()) == 3
+
+    @pytest.mark.asyncio
+    async def test_a_cancel_matching_two_labels_cancels_nothing(self, seeded):
+        await _call(
+            seeded.timers, "timers.start", {"minutes": 5, "label": "egg"}, clock=seeded.clock
+        )
+
+        outcome = await _call(
+            seeded.timers, "timers.cancel", {"label": "pasta egg timer"}, clock=seeded.clock
+        )
+
+        assert (outcome.status, outcome.summary) == (
+            "invalid_args",
+            "No timer is called pasta egg timer.",
+        )
+        assert sorted(await _labels(seeded, "timer")) == ["egg", "pasta"]
+
+    @pytest.mark.asyncio
+    async def test_an_exact_live_label_wins_over_a_partial_one(self, seeded):
+        await _call(
+            seeded.timers,
+            "timers.start",
+            {"minutes": 5, "label": "pasta timer"},
+            clock=seeded.clock,
+        )
+
+        outcome = await _call(
+            seeded.timers, "timers.cancel", {"label": "Pasta Timer"}, clock=seeded.clock
+        )
+
+        assert outcome.status == "ok"
+        assert await _labels(seeded, "timer") == ["pasta"]
+
+    @pytest.mark.asyncio
+    async def test_rearming_pasta_timer_by_label_alone_rearms_pasta(self, rig):
+        await _call(rig.timers, "timers.start", {"minutes": 4, "label": "pasta"}, clock=rig.clock)
+        [first] = await rig.live()
+        await _call(rig.timers, "timers.cancel", clock=rig.clock)
+
+        outcome = await _call(rig.timers, "timers.start", {"label": "pasta timer"}, clock=rig.clock)
+
+        assert (outcome.status, outcome.summary) == ("ok", "Timer set for 4 minutes.")
+        [second] = await rig.live()
+        assert second.record.record_id == first.record.record_id
+        assert [r.label for r in await rig.records.saved()] == ["pasta"]
+
+    @pytest.mark.asyncio
+    async def test_starting_pasta_timer_with_a_duration_makes_its_own_record(self, rig):
+        await _call(rig.timers, "timers.start", {"minutes": 4, "label": "pasta"}, clock=rig.clock)
+        await _call(rig.timers, "timers.cancel", clock=rig.clock)
+
+        outcome = await _call(
+            rig.timers, "timers.start", {"minutes": 10, "label": "pasta timer"}, clock=rig.clock
+        )
+
+        assert (outcome.status, outcome.summary) == ("ok", "Timer set for 10 minutes.")
+        [occurrence] = await rig.live()
+        assert occurrence.record.label == "pasta timer"
+        assert occurrence.record.duration_s == 600
+        assert sorted(r.label for r in await rig.records.saved()) == ["pasta", "pasta timer"]
+
+    @pytest.mark.asyncio
+    async def test_rearming_work_alarm_by_label_alone_rearms_work(self, rig):
+        await _call(rig.alarms, "alarms.set", {"time": "6am", "label": "work"}, clock=rig.clock)
+        [first] = await rig.live()
+        await _call(rig.alarms, "alarms.cancel", {"alarm_id": first.occurrence_id}, clock=rig.clock)
+
+        outcome = await _call(rig.alarms, "alarms.set", {"label": "work alarm"}, clock=rig.clock)
+
+        assert (outcome.status, outcome.summary) == ("ok", "Alarm set for 6:00 AM tomorrow.")
+        [second] = await rig.live()
+        assert second.record.record_id == first.record.record_id
+        assert [r.label for r in await rig.records.saved()] == ["work"]
+
+    @pytest.mark.asyncio
+    async def test_setting_work_alarm_with_a_time_makes_its_own_record(self, rig):
+        await _call(rig.alarms, "alarms.set", {"time": "6am", "label": "work"}, clock=rig.clock)
+
+        outcome = await _call(
+            rig.alarms, "alarms.set", {"time": "8am", "label": "work alarm"}, clock=rig.clock
+        )
+
+        assert (outcome.status, outcome.summary) == ("ok", "Alarm set for 8:00 AM today.")
+        assert sorted(o.record.label for o in await rig.live()) == ["work", "work alarm"]
+        assert len(await rig.records.saved()) == 2
+
+    @pytest.mark.asyncio
+    async def test_an_exact_saved_label_wins_over_a_partial_one(self, rig):
+        for minutes, label in ((4, "pasta"), (9, "pasta timer")):
+            await _call(
+                rig.timers, "timers.start", {"minutes": minutes, "label": label}, clock=rig.clock
+            )
+        await _call(rig.timers, "timers.cancel", {"all": True}, clock=rig.clock)
+
+        outcome = await _call(rig.timers, "timers.start", {"label": "pasta timer"}, clock=rig.clock)
+
+        assert (outcome.status, outcome.summary) == ("ok", "Timer set for 9 minutes.")
+
+    @pytest.mark.parametrize(
+        ("owner", "tool", "label", "summary"),
+        [
+            ("timers", "timers.start", "eggs timer", "There is no saved timer called eggs timer."),
+            # A saved timer's label does not re-arm an alarm.
+            ("alarms", "alarms.set", "pasta alarm", "There is no saved alarm called pasta alarm."),
+            (
+                "timers",
+                "timers.start",
+                "pasta egg timer",
+                "There is no saved timer called pasta egg timer.",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_rearm_matching_no_saved_label_keeps_todays_text(
+        self, rig, owner, tool, label, summary
+    ):
+        for timer_label in ("pasta", "egg"):
+            await _call(
+                rig.timers, "timers.start", {"minutes": 4, "label": timer_label}, clock=rig.clock
+            )
+        await _call(rig.timers, "timers.cancel", {"all": True}, clock=rig.clock)
+
+        outcome = await _call(getattr(rig, owner), tool, {"label": label}, clock=rig.clock)
+
+        assert (outcome.status, outcome.summary) == ("invalid_args", summary)
+        assert await rig.live() == []
+
+
 # -- Clock -------------------------------------------------------------------------------------
 
 
