@@ -154,6 +154,17 @@ NO_LIVE_PROPOSAL_REPLY = "There is no live proposal to decide."
 REJECTED_REPLY = "Okay, I won't do that."
 """The reply to a rejected proposal; none of its calls ran."""
 
+REPEAT_SUMMARY = (
+    "Not asked again: this question is already waiting for the user's yes or no."
+    " Record their answer with confirmation.decide."
+)
+"""The repair a later turn gets for calling again a call that is waiting for a yes or no.
+
+The model re-called the waiting tool instead of recording the user's answer; asking again
+would supersede the question the user was answering, so the outcome points it at
+`confirmation.decide` instead (`_propose`).
+"""
+
 _STATUSES: tuple[OutcomeStatus, ...] = (
     "ok",
     "invalid_args",
@@ -1098,10 +1109,12 @@ class CapabilityHost(CapabilityTurnPort):
             The record. A call that needs confirmation is held, and its outcome is
             `pending_confirmation` unless `stop` has closed the proposal store (`_propose`).
             A held call whose `ctx.turn_id` owns the session's live proposal joins that
-            proposal; any other held call starts a proposal of its own, superseding the live
-            one if there is one. The record's `turn_ms` counts from this call. A context that
-            names no endpoint is given its session's, or the host's turn endpoint when the
-            session has none.
+            proposal. A held call from another turn that repeats a call of the live proposal,
+            the same tool with equal validated arguments, is answered `invalid_args` with
+            reason `repeat` and leaves the proposal live; any other held call starts a proposal
+            of its own, superseding the live one if there is one. The record's `turn_ms`
+            counts from this call. A context that names no endpoint is given its session's, or
+            the host's turn endpoint when the session has none.
         """
         received = time.monotonic()
         if ctx.endpoint is None:
@@ -1354,52 +1367,89 @@ class CapabilityHost(CapabilityTurnPort):
         slots: list[ActionRecord | None],
         received: float,
     ) -> None:
-        """Put a turn's held calls in its proposal and fill their pending records.
+        """Put a turn's held calls in its proposal, or repair a repeat, and fill their records.
 
         `call` and `invoke` hand over one call at a time, so a turn's held calls arrive one
         `_propose` at a time, and with two owners in whichever order scheduling gives. A call
         from the turn that owns the live proposal joins it at its `call_index` place: the
         proposal keeps its id, so every held call's record names that one id, and the joined
-        proposal's `action_proposed` is buffered again, carrying every call. A call from any
-        other turn supersedes the live proposal. `_supersede_live` and `put` run with no await
-        between them, so the read of the live proposal and its successor stay atomic on the
-        loop.
+        proposal's `action_proposed` is buffered again, carrying every call.
 
-        Once `stop` has closed the store, `put` refuses: each held call is then recorded with
-        the outcome `_outcome_for_error` gives that refusal, and no `action_proposed` is
-        buffered.
+        A call from any other turn whose tool and validated arguments (`model_dump()`) equal a
+        call in the live proposal is a repeat: the model called the waiting tool again instead
+        of recording the user's answer. It is recorded `invalid_args` with `REPEAT_SUMMARY` and
+        reason `repeat`, and the proposal stays live, unchanged and not announced again, so a
+        `confirmation.decide` later in that turn still resolves it. A repeat is never taken as
+        a yes. Any other call from another turn supersedes the live proposal and starts its
+        own; a repeat after that, in the same turn, then joins the new proposal. The read of the
+        live proposal, `_supersede_live` and `put` run with no await between them, so the
+        repeat check, the live proposal and its successor stay atomic on the loop.
+
+        Once `stop` has closed the store, nothing is live and `put` refuses: each held call is
+        then recorded with the outcome `_outcome_for_error` gives that refusal, and no
+        `action_proposed` is buffered.
         """
         turn_id = waiting[0][2].turn_id
-        self._supersede_live(session_id, turn_id)
-        try:
-            proposal = self._proposals.put(
-                session_id,
-                turn_id,
-                [
-                    ProposedCall(
-                        capability=ready.capability.name,
-                        tool=ready.spec.name,
-                        args=ready.args,
-                        summary=ready.summary,
-                        risk=ready.spec.risk,
-                        call_index=ctx.call_index,
-                    )
-                    for _, ready, ctx in waiting
-                ],
+        live = self._proposals.live(session_id)
+
+        def repeats(ready: _Ready) -> bool:
+            if live is None or live.turn_id == turn_id:
+                return False
+            dumped = ready.args.model_dump()
+            return any(
+                call.tool == ready.spec.name and call.args.model_dump() == dumped
+                for call in live.calls
             )
-        except CapabilityInvocationError as exc:
-            logger.warning("Capability calls could not be proposed: %s", _describe(exc))
-            for index, ready, ctx in waiting:
-                outcome = _outcome_for_error(ready.spec.name, exc)
-                slots[index] = await self._finish(ready, ctx, outcome, 0, received)
-            return
-        self._buffer(session_id, _proposed_payload(proposal))
+
+        fresh: list[tuple[int, _Ready, InvocationContext]] = []
+        outcomes: list[tuple[int, _Ready, InvocationContext, ToolOutcome]] = []
         for index, ready, ctx in waiting:
-            outcome = ToolOutcome(
-                status="pending_confirmation",
-                summary=ready.summary,
-                proposal_id=proposal.proposal_id,
-            )
+            if repeats(ready):
+                repair = ToolOutcome(status="invalid_args", summary=REPEAT_SUMMARY, reason="repeat")
+                outcomes.append((index, ready, ctx, repair))
+            else:
+                fresh.append((index, ready, ctx))
+        if fresh:
+            self._supersede_live(session_id, turn_id)
+            try:
+                proposal = self._proposals.put(
+                    session_id,
+                    turn_id,
+                    [
+                        ProposedCall(
+                            capability=ready.capability.name,
+                            tool=ready.spec.name,
+                            args=ready.args,
+                            summary=ready.summary,
+                            risk=ready.spec.risk,
+                            call_index=ctx.call_index,
+                        )
+                        for _, ready, ctx in fresh
+                    ],
+                )
+            except CapabilityInvocationError as exc:
+                logger.warning("Capability calls could not be proposed: %s", _describe(exc))
+                outcomes += [
+                    (index, ready, ctx, _outcome_for_error(ready.spec.name, exc))
+                    for index, ready, ctx in fresh
+                ]
+            else:
+                self._buffer(session_id, _proposed_payload(proposal))
+                outcomes += [
+                    (
+                        index,
+                        ready,
+                        ctx,
+                        ToolOutcome(
+                            status="pending_confirmation",
+                            summary=ready.summary,
+                            proposal_id=proposal.proposal_id,
+                        ),
+                    )
+                    for index, ready, ctx in fresh
+                ]
+        # Recorded in slot order, the order `_run_calls` was handed the calls.
+        for index, ready, ctx, outcome in sorted(outcomes, key=lambda item: item[0]):
             slots[index] = await self._finish(ready, ctx, outcome, 0, received)
 
     async def _resolve(

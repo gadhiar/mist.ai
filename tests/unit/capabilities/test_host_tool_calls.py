@@ -16,6 +16,7 @@ import pytest
 import pytest_asyncio
 from pydantic import BaseModel, ConfigDict, Field
 
+from backend.capabilities import host as host_module
 from backend.capabilities.action_log import ActionLog, ActionLogEntry
 from backend.capabilities.catalog import (
     DISCOVERY_HEADER,
@@ -957,6 +958,158 @@ class TestHeldCallsJoin:
         )
         assert rig.host.stats()["proposals"]["expired"] == 1
         assert rig.host.turn_context(SESSION) is None
+
+
+# -- A repeat of the waiting call ----------------------------------------------------------------
+
+REPEAT_TEXT = (
+    "Not asked again: this question is already waiting for the user's yes or no. "
+    "Record their answer with confirmation.decide."
+)
+
+
+def _assert_repaired(result: ToolCallResult) -> None:
+    """The call was answered with the repeat repair: nothing held, proposed or resolved."""
+    content = _content(result)
+    assert content == {"status": "invalid_args", "summary": REPEAT_TEXT, "reason": "repeat"}
+    (record,) = result.records
+    assert (record.outcome.status, record.outcome.reason) == ("invalid_args", "repeat")
+    assert record.outcome.proposal_id is None
+    assert _of_type(result, "action_proposed") == []
+    assert _of_type(result, "action_resolved") == []
+
+
+class TestRepeatOfTheWaitingCall:
+    def test_the_repair_text_is_the_specified_one(self):
+        assert host_module.REPEAT_SUMMARY == REPEAT_TEXT
+
+    @pytest.mark.asyncio
+    async def test_a_repeat_from_a_later_turn_keeps_the_proposal_live(self):
+        rig = _rig(_lights())
+        proposal_id = await _propose_power(rig)
+        rig.host.drain_events(SESSION)
+
+        repeat = await rig.host.call(SESSION, "turn-2", "cancel it", _power("c2"), call_index=0)
+
+        _assert_repaired(repeat)
+        assert rig.caps["lights"].invocations == []
+        assert rig.host.stats()["proposals"]["superseded"] == 0
+        assert rig.sink.of_type("action_resolved") == []
+        assert "turn off the bedroom lights" in (rig.host.turn_context(SESSION) or "")
+        rows = await _rows(rig.db)
+        assert rows[-1] == ("c2", "lights.power", "lights", "model", "invalid_args")
+
+        declined = await rig.host.call(SESSION, "turn-3", "no", _decide(False), call_index=0)
+        (resolved,) = _of_type(declined, "action_resolved")
+        assert (resolved["proposal_id"], resolved["decision"]) == (proposal_id, "rejected")
+
+    @pytest.mark.asyncio
+    async def test_a_decide_after_the_repair_in_the_same_turn_runs_the_proposal(self):
+        rig = _rig(_lights())
+        proposal_id = await _propose_power(rig)
+
+        repeat = await rig.host.call(SESSION, "turn-2", "yes", _power("c2"), call_index=0)
+        approved = await rig.host.call(SESSION, "turn-2", "yes", _decide(True), call_index=1)
+
+        _assert_repaired(repeat)
+        assert _content(approved)["status"] == "ok"
+        ((tool, args, ctx),) = rig.caps["lights"].invocations
+        assert (tool, args, ctx.source) == (
+            "lights.power",
+            TargetArgs(target="bedroom"),
+            "proposal",
+        )
+        (resolved,) = _of_type(approved, "action_resolved")
+        assert (resolved["proposal_id"], resolved["decision"]) == (proposal_id, "approved")
+
+    @pytest.mark.asyncio
+    async def test_a_repeat_of_one_call_of_a_joined_proposal_keeps_every_call(self):
+        rig = _rig(_lights(), _held_music())
+        power, _stop_result = await _hold_both(rig)
+
+        repeat = await rig.host.call(SESSION, "turn-2", "x", _power("c2"), call_index=0)
+
+        _assert_repaired(repeat)
+        approved = await rig.host.call(SESSION, "turn-2", "yes", _decide(True), call_index=1)
+        assert [r.tool for r in approved.records] == ["music.stop", "lights.power"]
+        (resolved,) = _of_type(approved, "action_resolved")
+        assert resolved["proposal_id"] == _content(power)["proposal_id"]
+
+    @pytest.mark.asyncio
+    async def test_the_same_tool_with_other_arguments_supersedes(self):
+        rig = _rig(_lights())
+        first = await _propose_power(rig)
+
+        other = _call("lights.power", "c2", target="kitchen")
+        result = await rig.host.call(SESSION, "turn-2", "x", other, call_index=0)
+
+        content = _content(result)
+        assert content["status"] == "pending_confirmation"
+        assert [(e["type"], e["proposal_id"]) for e in result.events] == [
+            ("action_resolved", first),
+            ("action_proposed", content["proposal_id"]),
+        ]
+        assert result.events[0]["decision"] == "superseded"
+        assert rig.host.stats()["proposals"]["superseded"] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_same_turn_repeat_joins_the_proposal_as_before(self):
+        rig = _rig(_lights())
+        proposal_id = await _propose_power(rig)
+
+        again = await rig.host.call(SESSION, "turn-1", "x", _power("c2"), call_index=1)
+
+        content = _content(again)
+        assert (content["status"], content["proposal_id"]) == ("pending_confirmation", proposal_id)
+        (resent,) = _of_type(again, "action_proposed")
+        assert [call["tool"] for call in resent["calls"]] == ["lights.power", "lights.power"]
+        assert rig.host.stats()["proposals"]["superseded"] == 0
+
+    @pytest.mark.asyncio
+    async def test_a_repeat_of_an_expired_proposal_asks_again(self):
+        rig = _rig(_lights())
+        first = await _propose_power(rig)
+        await rig.clock.advance(HostSettings().proposal_ttl_s + 1)
+
+        again = await rig.host.call(SESSION, "turn-2", "x", _power("c2"), call_index=0)
+
+        content = _content(again)
+        assert content["status"] == "pending_confirmation"
+        assert content["proposal_id"] != first
+
+    @pytest.mark.asyncio
+    async def test_a_repeat_then_a_new_call_in_one_turn_leaves_only_the_new_call_waiting(self):
+        # Each call reaches `_propose` on its own, so the repeat is repaired against the live
+        # proposal, and the new call then supersedes that proposal with one of its own.
+        rig = _rig(_lights(), _held_music())
+        first = await _propose_power(rig)
+
+        repeat = await rig.host.call(SESSION, "turn-2", "x", _power("c2"), call_index=0)
+        stop = await rig.host.call(SESSION, "turn-2", "x", _stop("c3"), call_index=1)
+
+        _assert_repaired(repeat)
+        assert _content(stop)["status"] == "pending_confirmation"
+        (resolved,) = _of_type(stop, "action_resolved")
+        assert (resolved["proposal_id"], resolved["decision"]) == (first, "superseded")
+        (proposed,) = _of_type(stop, "action_proposed")
+        assert [call["tool"] for call in proposed["calls"]] == ["music.stop"]
+
+    @pytest.mark.asyncio
+    async def test_a_new_call_then_a_repeat_in_one_turn_asks_about_both(self):
+        # The new call supersedes first, so the live proposal is then this turn's own and the
+        # repeat joins it as any same-turn held call does.
+        rig = _rig(_lights(), _held_music())
+        first = await _propose_power(rig)
+
+        stop = await rig.host.call(SESSION, "turn-2", "x", _stop("c3"), call_index=0)
+        power = await rig.host.call(SESSION, "turn-2", "x", _power("c2"), call_index=1)
+
+        second = _content(stop)["proposal_id"]
+        assert second != first
+        assert _content(power)["status"] == "pending_confirmation"
+        assert _content(power)["proposal_id"] == second
+        (resent,) = _of_type(power, "action_proposed")
+        assert [call["tool"] for call in resent["calls"]] == ["music.stop", "lights.power"]
 
 
 class TestConfirmLocks:
