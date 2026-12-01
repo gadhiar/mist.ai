@@ -1,0 +1,39 @@
+# MIST.AI interactive model: the opt-in overlay that loads a LoRA adapter on mist-llm.
+#
+# Off unless daily.env sets LLM_LORA_FILE: only then does `instance.py` add
+#   -f <root>/release/<tag>/deploy/daily/compose.lora.yml
+# after compose.yml (and before the device overlay) to every compose call, so `up`, `switch`
+# and `gaming-mode off` all start mist-llm with the adapter. Unset, compose.yml alone runs and
+# mist-llm is today's server.
+#
+# llama-server's --lora has no environment variable, and compose replaces a `command` list from
+# an overlay rather than merging it, so this repeats compose.yml's mist-llm command and appends
+# the adapter. LLM_LORA_FILE names a file under MODELS_DIR, which compose.yml mounts read-only
+# at /models, as LLM_MODEL_FILE does.
+#
+# Contract: deploy/daily/README.md, LoRA adapter; pinned by tests/unit/deploy/test_llm_lora.py,
+# which fails when this command and compose.yml's drift apart.
+
+services:
+  mist-llm:
+    command:
+      - "--no-kv-unified"
+      - "--no-webui"
+      - "--reasoning-format"
+      - "deepseek"
+      - "--temp"
+      - "1.0"
+      - "--top-p"
+      - "0.95"
+      - "--top-k"
+      - "64"
+      - "--min-p"
+      - "0.0"
+      - "--repeat-penalty"
+      - "1.0"
+      - "--seed"
+      - "3407"
+      - "--cache-ram"
+      - "${LLM_CACHE_RAM_MIB:-2048}"
+      - "--lora"
+      - "/models/${LLM_LORA_FILE:?set LLM_LORA_FILE in daily.env}"

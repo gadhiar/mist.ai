@@ -86,6 +86,7 @@ before anything starts.
 | `LLM_MODEL_FILE` | compose: the model llama-server loads | no | as `docker-compose.yml` |
 | `LLM_CTX_SIZE` | compose: llama-server context size | no | `32768` |
 | `LLM_CACHE_RAM_MIB` | compose: llama-server prompt-cache cap | no | `2048` |
+| `LLM_LORA_FILE` | the instance CLI, which adds `compose.lora.yml` when it is set; that overlay: the LoRA adapter under `MODELS_DIR` llama-server loads (see LoRA adapter) | no | none, no adapter |
 | `MODEL` | the backend through `env_file` | no | code default |
 | `MIST_LLM_SHARE_NETWORK` | compose: external network `mist-llm` joins | no | `mist-llm-share` |
 | `MIST_ALLOWED_ORIGINS` | compose: browser origins the backend admits | no | the three Tauri origins |
@@ -212,7 +213,7 @@ and refuse with exit 2 before anything starts:
 | Command | What it does |
 |---|---|
 | `switch TAG [--skip-backup]` | Refuses a tag with no `release/<tag>/`, a tag with no `mist-backend:<tag>` image, and a `rehearsal-` tag on the instance named `daily`. When `MIST_BACKUP_HOST_PATH` is set and `mist-backend` is running, it runs `backup-now` on the current release first, and stops with that exit code if the backup fails. It then stops and removes the extraction containers, found by their project and service labels with plain `docker`, so the target release need not define them, keeping each one's last log lines in `logs/extraction-last-<service>.log`. Then it rewrites only the `MIST_RELEASE_TAG=` line of `daily.env`, copies every `*.py` file of `release/<tag>/scripts/daily/` into `bin/`, and runs `up`. |
-| `up [--wait-minutes N]` | Waits up to N minutes (default 10) for `docker info`, creates the share network if it is missing, and starts `mist-neo4j`, `mist-llm` and `mist-backend` in one call, leaving `mist-llm` out while `ops/gpu-yielded` exists. Only when `ops/backups-armed` exists does it start `mist-backup`, in a second call, so a failure there (exit 1) leaves the first three running. Then it runs `extraction apply`; one that does not converge is reported and exits 1 with the chat services left running, and a release that records no `extraction_image_id` gets a note instead, with exit 0. Last, it names every container of the project whose compose config-file label is not the release's compose file, and exits 1. |
+| `up [--wait-minutes N]` | Waits up to N minutes (default 10) for `docker info`, creates the share network if it is missing, and starts `mist-neo4j`, `mist-llm` and `mist-backend` in one call, leaving `mist-llm` out while `ops/gpu-yielded` exists. Only when `ops/backups-armed` exists does it start `mist-backup`, in a second call, so a failure there (exit 1) leaves the first three running. Then it runs `extraction apply`; one that does not converge is reported and exits 1 with the chat services left running, and a release that records no `extraction_image_id` gets a note instead, with exit 0. Last, it names every container of the project whose compose config-file label is not one of the release's file sets (see Room devices, up, status and rollback), and exits 1. With `LLM_LORA_FILE` set it refuses a release that has no `compose.lora.yml` before any Docker call (see LoRA adapter). |
 | `down` | `docker compose ... --profile backup --profile extraction stop`. It stops every container and removes nothing: no command of this CLI runs `down -v`, `rm -v` or `volume rm`. Every command passes `volume_safety.py`, which `instance.py` loads from beside itself, before it runs; the guard refuses `-v`, `--volumes`, `prune`, `down` and every `volume` subcommand but `inspect` and `create`, and the CLI exits 1 naming the command. |
 | `status` | Prints the running backend's image tag, its image ID with `match` or `MISMATCH` against the release record, and its `org.opencontainers.image.revision` label; each container from another compose file (then exit 1), and it exits 1 too when the project's containers cannot be listed, since then that check could not run; the `gaming-mode status` line; the `extraction status` line, or `extraction: none in release <tag>` for a release without night extraction; `/health`'s status and each check's status and reason; and `/usage/turns-per-day?days=7`'s counts and how many of those days had a real turn. |
 | `gaming-mode on [--by manual\|watcher]` | Yields the GPU to a game: see Gaming mode below. |
@@ -836,6 +837,44 @@ logs through the `json-file` driver with `max-size` 20m and `max-file` 5.
 
 ---
 
+## LoRA adapter
+
+`mist-llm` can serve a LoRA adapter over its model through `deploy/daily/compose.lora.yml`, an
+overlay that is off unless `daily.env` sets `LLM_LORA_FILE`. `compose.yml` itself names no
+adapter, so with the variable unset `mist-llm` is the same server as before.
+
+llama-server takes the adapter only as the `--lora` argument, with no environment variable, and
+compose replaces an overlay's `command` list instead of merging it. The overlay therefore repeats
+`compose.yml`'s `mist-llm` command and appends `--lora /models/<LLM_LORA_FILE>`; a test fails when
+the two commands drift apart.
+
+With `LLM_LORA_FILE` set and the release carrying `compose.lora.yml`, every compose call
+`instance.py` makes adds `-f <root>/release/<tag>/deploy/daily/compose.lora.yml` after
+`compose.yml` and before the device overlay, so `up`, `switch` and `gaming-mode off` all start
+`mist-llm` with the adapter. `up` and `switch` refuse, naming the variable and the tag, a release
+that has no `compose.lora.yml` while the variable is set; `down`, `status` and `gaming-mode off`
+still run on such a release, without the overlay.
+
+To turn it on:
+
+1. Copy the adapter's GGUF file into `MODELS_DIR`, beside the model.
+2. Add `LLM_LORA_FILE=<the adapter's path under MODELS_DIR>` to `daily.env`.
+3. Run `python <root>/bin/instance.py up --root <root>`, which recreates `mist-llm` with the
+   adapter. A `switch` from a `bin/instance.py` older than the overlay starts the new release
+   without it, since `switch` runs `up` in the copy that invoked it; run `up` once more after it.
+4. Check it: `docker inspect -f '{{json .Args}}' mist-<instance>-mist-llm-1` shows `--lora` and
+   the adapter's path.
+
+To turn it off, delete the `LLM_LORA_FILE` line and run `python <root>/bin/instance.py up --root
+<root>`: compose recreates `mist-llm` from `compose.yml` alone, and the model file is untouched.
+Delete the line first, too, before you `switch` to a release that has no `compose.lora.yml`.
+
+The config-file check (`up` and `status`) holds `mist-llm` to `compose.yml` with
+`compose.lora.yml` while the adapter is on, and to files without it while it is off; see Room
+devices for the release's file sets.
+
+---
+
 ## Room devices
 
 A room device (a voice satellite on the home LAN) reaches the backend through
@@ -901,9 +940,17 @@ address can arrive after sign-in. A forwarder that does not start fails `up` wit
 leaves every other service running. With the bind unset, `up` removes a leftover forwarder with
 `docker rm -f` (no `-v`), so it stops publishing the device port.
 
-The config-file check holds `mist-backend` and the forwarder to `compose.yml` with
-`compose.devices.yml` while the bind is set, and `mist-backend` to `compose.yml` alone while it
-is unset; the other services may carry either.
+The config-file check accepts a container made from one of the release's file sets:
+`compose.yml`, followed by its overlays in the order `instance.py` adds them,
+`compose.lora.yml` (when the release has one) then `compose.devices.yml`, any of them left out.
+So the sets are `compose.yml` alone, with `compose.lora.yml`, with `compose.devices.yml`, or
+with both in that order. A file from outside the release, another release's files, or the
+overlays in another order fail. Three services have exact rules: `mist-backend` carries
+`compose.devices.yml` exactly while the bind is set, the forwarder carries it whenever the bind
+is set, and `mist-llm` carries `compose.lora.yml` exactly while `instance.py` adds it (see LoRA
+adapter). Compose recreates a container only when its configuration changes, so the other
+services may carry any of the sets. `extraction apply` holds the extraction pair to the same
+sets.
 
 `status` prints `device-forward: running`, `exited`, `absent` or `unknown` after the config-file
 lines while the bind is set, and names a leftover forwarder while it is unset.

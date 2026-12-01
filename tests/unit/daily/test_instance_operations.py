@@ -159,6 +159,9 @@ def add_release(root: Root, tag: str, image_id: str = IMAGE_ID, scripts: dict | 
     compose = root.compose_file(tag)
     compose.parent.mkdir(parents=True, exist_ok=True)
     compose.write_text("name: mist-daily\n", encoding="utf-8")
+    # Every test release carries the LoRA overlay, as a release from this source does, so the
+    # cases with `LLM_LORA_FILE` unset show the variable, not the file, keeps it off.
+    (compose.parent / "compose.lora.yml").write_text("services: {}\n", encoding="utf-8")
     daily = root.path / "release" / tag / "scripts" / "daily"
     daily.mkdir(parents=True, exist_ok=True)
     for name, data in (scripts or {}).items():
@@ -1733,8 +1736,9 @@ def test_with_the_bind_unset_the_backend_must_not_carry_the_overlay(make_ctx, da
     assert found == [f"mist-daily-mist-backend-1 uses {both_files(daily)}"]
 
 
+@pytest.mark.parametrize("lora", [False, True])
 @pytest.mark.parametrize("bind", [False, True])
-@pytest.mark.parametrize("service", ["mist-neo4j", "mist-backend", FORWARDER, ""])
+@pytest.mark.parametrize("service", ["mist-neo4j", "mist-llm", "mist-backend", FORWARDER, ""])
 @pytest.mark.parametrize(
     "files",
     [
@@ -1749,10 +1753,12 @@ def test_with_the_bind_unset_the_backend_must_not_carry_the_overlay(make_ctx, da
     ],
 )
 def test_a_foreign_file_or_another_releases_files_still_fail(
-    make_ctx, tmp_path, daily, bind, service, files
+    make_ctx, tmp_path, daily, lora, bind, service, files
 ):
     if bind:
         enable_devices(daily, tmp_path)
+    if lora:
+        enable_lora(daily)
     assert len(foreign(daily, make_ctx(), {service: files(daily)})) == 1
 
 
@@ -1959,3 +1965,434 @@ def test_status_without_the_bind_names_a_leftover_forwarder(make_ctx, daily, cap
 
     lines = capsys.readouterr().out.splitlines()
     assert lines[1] == "device-forward: running (MIST_DAILY_DEVICE_BIND is unset; up removes it)"
+
+
+# --- The LoRA overlay (T12) ------------------------------------------------------------------
+#
+# With `LLM_LORA_FILE` set and the release carrying `compose.lora.yml`, every compose call adds
+# the overlay after the base file and before the device overlay, and `up` and `switch` refuse a
+# release without it while the variable is set. The config-file checks accept the release's own
+# files in that order, and hold mist-llm to the overlay exactly when compose adds it.
+
+LORA_ADAPTER = "adapters/mist-capabilities-lora.gguf"
+CHAT_SERVICES = ("mist-neo4j", "mist-llm", "mist-backend")
+LLM_HEALTHY = ok(json.dumps([{"Service": "mist-llm", "State": "running", "Health": "healthy"}]))
+
+
+def lora_file(root: Root, tag: str = TAG) -> Path:
+    return root.path / "release" / tag / "deploy" / "daily" / "compose.lora.yml"
+
+
+def lora_base(root: Root, tag: str = TAG) -> list[str]:
+    return [*root.base(tag), "-f", str(lora_file(root, tag))]
+
+
+def label(*paths: Path | str) -> str:
+    return ",".join(str(path) for path in paths)
+
+
+def enable_lora(root: Root, value: str = LORA_ADAPTER) -> None:
+    set_env_line(root, f"LLM_LORA_FILE={value}")
+
+
+def drop_lora_overlay(root: Root, tag: str = TAG) -> None:
+    lora_file(root, tag).unlink()
+
+
+RELEASE_SETS = {
+    "base": lambda root: label(root.compose_file()),
+    "base-lora": lambda root: label(root.compose_file(), lora_file(root)),
+    "base-devices": lambda root: label(root.compose_file(), overlay_file(root)),
+    "base-lora-devices": lambda root: label(
+        root.compose_file(), lora_file(root), overlay_file(root)
+    ),
+}
+
+LORA_FOREIGN_SETS = {
+    "out-of-order": lambda root: label(root.compose_file(), overlay_file(root), lora_file(root)),
+    "overlay-first": lambda root: label(lora_file(root), root.compose_file()),
+    "old-release-overlay": lambda root: label(root.compose_file(), lora_file(root, OLD_TAG)),
+    "outside-the-release": lambda root: label(
+        root.compose_file(), root.path / "deploy" / "daily" / "compose.lora.yml"
+    ),
+}
+
+OTHER_FOREIGN_SETS = {
+    "foreign-file": lambda root: "/elsewhere/docker-compose.yml",
+    "old-release": lambda root: str(root.compose_file(OLD_TAG)),
+    "old-release-overlays": lambda root: label(
+        root.compose_file(OLD_TAG), lora_file(root, OLD_TAG), overlay_file(root, OLD_TAG)
+    ),
+    "reversed": lambda root: label(overlay_file(root), lora_file(root), root.compose_file()),
+    "no-label": lambda root: "",
+}
+
+
+def backup_run_with(prefix: list[str], root: Root, tag: str) -> tuple[str, ...]:
+    """The pre-switch backup run under `prefix` instead of the release's bare compose file."""
+    return (*prefix, *backup_run_call(root, tag)[len(root.base(tag)) :])
+
+
+def lora_up_responses(root: Root, llm_files: str | None = None) -> dict:
+    """`up` with the overlay on; mist-llm was recreated with it, the others kept their label."""
+    base = lora_base(root)
+    responses = {
+        DOCKER_INFO: ok("27.0.0\n"),
+        image_inspect(TAG): ok(IMAGE_ID + "\n"),
+        NETWORK_INSPECT: ok("[]"),
+        (*base, "up", "-d", *CHAT_SERVICES): ok(),
+        (*base, "--profile", "backup", "up", "-d", "mist-backup"): ok(),
+        extraction_label_ps(root.project, "mist-extraction-llm"): ok(),
+        extraction_label_ps(root.project, "mist-extraction"): ok(),
+    }
+    llm = llm_files if llm_files is not None else RELEASE_SETS["base-lora"](root)
+    responses.update(
+        listing_responses(
+            root,
+            {
+                "mist-neo4j": str(root.compose_file()),
+                "mist-llm": llm,
+                "mist-backend": str(root.compose_file()),
+            },
+        )
+    )
+    return responses
+
+
+# Instance.compose
+
+
+def test_compose_is_unchanged_while_the_adapter_is_unset(make_ctx, daily):
+    assert lora_file(daily).is_file()
+
+    assert instance._load_instance(daily.path, make_ctx()).compose() == daily.base()
+
+
+@pytest.mark.parametrize("line", ["LLM_LORA_FILE=", 'LLM_LORA_FILE="   "'])
+def test_a_blank_adapter_counts_as_unset(make_ctx, daily, line):
+    set_env_line(daily, line)
+
+    assert instance._load_instance(daily.path, make_ctx()).compose() == daily.base()
+
+
+def test_compose_adds_the_lora_overlay_after_the_base_file(make_ctx, daily):
+    enable_lora(daily)
+
+    assert instance._load_instance(daily.path, make_ctx()).compose() == lora_base(daily)
+
+
+def test_compose_puts_the_lora_overlay_before_the_device_overlay(make_ctx, devices_daily):
+    enable_lora(devices_daily)
+
+    assert instance._load_instance(devices_daily.path, make_ctx()).compose() == [
+        *lora_base(devices_daily),
+        "-f",
+        str(overlay_file(devices_daily)),
+        "--profile",
+        "devices",
+    ]
+
+
+def test_compose_leaves_the_overlay_out_on_a_release_without_it(make_ctx, daily):
+    drop_lora_overlay(daily)
+    enable_lora(daily)
+
+    assert instance._load_instance(daily.path, make_ctx()).compose() == daily.base()
+
+
+# up, switch, down, status and gaming-mode off
+
+
+def test_up_with_the_adapter_starts_the_services_with_the_overlay_and_exits_0(
+    make_ctx, daily, capsys
+):
+    enable_lora(daily)
+    (daily.ops / "backups-armed").write_text("{}", encoding="utf-8")
+    runner = FakeRunner(lora_up_responses(daily))
+
+    assert run(make_ctx(runner), "up", "--root", str(daily.path)) == 0
+
+    assert compose_calls(runner) == [
+        [*lora_base(daily), "up", "-d", *CHAT_SERVICES],
+        [*lora_base(daily), "--profile", "backup", "up", "-d", "mist-backup"],
+    ]
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("llm", ["base", "base-devices"])
+def test_up_with_the_adapter_flags_an_llm_without_the_overlay(make_ctx, daily, capsys, llm):
+    enable_lora(daily)
+    runner = FakeRunner(lora_up_responses(daily, RELEASE_SETS[llm](daily)))
+
+    assert run(make_ctx(runner), "up", "--root", str(daily.path)) == 1
+
+    err = capsys.readouterr().err
+    assert "mist-daily-mist-llm-1" in err
+    assert str(lora_file(daily)) in err
+    assert "mist-daily-mist-neo4j-1" not in err
+
+
+def test_up_without_the_adapter_flags_an_llm_still_on_the_overlay(make_ctx, daily, capsys):
+    responses = up_responses(daily)
+    responses.update(containers_responses(daily, {"mist-llm": RELEASE_SETS["base-lora"](daily)}))
+    runner = FakeRunner(responses)
+
+    assert run(make_ctx(runner), "up", "--root", str(daily.path)) == 1
+
+    assert "mist-daily-mist-llm-1" in capsys.readouterr().err
+
+
+def test_up_refuses_a_release_without_the_overlay_while_the_adapter_is_set(make_ctx, daily, capsys):
+    drop_lora_overlay(daily)
+    enable_lora(daily)
+    runner = FakeRunner()
+
+    assert run(make_ctx(runner), "up", "--root", str(daily.path)) == 2
+
+    assert runner.calls == []
+    err = capsys.readouterr().err
+    assert "LLM_LORA_FILE" in err and TAG in err
+
+
+def test_switch_with_the_adapter_starts_the_new_release_with_its_overlay(make_ctx, daily):
+    switch_ready(daily)
+    enable_lora(daily)
+    responses = switch_responses(daily)
+    responses[backup_run_with(lora_base(daily, OLD_TAG), daily, OLD_TAG)] = ok(b"backup ok\n")
+    responses.update(lora_up_responses(daily))
+    runner = FakeRunner(responses)
+
+    assert run(make_ctx(runner), "switch", TAG, "--root", str(daily.path)) == 0
+
+    assert [*lora_base(daily), "up", "-d", *CHAT_SERVICES] in runner.calls
+    assert [*daily.base(), "up", "-d", *CHAT_SERVICES] not in runner.calls
+
+
+def test_switch_to_a_release_without_the_overlay_refuses_up_while_the_adapter_is_set(
+    make_ctx, daily, capsys
+):
+    switch_ready(daily)
+    drop_lora_overlay(daily)
+    enable_lora(daily)
+    responses = switch_responses(daily)
+    responses[backup_run_with(lora_base(daily, OLD_TAG), daily, OLD_TAG)] = ok(b"backup ok\n")
+    runner = FakeRunner(responses)
+
+    assert run(make_ctx(runner), "switch", TAG, "--root", str(daily.path)) == 1
+
+    assert not any("up" in call for call in compose_calls(runner))
+    err = capsys.readouterr().err
+    assert "LLM_LORA_FILE" in err and TAG in err
+
+
+def test_down_and_status_run_on_a_release_without_the_overlay(make_ctx, daily, capsys):
+    drop_lora_overlay(daily)
+    enable_lora(daily)
+    stop = (*daily.base(), "--profile", "backup", "--profile", "extraction", "stop")
+
+    assert run(make_ctx(FakeRunner({stop: ok()})), "down", "--root", str(daily.path)) == 0
+
+    runner = FakeRunner(status_responses(daily))
+    code = run(make_ctx(runner, fetch=status_fetch()), "status", "--root", str(daily.path))
+    assert code == 0
+    assert "config-file mismatch" not in capsys.readouterr().out
+
+
+def test_status_with_the_adapter_prints_no_config_file_mismatch(make_ctx, daily, capsys):
+    enable_lora(daily)
+    responses = status_responses(daily, mismatched={"mist-llm": RELEASE_SETS["base-lora"](daily)})
+    responses[(*lora_base(daily), "ps", "--format", "json")] = responses.pop(
+        (*daily.base(), "ps", "--format", "json")
+    )
+    runner = FakeRunner(responses)
+
+    code = run(make_ctx(runner, fetch=status_fetch()), "status", "--root", str(daily.path))
+
+    assert code == 0
+    assert "config-file mismatch" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("has_overlay", [True, False])
+def test_gaming_mode_off_starts_mist_llm_with_the_overlay_when_the_adapter_is_set(
+    make_ctx, daily, has_overlay
+):
+    if not has_overlay:
+        drop_lora_overlay(daily)
+    enable_lora(daily)
+    (daily.ops / "gpu-yielded").write_text(
+        json.dumps({"v": 1, "since": "2026-10-23T08:00:00Z", "by": "manual"}), encoding="utf-8"
+    )
+    prefix = lora_base(daily) if has_overlay else daily.base()
+    start = (*prefix, "up", "-d", "mist-llm")
+    runner = FakeRunner({start: ok(), (*prefix, "ps", "--format", "json", "mist-llm"): LLM_HEALTHY})
+
+    assert run(make_ctx(runner), "gaming-mode", "off", "--root", str(daily.path)) == 0
+
+    assert runner.calls[0] == list(start)
+    assert not (daily.ops / "gpu-yielded").exists()
+
+
+# _foreign_containers
+
+
+@pytest.mark.parametrize("lora", [False, True])
+@pytest.mark.parametrize("bind", [False, True])
+@pytest.mark.parametrize("service", ["mist-neo4j", "mist-backup", ""])
+@pytest.mark.parametrize("files", list(RELEASE_SETS.values()), ids=list(RELEASE_SETS))
+def test_a_service_with_no_exact_rule_may_carry_any_of_the_releases_file_sets(
+    make_ctx, tmp_path, daily, lora, bind, service, files
+):
+    if bind:
+        enable_devices(daily, tmp_path)
+    if lora:
+        enable_lora(daily)
+
+    assert foreign(daily, make_ctx(), {service: files(daily)}) == []
+
+
+@pytest.mark.parametrize("bind", [False, True])
+@pytest.mark.parametrize(
+    ("lora", "files", "passes"),
+    [
+        (True, "base-lora", True),
+        (True, "base-lora-devices", True),
+        (True, "base", False),
+        (True, "base-devices", False),
+        (False, "base", True),
+        (False, "base-devices", True),
+        (False, "base-lora", False),
+        (False, "base-lora-devices", False),
+    ],
+)
+def test_mist_llm_carries_the_lora_overlay_exactly_when_compose_adds_it(
+    make_ctx, tmp_path, daily, bind, lora, files, passes
+):
+    if bind:
+        enable_devices(daily, tmp_path)
+    if lora:
+        enable_lora(daily)
+
+    found = foreign(daily, make_ctx(), {"mist-llm": RELEASE_SETS[files](daily)})
+
+    assert found == ([] if passes else [f"mist-daily-mist-llm-1 uses {RELEASE_SETS[files](daily)}"])
+
+
+def test_mist_llm_keeps_one_file_while_the_release_has_no_overlay(make_ctx, daily):
+    drop_lora_overlay(daily)
+    enable_lora(daily)
+
+    assert foreign(daily, make_ctx(), {"mist-llm": str(daily.compose_file())}) == []
+    assert len(foreign(daily, make_ctx(), {"mist-llm": RELEASE_SETS["base-lora"](daily)})) == 1
+
+
+@pytest.mark.parametrize(
+    ("bind", "files", "passes"),
+    [
+        (True, "base-lora-devices", True),
+        (True, "base-lora", False),
+        (False, "base-lora", True),
+        (False, "base-lora-devices", False),
+    ],
+)
+def test_the_backend_rule_is_unchanged_with_the_adapter_on(
+    make_ctx, tmp_path, daily, bind, files, passes
+):
+    enable_lora(daily)
+    if bind:
+        enable_devices(daily, tmp_path)
+
+    found = foreign(daily, make_ctx(), {"mist-backend": RELEASE_SETS[files](daily)})
+
+    assert (found == []) is passes
+
+
+@pytest.mark.parametrize("lora", [False, True])
+def test_the_forwarder_may_carry_the_lora_overlay_beside_the_device_overlay(
+    make_ctx, devices_daily, lora
+):
+    if lora:
+        enable_lora(devices_daily)
+    files = RELEASE_SETS["base-lora-devices"](devices_daily)
+
+    assert foreign(devices_daily, make_ctx(), {FORWARDER: files}) == []
+    assert (
+        len(
+            foreign(
+                devices_daily, make_ctx(), {FORWARDER: RELEASE_SETS["base-lora"](devices_daily)}
+            )
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize("lora", [False, True])
+@pytest.mark.parametrize("bind", [False, True])
+@pytest.mark.parametrize(
+    "service", ["mist-neo4j", "mist-llm", "mist-backend", FORWARDER, "mist-backup", ""]
+)
+@pytest.mark.parametrize("files", list(LORA_FOREIGN_SETS.values()), ids=list(LORA_FOREIGN_SETS))
+def test_the_lora_overlays_own_foreign_cases_fail_on_every_service(
+    make_ctx, tmp_path, daily, lora, bind, service, files
+):
+    if bind:
+        enable_devices(daily, tmp_path)
+    if lora:
+        enable_lora(daily)
+
+    assert len(foreign(daily, make_ctx(), {service: files(daily)})) == 1
+
+
+# _is_current
+
+CONFIG_HASH = "f" * 64
+
+
+def extraction_container(
+    service: str, files: str, *, config_hash: str = CONFIG_HASH, image_id: str = IMAGE_ID
+) -> instance.ExtractionContainer:
+    labels = {
+        "com.docker.compose.project.config_files": files,
+        instance.CONFIG_HASH_LABEL: config_hash,
+    }
+    return instance.ExtractionContainer(
+        f"id-{service}", service, image_id, "running", "healthy", labels
+    )
+
+
+EXTRACTION_SERVICES = [instance.EXTRACTION_SERVICE, instance.EXTRACTION_LLM_SERVICE]
+
+
+@pytest.mark.parametrize("service", EXTRACTION_SERVICES)
+@pytest.mark.parametrize("files", list(RELEASE_SETS.values()), ids=list(RELEASE_SETS))
+def test_an_extraction_container_from_any_of_the_releases_file_sets_is_current(
+    make_ctx, daily, service, files
+):
+    inst = instance._load_instance(daily.path, make_ctx())
+    container = extraction_container(service, files(daily))
+
+    assert instance._is_current(inst, container, CONFIG_HASH, IMAGE_ID) is True
+
+
+@pytest.mark.parametrize("service", EXTRACTION_SERVICES)
+@pytest.mark.parametrize(
+    "files",
+    [*LORA_FOREIGN_SETS.values(), *OTHER_FOREIGN_SETS.values()],
+    ids=[*LORA_FOREIGN_SETS, *OTHER_FOREIGN_SETS],
+)
+def test_an_extraction_container_from_other_files_is_stale(make_ctx, daily, service, files):
+    inst = instance._load_instance(daily.path, make_ctx())
+    container = extraction_container(service, files(daily))
+
+    assert instance._is_current(inst, container, CONFIG_HASH, IMAGE_ID) is False
+
+
+@pytest.mark.parametrize("files", list(RELEASE_SETS.values()), ids=list(RELEASE_SETS))
+def test_an_extraction_container_with_another_hash_or_image_is_stale(make_ctx, daily, files):
+    inst = instance._load_instance(daily.path, make_ctx())
+    other_hash = extraction_container(
+        instance.EXTRACTION_LLM_SERVICE, files(daily), config_hash="0"
+    )
+    other_image = extraction_container(instance.EXTRACTION_SERVICE, files(daily), image_id=OTHER_ID)
+
+    assert instance._is_current(inst, other_hash, CONFIG_HASH, IMAGE_ID) is False
+    assert instance._is_current(inst, other_image, CONFIG_HASH, IMAGE_ID) is False
