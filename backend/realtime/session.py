@@ -113,6 +113,7 @@ from .protocol import (
     StreamFormat,
     StreamStartMessage,
     SubscribeLogsMessage,
+    SubscribeMemoryMessage,
     TextMessage,
     TtsVoice,
     VoiceDecisionDegraded,
@@ -981,6 +982,10 @@ class RealtimeSession:
                 self._host.set_log_subscription(self, message.levels, message.enabled)
                 state = "enabled" if message.enabled else "disabled"
                 self.send_control({"type": "status", "message": f"Log streaming: {state}"})
+            case SubscribeMemoryMessage():
+                # This connection's own opt-in: its controller sends each later turn's
+                # `memory_context` on the turn lane, so no other session's client sees it.
+                self._controller.subscribe_memory(message.enabled)
             case LogConfigMessage():
                 self._host.set_logger_level(message.logger, message.level)
                 self.send_control(

@@ -88,7 +88,7 @@ _FIXTURE_STRINGS = (
     _VECTOR_CHUNK_ID,
 )
 
-_TRACE_KEYS = {"v", "auto_inject", "tools", "budget", "truncated"}
+_TRACE_KEYS = {"v", "auto_inject", "tools", "budget", "truncated", "memory", "prompt"}
 _FOUR_KEYS = {"intent", "requires_mcp", "fact_count", "document_chunks_used"}
 _MAX_TRACE_BYTES = 16 * 1024
 
@@ -373,7 +373,7 @@ class TestTraceOnEveryTurn:
         assert context["document_chunks_used"] == 1
         trace = context["trace"]
         assert set(trace) == _TRACE_KEYS
-        assert trace["v"] == 1
+        assert trace["v"] == 2
         assert trace["truncated"] == 0
 
         auto = trace["auto_inject"]
@@ -396,6 +396,8 @@ class TestTraceOnEveryTurn:
             "history_kept": 1,
             "history_raw": 1,
             "fits": True,
+            "memory_used": 0,
+            "memory_fits": True,
         }
 
         vault_tool, graph_tool = trace["tools"]
@@ -590,6 +592,8 @@ class TestTraceOnEveryTurn:
             "history_kept": 0,
             "history_raw": 1,
             "fits": False,
+            "memory_used": 0,
+            "memory_fits": True,
         }
         assert [c["disposition"] for c in trace["auto_inject"]["candidates"]] == [
             "dropped_profile_dedup",
@@ -647,7 +651,8 @@ class TestRerender:
         script = self._script(long_text)
         measure_handler, seen = self._measuring_handler(tmp_path, script)
         await _run_turn(measure_handler, _UTTERANCE_1)
-        max_tokens = measure_handler.config.llm.conversation_max_tokens
+        # `_run_turn` is a typed turn, so the planner reserves the typed limit.
+        max_tokens = measure_handler.config.llm.output_limit("text")
         fixed_cost = seen[0].fixed_cost
         # A flex budget of 500 gives retrieval 200 tokens: room for the header
         # and both fact lines, not for either fact's text.
@@ -849,7 +854,8 @@ class TestPlannerDropsBesideUnselectedRows:
         )
         await _run_turn(measure_handler, _UTTERANCE_1)
         fixed_cost = measure.plans[0].fixed_cost
-        max_tokens = measure_handler.config.llm.conversation_max_tokens
+        # `_run_turn` is a typed turn, so the planner reserves the typed limit.
+        max_tokens = measure_handler.config.llm.output_limit("text")
 
         # A retrieval budget with room for the header and A's line, one token
         # short of B's: the planner re-renders, keeps A and drops B.

@@ -17,7 +17,10 @@ fired before Complete yields and is invisible to the caller.
 """
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from backend.memory.models import MemoryItem
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,3 +136,40 @@ class HandOff(StreamEvent):
     """
 
     ack_text: str
+
+
+@dataclass(frozen=True, slots=True)
+class StandingSource:
+    """A document that reaches every turn's prompt whatever the query, named without its text.
+
+    `kind` is `profile` (the user's curated profile, `ref` its vault-relative path),
+    `conventions` (the vault's conventions document, `ref` `MIST.md`) or `self_model` (MIST's
+    identity, `ref` its vault note when it has one, else the graph node `mist-identity`).
+    """
+
+    kind: Literal["profile", "conventions", "self_model"]
+    ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryContextEvent(StreamEvent):
+    """What memory one turn's prompt carried, for a client to show beside the reply.
+
+    Yielded once per turn on the memory read path: before the first `Token` when the turn
+    reaches the model, even with an empty block, and after the template's events when the
+    capability step answers it. A turn on the legacy path (no fetcher, or memory disabled)
+    yields none. `degraded_reason` is the fetch's own reason, or one the handler sets:
+    `context_budget` when the block was dropped to fit the prompt, `capability_answered`
+    when no prompt was built. `standing` names the standing documents the prompt carried,
+    in prompt order. A consumer that does not know this event can ignore it; it carries
+    nothing the reply's text depends on.
+    """
+
+    turn_id: str
+    level: str
+    tier: str
+    budget_tokens: int
+    tokens: int
+    degraded_reason: str | None
+    items: tuple["MemoryItem", ...]
+    standing: tuple[StandingSource, ...]

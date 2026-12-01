@@ -55,7 +55,7 @@ from backend.realtime.protocol import (
     encode_frame,
     parse_server_message,
 )
-from backend.realtime.turn import STAGE_TIMESTAMPS
+from backend.realtime.turn import stage_durations
 
 BUDGET_ROWS: tuple[str, ...] = BUDGET_FIELDS
 """Every row a `turn_metrics.budget` carries besides `preset`."""
@@ -108,19 +108,14 @@ def percentile(values: Sequence[int], p: float) -> int:
 def turn_rows(message: TurnMetricsMessage) -> dict[str, int]:
     """One turn's measured rows, in milliseconds.
 
-    Each budget stage is its timestamp less the nearest earlier stage timestamp present, floored
-    at 0, which is how the server judges `over_budget`; `total_ms` is `first_played`, the time
+    Each budget stage is its duration from `stage_durations`, the rule the server judges
+    `over_budget` by; `total_ms` is `first_played`, the time
     `total_p50_ms` and `total_p90_ms` bound. `tool_call_ms` is a tool turn's first token to its
     parsed call, and `barge_in_reaction_ms` a keyword to the playback stop. The caption, wake and
     screen timings are already durations and pass through.
     """
     timings = message.timings
-    rows: dict[str, int] = {}
-    previous = 0
-    for stage, key in STAGE_TIMESTAMPS:
-        if key in timings:
-            rows[stage] = max(timings[key] - previous, 0)
-            previous = timings[key]
+    rows = stage_durations(timings)
     if "first_played" in timings:
         rows[TOTAL_ROW] = timings["first_played"]
     if message.kind == "tool" and "tool_call_parsed" in timings and "first_token" in timings:

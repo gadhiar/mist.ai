@@ -1,4 +1,4 @@
-"""The candidate pools of the memory read path: three fact pools and the vault note pool.
+"""The candidate pools of the memory read path: three fact pools and two vault note pools.
 
 The fetcher (T9) fuses and ranks what these return; nothing here decides currency, fusion or
 order beyond each pool's own rank. Pools are produced here, in the read path, never inside a
@@ -11,25 +11,36 @@ store (ADR-010 Invariant 4, last clause).
   returns one note Candidate per path, minus the notes the block must never show twice or at
   all. It also reads a note's whole text, every chunk of its path, on the same connection, for
   the fetcher's read-time suppression.
+- SessionWindow serves the session notes of the conversations a dated phrase names, chosen by
+  the sessions' times in the event store and found by their note paths.
 """
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import json
 import logging
 import os
 import posixpath
-from collections.abc import Collection, Iterable, Mapping, Sequence
+import sqlite3
+import time
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from concurrent.futures import Executor
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, tzinfo
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from pathlib import PurePosixPath
+from typing import Protocol
 
+from backend.errors import SidecarIndexError
+from backend.event_store.models import SessionSpan
 from backend.interfaces import SidecarIndexProtocol
 from backend.vault.models import AuthoredBy
+from backend.vault.sidecar_index import SessionNoteRow
 
 from .fact_index import FactGroup, FactIndex
 from .fts import query_tokens
-from .models import Candidate, NoteSource
+from .models import Candidate, NoteSource, TimeWindow
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +51,17 @@ FACT_POOLS: tuple[str, ...] = (FTS_POOL, VECTOR_POOL, ENTITY_POOL)
 
 NOTE_VECTOR_POOL = "note_vector"
 NOTE_FTS_POOL = "note_fts"
+# The session window's pool: session notes chosen by their sessions' times (`SessionWindow`).
+NOTE_WINDOW_POOL = "note_window"
+
+# Session notes the window serves for one turn, newest session first; a fixed size, as the
+# fetcher's other pool sizes are.
+SESSION_WINDOW_K = 3
+# A window note's text is cut to this many characters, on a word break.
+_SESSION_TEXT_CHARS = 600
+# "last time" is bounded by the previous session's span; its end is exclusive, so the bound
+# lies this far past the last turn.
+_AFTER_LAST_TURN = timedelta(microseconds=1)
 
 DEFAULT_FACT_POOL_SIZE = 20
 DEFAULT_NOTE_K = 10
@@ -465,3 +487,220 @@ def _note_when(
     if isinstance(mtime, int | float) and not isinstance(mtime, bool):
         return datetime.fromtimestamp(mtime, UTC), False
     return None, False
+
+
+class SessionLog(Protocol):
+    """The event store's session reads the session window needs; `EventStore` satisfies it."""
+
+    def session_spans(
+        self,
+        start: datetime,
+        end: datetime,
+        *,
+        origins: tuple[str, ...],
+        exclude_session_id: str | None,
+        limit: int,
+    ) -> list[SessionSpan]:
+        """Sessions with a turn in `[start, end)`, newest `ended` first, at most `limit`."""
+        ...
+
+    def previous_session(
+        self, before: datetime, *, origins: tuple[str, ...], exclude_session_id: str | None
+    ) -> SessionSpan | None:
+        """The session whose last turn before `before` is the latest, or None."""
+        ...
+
+
+class SessionWindow:
+    """Session notes for the conversations a dated phrase names, chosen by their real times.
+
+    "Yesterday", "last night" or "on Tuesday" name conversations, and MIST already writes a
+    summary of each one, its session note. The event store holds each session's exact times,
+    so the window asks it which sessions have a turn inside the turn's `TimeWindow` (newest
+    first, at most `SESSION_WINDOW_K`, without the current session), derives each one's note
+    path with `note_path_for` from the session id, its first logged words and that turn's UTC
+    day (the derivation startup catch-up relies on), and asks the sidecar for the completed
+    notes among them by file name, in one read.
+
+    Each note becomes one `note` Candidate in pool `note_window`, ranked by its session's
+    place: its text is the title and the "Context for Next Session" section on one line, cut
+    at `_SESSION_TEXT_CHARS` on a word break; `span_start` and `span_end` are the session's,
+    so ranking's window term matches it on overlap; `when` is the session's end. A note in
+    `legacy_note_paths` (its conversation has episodes) or written off by the user
+    (`authored_by: user-rejected`) is left out.
+
+    "last time" names the previous conversation. The window reads it with `previous_session`
+    and, when it has a completed note, returns the window bounded by that session's span,
+    keeping `previous_conversation`, with its note as the one candidate. Without a note the
+    window stays unbounded, and ranking orders by recency as before.
+
+    A failed read (`sqlite3.Error` from the log, `SidecarIndexError` from the sidecar) logs
+    one WARNING and gives no candidates, so the fetch goes on without the window.
+
+    Args:
+        log: The session log, read on `executor`.
+        sidecar: The vault sidecar; its read runs on the sidecar's own read worker.
+        note_path_for: `(session_id, first_utterance, date) -> path or None`, the conversation
+            handler's `derive_session_note_path` or `session_paths.session_note_path` over a
+            `VaultWriter`; None when the vault is off.
+        origins: Session origins to read, as the corrections log is read for suppression.
+        executor: The fetcher's `memory-index` executor.
+        legacy_note_paths: Session note paths superseded by episodes, compared by file name.
+        clock: Monotonic seconds, the clock of `gather`'s `deadline`.
+
+    Raises:
+        ValueError: `origins` is empty.
+    """
+
+    def __init__(
+        self,
+        log: SessionLog,
+        sidecar: SidecarIndexProtocol,
+        *,
+        note_path_for: Callable[[str, str, str], str | None],
+        origins: tuple[str, ...],
+        executor: Executor,
+        legacy_note_paths: Collection[str] = frozenset(),
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if not origins:
+            raise ValueError("origins must name at least one session origin")
+        self._log = log
+        self._sidecar = sidecar
+        self._note_path_for = note_path_for
+        self._origins = tuple(origins)
+        self._executor = executor
+        self._legacy_stems = frozenset(self._stem(path) for path in legacy_note_paths)
+        self._clock = clock
+
+    async def gather(
+        self,
+        window: TimeWindow | None,
+        *,
+        now: datetime,
+        session_id: str,
+        deadline: float,
+    ) -> tuple[TimeWindow | None, list[Candidate]]:
+        """The window to rank by and the session note candidates it names.
+
+        Args:
+            window: The turn's parsed window, or None when the turn names none.
+            now: The turn's instant; "last time" is the session before it.
+            session_id: The current session, never served.
+            deadline: Monotonic seconds by `clock`; past it, the sidecar is not asked.
+
+        Returns:
+            The window, bounded when it was "last time" and that session has a completed note,
+            else as given; and at most `SESSION_WINDOW_K` candidates of pool `note_window`.
+        """
+        if window is None:
+            return None, []
+        try:
+            if window.start is None or window.end is None:
+                if not window.previous_conversation:
+                    return window, []
+                return await self._previous(window, now, session_id, deadline)
+            spans = await asyncio.get_running_loop().run_in_executor(
+                self._executor,
+                functools.partial(
+                    self._log.session_spans,
+                    window.start,
+                    window.end,
+                    origins=self._origins,
+                    exclude_session_id=session_id,
+                    limit=SESSION_WINDOW_K,
+                ),
+            )
+            kept = [span for span in spans if span.session_id != session_id]
+            return window, await self._candidates(kept[:SESSION_WINDOW_K], deadline)
+        except (sqlite3.Error, SidecarIndexError) as exc:
+            logger.warning(
+                "memory session window skipped (%r): %s: %s",
+                window.phrase,
+                type(exc).__name__,
+                exc,
+            )
+            return window, []
+
+    async def _previous(
+        self, window: TimeWindow, now: datetime, session_id: str, deadline: float
+    ) -> tuple[TimeWindow, list[Candidate]]:
+        """For "last time": bounded by the previous session's span when it has a completed note."""
+        span = await asyncio.get_running_loop().run_in_executor(
+            self._executor,
+            functools.partial(
+                self._log.previous_session,
+                now,
+                origins=self._origins,
+                exclude_session_id=session_id,
+            ),
+        )
+        if span is None or span.session_id == session_id:
+            return window, []
+        candidates = await self._candidates([span], deadline)
+        if not candidates:
+            return window, []
+        bounded = replace(window, start=span.started, end=span.ended + _AFTER_LAST_TURN)
+        return bounded, candidates
+
+    async def _candidates(self, spans: Sequence[SessionSpan], deadline: float) -> list[Candidate]:
+        """The completed notes of `spans`, one candidate each, in the spans' order."""
+        by_stem: dict[str, SessionSpan] = {}
+        for span in spans:
+            try:
+                path = self._note_path_for(span.session_id, span.first_utterance, span.first_day)
+            except ValueError as exc:
+                logger.debug("no note path for session %s: %s", span.session_id, exc)
+                continue
+            if path is None:
+                continue
+            stem = self._stem(path)
+            if stem not in self._legacy_stems:
+                by_stem.setdefault(stem, span)
+        if not by_stem or self._clock() > deadline:
+            return []
+        rows: dict[str, SessionNoteRow] = {}
+        for row in await self._sidecar.session_notes_readonly(list(by_stem)):
+            rows.setdefault(row.stem, row)
+        candidates: list[Candidate] = []
+        for stem, span in by_stem.items():
+            row = rows.get(stem)
+            if row is None or row.authored_by == AuthoredBy.USER_REJECTED.value:
+                continue
+            text = self._text(row)
+            if not text:
+                continue
+            candidates.append(
+                Candidate(
+                    kind="note",
+                    item_id=note_item_id(row.path, None),
+                    text=text,
+                    when=span.ended,
+                    source=NoteSource(path=row.path, heading=None, authored_by=row.authored_by),
+                    ranks={NOTE_WINDOW_POOL: len(candidates) + 1},
+                    span_start=span.started,
+                    span_end=span.ended,
+                )
+            )
+        return candidates
+
+    @staticmethod
+    def _text(row: SessionNoteRow) -> str:
+        """The title and the context section on one line, cut on a word break."""
+        title = " ".join(row.title.split())
+        context = " ".join(row.context_text.split())
+        if context == "(none)":  # what the synthesizer writes for an empty section
+            context = ""
+        if title and context and title[-1] not in ".!?:":
+            title += "."
+        text = " ".join(part for part in (title, context) if part)
+        if len(text) <= _SESSION_TEXT_CHARS:
+            return text
+        cut = text.rfind(" ", 0, _SESSION_TEXT_CHARS + 1)
+        return text[:cut] if cut > 0 else text[:_SESSION_TEXT_CHARS]
+
+    @staticmethod
+    def _stem(path: str) -> str:
+        """A note path's file name without `.md`, whichever separator the path uses."""
+        name = PurePosixPath(path.replace("\\", "/")).name
+        return name[: -len(".md")] if name.endswith(".md") else name

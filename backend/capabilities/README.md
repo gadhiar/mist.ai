@@ -78,8 +78,9 @@ to the client and kept in history, and a failure's reason can carry a provider's
 `turn_context` gives each capability's live items for the session, one line each, in
 registration order, then the waiting question of a live proposal, if any
 (`CapabilityHost.turn_context`). A capability's `turn_context` reads in-memory state only,
-because it runs on every turn. The handler puts the text under `=== ACTIVE NOW ===` in the
-per-turn delta, never in the cached prefix, and the context budget never prunes it.
+because it runs on every turn. The handler puts the text after an `Active now:` line inside
+the per-turn `<context>` tag, never in the cached prefix, and the context budget never prunes
+it.
 
 Today alarms and timers each give one line per occurrence ringing now
 (`alarms/capability.py::_ringing_line`). It names what rings, with its label when it has one,

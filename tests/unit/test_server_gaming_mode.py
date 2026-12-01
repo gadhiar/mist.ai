@@ -39,8 +39,11 @@ tests pinned is pinned here or by T22's realtime tests:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import logging
 import sys
+import threading
 from collections.abc import Mapping
 from datetime import UTC, time, timedelta
 from pathlib import Path
@@ -66,6 +69,7 @@ from backend.devices.listener import build_device_app
 from backend.devices.registry import DeviceRegistry
 from backend.factories import CapabilityBuild, build_mist_runtime
 from backend.gpu_yield import YIELDED_MESSAGE, GpuYield
+from backend.memory.rerank_loader import RerankerLoader
 from backend.realtime.power import NO_MODEL_MESSAGE
 from backend.realtime.runtime import TorchGpuMeter
 from tests.unit.capabilities.fakes import FakeCapability, RecordingEventSink
@@ -73,6 +77,14 @@ from tests.unit.capabilities.fakes import FakeClock as CapabilityClock
 from tests.unit.devices.test_device_turn import DeviceClient
 from tests.unit.devices.test_listener import ROOM, entry, secret_for, write_registry
 from tests.unit.devices.test_listener import FakeClock as ListenerClock
+from tests.unit.memory.test_rerank_loader import (
+    WAIT_S,
+    BlockingFactory,
+    drain,
+    is_loaded,
+    load_executor,
+    unloaded_reranker,
+)
 from tests.unit.realtime.test_runtime import (
     FakeProvider,
     HandlerFactory,
@@ -565,3 +577,237 @@ def test_a_boot_without_the_marker_tries_cuda_first_and_warms_the_llm(monkeypatc
     assert [call for call in loaders.calls if call.endswith("@cuda")]
     assert len(provider.warmups) == 1
     assert factory.embedder.warmed == 1
+
+
+# -- The memory reranker in gaming mode --------------------------------------------------------
+#
+# The real `RerankerLoader` and `CrossEncoderReranker` over a fake model factory whose load
+# blocks until the test lets it finish, published as `lifespan` publishes it, with the speech
+# engines faked on `server.runtime`.
+
+
+class SpeechEngines:
+    """`server.runtime` for the GPU callbacks: records each call, and can hold the reload."""
+
+    def __init__(self, calls: list[str]) -> None:
+        self.calls = calls
+        self.hold_reload: threading.Event | None = None
+        self.in_reload = threading.Event()
+
+    def release_gpu_engines(self) -> int:
+        self.calls.append("speech.release")
+        return 0
+
+    def reload_gpu_engines(self) -> None:
+        self.in_reload.set()
+        if self.hold_reload is not None:
+            assert self.hold_reload.wait(WAIT_S)
+        self.calls.append("speech.reload")
+
+
+class RecordingLoader:
+    def __init__(self, calls: list[str]) -> None:
+        self.calls = calls
+
+    def release(self) -> None:
+        self.calls.append(f"loader.release wanted={server._gpu_engines_wanted}")
+
+    def request_load(self) -> None:
+        self.calls.append(f"loader.request_load wanted={server._gpu_engines_wanted}")
+
+
+@pytest.fixture
+def gpu_state(monkeypatch):
+    """No runtime and no read path published, with the GPU wanted, restored afterwards."""
+    monkeypatch.setattr(server, "runtime", None)
+    monkeypatch.setattr(server, "_memory_read_path", None)
+    monkeypatch.setattr(server, "_gpu_engines_wanted", True)
+
+
+def _read_path(tmp_path: Path, factory: BlockingFactory) -> SimpleNamespace:
+    reranker = unloaded_reranker(tmp_path, factory)
+    loader = RerankerLoader(reranker, load_executor(), device="cuda")
+    return SimpleNamespace(loader=loader, reranker=reranker)
+
+
+def _settle(read_path: SimpleNamespace) -> None:
+    drain(read_path.loader._executor)
+
+
+def test_release_frees_the_speech_engines_then_the_reranker(gpu_state, monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(server, "runtime", SpeechEngines(calls))
+    monkeypatch.setattr(server, "_memory_read_path", SimpleNamespace(loader=RecordingLoader(calls)))
+
+    server._release_gpu_engines()
+
+    assert calls == ["speech.release", "loader.release wanted=False"]
+    assert server._gpu_engines_wanted is False
+
+
+def test_reload_returns_with_the_speech_engines_before_the_reranker_loads(
+    gpu_state, monkeypatch, tmp_path
+):
+    calls: list[str] = []
+    monkeypatch.setattr(server, "runtime", SpeechEngines(calls))
+    monkeypatch.setattr(server, "_gpu_engines_wanted", False)
+    factory = BlockingFactory()
+    read_path = _read_path(tmp_path, factory)
+    server._publish_memory_read_path(read_path)  # type: ignore[arg-type]
+
+    server._reload_gpu_engines()
+    factory.wait_started()
+
+    # Returned while the load is still blocked.
+    assert calls == ["speech.reload"]
+    assert server._gpu_engines_wanted is True
+    assert not is_loaded(read_path.reranker)
+    factory.finish_one()
+    _settle(read_path)
+    assert is_loaded(read_path.reranker)
+    read_path.loader.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_reranker_load_logs_one_error_and_gaming_mode_keeps_polling(
+    gpu_state, monkeypatch, tmp_path, caplog
+):
+    _marker(tmp_path).write_text('{"v": 1}', encoding="utf-8")
+    gpu = GpuYield(
+        _marker(tmp_path), server._release_gpu_engines, server._reload_gpu_engines, poll_s=2.0
+    )
+    monkeypatch.setattr(server, "_gpu_engines_wanted", not gpu.is_yielded())
+    factory = BlockingFactory(block=False)
+    factory.fail = True
+    read_path = _read_path(tmp_path, factory)
+    server._publish_memory_read_path(read_path)  # type: ignore[arg-type]
+    _marker(tmp_path).unlink()
+
+    with caplog.at_level(logging.ERROR):
+        await gpu.poll_once()
+        _settle(read_path)
+
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "MIST_MEMORY_RERANK_DEVICE=cpu" in errors[0].getMessage()
+    assert gpu.state() == "normal"
+    assert not is_loaded(read_path.reranker)
+    read_path.loader.close()
+
+
+@pytest.mark.parametrize("publish_during_the_speech_reload", [True, False])
+def test_a_resume_running_while_the_read_path_is_published_ends_loaded(
+    gpu_state, monkeypatch, tmp_path, publish_during_the_speech_reload
+):
+    calls: list[str] = []
+    speech = SpeechEngines(calls)
+    monkeypatch.setattr(server, "runtime", speech)
+    # Booted yielded: publishing alone would load nothing.
+    monkeypatch.setattr(server, "_gpu_engines_wanted", False)
+    factory = BlockingFactory(block=False)
+    read_path = _read_path(tmp_path, factory)
+
+    if publish_during_the_speech_reload:
+        # Publishing lands before the callback's flag step.
+        speech.hold_reload = threading.Event()
+        resuming = threading.Thread(target=server._reload_gpu_engines)
+        resuming.start()
+        assert speech.in_reload.wait(WAIT_S)
+        server._publish_memory_read_path(read_path)  # type: ignore[arg-type]
+        speech.hold_reload.set()
+        resuming.join(WAIT_S)
+    else:
+        # The callback's flag step lands before publishing.
+        server._reload_gpu_engines()
+        server._publish_memory_read_path(read_path)  # type: ignore[arg-type]
+    _settle(read_path)
+
+    assert is_loaded(read_path.reranker)
+    assert factory.calls == 1
+    read_path.loader.close()
+
+
+@pytest.mark.asyncio
+async def test_a_yield_during_the_startup_load_leaves_the_reranker_released(gpu_state, tmp_path):
+    gpu = GpuYield(
+        _marker(tmp_path), server._release_gpu_engines, server._reload_gpu_engines, poll_s=2.0
+    )
+    factory = BlockingFactory()
+    read_path = _read_path(tmp_path, factory)
+    server._publish_memory_read_path(read_path)  # type: ignore[arg-type]
+    factory.wait_started()
+
+    _marker(tmp_path).write_text('{"v": 1}', encoding="utf-8")
+    await gpu.poll_once()
+    factory.finish_one()
+    _settle(read_path)
+
+    assert gpu.state() == "yielded"
+    assert not is_loaded(read_path.reranker)
+    read_path.loader.close()
+
+
+@pytest.mark.asyncio
+async def test_resume_yield_and_resume_within_one_load_leave_it_loaded(
+    gpu_state, monkeypatch, tmp_path
+):
+    _marker(tmp_path).write_text('{"v": 1}', encoding="utf-8")
+    gpu = GpuYield(
+        _marker(tmp_path), server._release_gpu_engines, server._reload_gpu_engines, poll_s=2.0
+    )
+    monkeypatch.setattr(server, "_gpu_engines_wanted", not gpu.is_yielded())
+    factory = BlockingFactory()
+    read_path = _read_path(tmp_path, factory)
+    server._publish_memory_read_path(read_path)  # type: ignore[arg-type]
+
+    _marker(tmp_path).unlink()
+    await gpu.poll_once()
+    factory.wait_started()
+    _marker(tmp_path).write_text('{"v": 1}', encoding="utf-8")
+    await gpu.poll_once()
+    _marker(tmp_path).unlink()
+    await gpu.poll_once()
+    factory.finish_one()
+    factory.wait_started()
+    factory.finish_one()
+    _settle(read_path)
+
+    assert gpu.state() == "normal"
+    assert is_loaded(read_path.reranker)
+    read_path.loader.close()
+
+
+@pytest.mark.asyncio
+async def test_a_backend_that_boots_yielded_loads_the_reranker_at_the_first_resume(
+    gpu_state, monkeypatch, tmp_path
+):
+    _marker(tmp_path).write_text('{"v": 1}', encoding="utf-8")
+    gpu = GpuYield(
+        _marker(tmp_path), server._release_gpu_engines, server._reload_gpu_engines, poll_s=2.0
+    )
+    # As `lifespan` sets it when it builds the watcher.
+    monkeypatch.setattr(server, "_gpu_engines_wanted", not gpu.is_yielded())
+    factory = BlockingFactory(block=False)
+    read_path = _read_path(tmp_path, factory)
+
+    server._publish_memory_read_path(read_path)  # type: ignore[arg-type]
+    _settle(read_path)
+
+    assert factory.calls == 0
+
+    _marker(tmp_path).unlink()
+    await gpu.poll_once()
+    _settle(read_path)
+
+    assert is_loaded(read_path.reranker)
+    read_path.loader.close()
+
+
+def test_lifespan_reads_the_flag_from_the_watcher_when_it_builds_it():
+    source = inspect.getsource(server.lifespan)
+
+    build = source.index("_gpu_yield = _build_gpu_yield(")
+    flag = source.index("_gpu_engines_wanted = _gpu_yield is None or not _gpu_yield.is_yielded()")
+    poll = source.index("_gpu_yield.run_forever()")
+
+    assert build < flag < poll

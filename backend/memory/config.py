@@ -188,13 +188,15 @@ class MemoryConfig:
 
     Attributes:
         enabled: False restores the legacy vault-only auto-inject.
-        block_tokens: Token budget of the memory block; a request can lower it per turn.
+        block_tokens: Token budget of the memory block; a request can lower it per turn. H1's
+            half-budget arm (28 Nov) chose 250 tokens and 4 items, no worse on naturalness or
+            recall.
         continuity_share: Share of the budget reserved for episodes and exchanges when the
             turn has a temporal window or starts a conversation.
         select_k: Candidates the fetch selects by rank, 1 to 25 and at most `rerank_top_n`; a
             facet counts as one. The block packs them, and what expansion brings, in order
-            within its budget. No run chose the default (H18, 16 Nov, ran no setting); it
-            ships as built.
+            within its budget. H1's half-budget arm (28 Nov) chose 250 tokens and 4 items,
+            no worse on naturalness or recall.
         deadline_ms: Critical-path budget of `fetch`, counted from the call and covering any
             wait on stage 1.
         rerank_backend: `local` cross-encoder, `remote` HTTP endpoint, or `off`.
@@ -250,9 +252,9 @@ class MemoryConfig:
     """
 
     enabled: bool = True
-    block_tokens: int = 500
+    block_tokens: int = 250
     continuity_share: float = 0.35
-    select_k: int = 8
+    select_k: int = 4
     deadline_ms: int = 50
     rerank_backend: RerankBackend = "local"
     rerank_model: str = "/opt/models/ms-marco-MiniLM-L-6-v2"
@@ -348,9 +350,9 @@ class MemoryConfig:
         tz, tz_name = _resolve_tz(tz_resolver)
         return cls(
             enabled=_env_bool("MIST_MEMORY_ENABLED", True),
-            block_tokens=_env_int("MIST_MEMORY_BLOCK_TOKENS", 500),
+            block_tokens=_env_int("MIST_MEMORY_BLOCK_TOKENS", 250),
             continuity_share=_env_float("MIST_MEMORY_CONTINUITY_SHARE", 0.35),
-            select_k=_env_int("MIST_MEMORY_SELECT_K", 8),
+            select_k=_env_int("MIST_MEMORY_SELECT_K", 4),
             deadline_ms=_env_int("MIST_MEMORY_DEADLINE_MS", 50),
             rerank_backend=_env("MIST_MEMORY_RERANK_BACKEND") or "local",  # type: ignore[arg-type]
             rerank_model=_env("MIST_MEMORY_RERANK_MODEL") or "/opt/models/ms-marco-MiniLM-L-6-v2",

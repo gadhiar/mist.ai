@@ -235,6 +235,11 @@ class MemoryItem:
     For a fact, `item_id` is the `fact_key`, so a correction names the fact rather than one of
     its versions; `__post_init__` enforces that and that `source` matches `kind`. A facet is
     never an item: the fetcher serves its member facts instead.
+
+    `trace_ref` is the `MemoryCandidate.ref` of the item's lead candidate (a list's earliest
+    member), so a reader can find the item's row in the trace's stage list; a lead past the
+    stage's cap keeps its ref but has no row. The fetcher sets it on every item it serves; it
+    is None on an item built elsewhere, such as the block builder's or a test's.
     """
 
     ref: str
@@ -244,6 +249,7 @@ class MemoryItem:
     when: datetime | None
     score: float
     source: ItemSource
+    trace_ref: str | None = None
 
     def __post_init__(self) -> None:
         """Reject an item whose source does not match its kind or whose fact id is not its key."""
@@ -598,7 +604,13 @@ class TimeWindow:
             raise ValueError(f"window end {self.end} must follow start {self.start}")
 
     def contains(self, instant: datetime) -> bool:
-        """Whether `instant` falls in [start, end); always False for `previous_conversation`."""
+        """Whether `instant` falls in [start, end); False while the window has no bounds.
+
+        An item with a `when` is matched by this; an item with a span (an episode's, or a
+        session's when the session window serves its note) is matched by overlap instead
+        (`ranking.window_term`). A "last time" window has no bounds until the fetcher bounds
+        it by the previous session's span, which it does when that session has a note.
+        """
         if self.start is None or self.end is None:
             return False
         return self.start <= instant < self.end
@@ -620,8 +632,10 @@ class Candidate:
         ranks: 1-based rank of the item in each pool that returned it, by pool name.
         confidence: Edge confidence for a fact; None for other kinds, whose confidence ranking
             derives from the source.
-        span_start: Start of the span an episode covers, for the window-match term.
-        span_end: End of that span.
+        span_start: Start of the span the item covers, for the window-match term: an
+            episode's, or for a session note the session window serves, the session's first
+            turn.
+        span_end: End of that span: the episode's, or the session's end.
         when_is_day: True when `when` names a local day rather than an instant: a note whose
             `last_updated` is a date, kept as that day's midnight in the configured zone so
             recency is measured as before. The block then dates the item by its day alone,

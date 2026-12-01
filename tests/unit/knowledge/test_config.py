@@ -9,6 +9,7 @@ import pytest
 
 from backend.knowledge.config import (
     LLM_ROLES,
+    PERSONA_STYLES,
     ContextBudgetConfig,
     FilewatcherConfig,
     KnowledgeConfig,
@@ -18,6 +19,7 @@ from backend.knowledge.config import (
     VaultConfig,
 )
 from backend.memory.config import MEMORY_ENV_VARS, MemoryConfig
+from tests.mocks.config import build_test_config
 
 
 @contextmanager
@@ -94,6 +96,52 @@ class TestLLMConfigToolThinkingBudget:
         with _env(MIST_TOOL_THINKING_BUDGET="OFF"):
             config = LLMConfig.from_env()
         assert config.tool_thinking_budget_tokens is None
+
+
+class TestLLMConfigOutputLimit:
+    """A typed turn's limit holds the voice reply's room plus the thinking budget."""
+
+    def test_voice_turn_gets_the_conversation_limit(self):
+        config = LLMConfig(conversation_max_tokens=1024, typed_max_tokens=3000)
+        assert config.output_limit("voice") == 1024
+
+    def test_typed_limit_defaults_to_none(self):
+        assert LLMConfig().typed_max_tokens is None
+
+    def test_typed_turn_gets_the_set_limit(self):
+        config = LLMConfig(conversation_max_tokens=1024, typed_max_tokens=3000)
+        assert config.output_limit("text") == 3000
+
+    def test_unset_typed_limit_adds_the_thinking_budget(self):
+        config = LLMConfig(conversation_max_tokens=1024, tool_thinking_budget_tokens=512)
+        assert config.output_limit("text") == 1536
+
+    def test_unset_typed_limit_with_thinking_off_is_the_conversation_limit(self):
+        config = LLMConfig(conversation_max_tokens=1024, tool_thinking_budget_tokens=None)
+        assert config.output_limit("text") == 1024
+
+    def test_derived_limit_follows_a_change_after_the_build(self):
+        config = LLMConfig(conversation_max_tokens=1024, tool_thinking_budget_tokens=1024)
+        config.conversation_max_tokens = 2048
+        assert config.output_limit("text") == 3072
+        assert config.output_limit("voice") == 2048
+
+    def test_from_env_reads_the_typed_limit(self):
+        with _env(LLM_TYPED_MAX_TOKENS="3000"):
+            config = KnowledgeConfig.from_env()
+        assert config.llm.typed_max_tokens == 3000
+        assert config.llm.output_limit("text") == 3000
+
+    @pytest.mark.parametrize("raw", [None, "", "  "])
+    def test_from_env_unset_or_blank_leaves_it_derived(self, raw):
+        with _env(LLM_TYPED_MAX_TOKENS=raw):
+            config = KnowledgeConfig.from_env()
+        assert config.llm.typed_max_tokens is None
+
+    @pytest.mark.parametrize("raw", ["0", "-5", "lots"])
+    def test_from_env_refuses_a_limit_below_one(self, raw):
+        with _env(LLM_TYPED_MAX_TOKENS=raw), pytest.raises(ValueError, match="LLM_TYPED_MAX"):
+            KnowledgeConfig.from_env()
 
 
 class TestLLMConfigRoles:
@@ -620,6 +668,72 @@ class TestRebuildDeterminismStamps:
 
         assert config.extraction_version == EXTRACTION_VERSION
         assert config.model_hash == "gemma-4-e4b-q5-k-m-carteakey-full-v1"
+
+
+class TestKnowledgeConfigPersonaStyle:
+    """`MIST_PERSONA_STYLE` picks the persona render; production stays the default.
+
+    The eval runners and the tests build from the defaults, so a default other than
+    `production` would measure a persona the daily instance does not run.
+    """
+
+    def test_the_two_styles(self):
+        assert PERSONA_STYLES == ("production", "voice_guide")
+
+    def test_a_test_config_has_the_production_style(self):
+        assert build_test_config().persona_style == "production"
+
+    def test_from_env_unset_is_production(self):
+        with _env(MIST_PERSONA_STYLE=None):
+            assert KnowledgeConfig.from_env().persona_style == "production"
+
+    def test_from_env_blank_is_production(self):
+        with _env(MIST_PERSONA_STYLE="  "):
+            assert KnowledgeConfig.from_env().persona_style == "production"
+
+    def test_from_env_reads_voice_guide(self):
+        with _env(MIST_PERSONA_STYLE="voice_guide"):
+            assert KnowledgeConfig.from_env().persona_style == "voice_guide"
+
+    def test_from_env_strips_the_value(self):
+        with _env(MIST_PERSONA_STYLE=" voice_guide\n"):
+            assert KnowledgeConfig.from_env().persona_style == "voice_guide"
+
+    def test_from_env_reads_production(self):
+        with _env(MIST_PERSONA_STYLE="production"):
+            assert KnowledgeConfig.from_env().persona_style == "production"
+
+    @pytest.mark.parametrize("value", ["voice-guide", "Voice_Guide", "guide"])
+    def test_from_env_refuses_an_unknown_value_naming_the_variable(self, value):
+        with (
+            _env(MIST_PERSONA_STYLE=value),
+            pytest.raises(ValueError, match="MIST_PERSONA_STYLE") as raised,
+        ):
+            KnowledgeConfig.from_env()
+        message = str(raised.value)
+        assert "production" in message
+        assert "voice_guide" in message
+        assert repr(value) in message
+
+
+class TestKnowledgeConfigDateLine:
+    """`MIST_DATE_LINE` turns the per-turn date line off; it is on by default."""
+
+    def test_default_is_on(self):
+        assert build_test_config().date_line is True
+
+    def test_from_env_unset_is_on(self):
+        with _env(MIST_DATE_LINE=None):
+            assert KnowledgeConfig.from_env().date_line is True
+
+    @pytest.mark.parametrize("value", ["false", "False", "FALSE"])
+    def test_from_env_false_turns_it_off(self, value):
+        with _env(MIST_DATE_LINE=value):
+            assert KnowledgeConfig.from_env().date_line is False
+
+    def test_from_env_true_keeps_it_on(self):
+        with _env(MIST_DATE_LINE="true"):
+            assert KnowledgeConfig.from_env().date_line is True
 
 
 class TestEmbeddingConfigDeviceDefault:

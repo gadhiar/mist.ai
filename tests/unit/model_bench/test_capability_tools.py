@@ -14,7 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from backend.chat.conversation_handler import KNOWLEDGE_TOOL_SCHEMAS
+from backend.chat.context_tag import CONTEXT_OPEN
+from backend.chat.conversation_handler import KNOWLEDGE_TOOL_SCHEMAS, clock_part
 from scripts.model_bench.capability_tools import harness as h
 from scripts.model_bench.capability_tools import production_turn as pt
 
@@ -261,8 +262,11 @@ def test_the_seeded_states_show_in_active_now() -> None:
     for cid, words in (("r01", "ring"), ("r07", "ring"), ("p01", "confirmation.decide")):
         server = pt.ScriptedServer(["Okay."])
         asyncio.run(h.run_case(server, authored[cid], arm="test", discovery=False))
-        delta = "\n".join(str(m["content"]) for m in server.bodies[0]["messages"][1:])
-        assert "=== ACTIVE NOW ===" in delta and words in delta.casefold()
+        user = str(server.bodies[0]["messages"][-1]["content"])
+        assert user.startswith(f"{CONTEXT_OPEN}\n")
+        # The date line names the world's day, not the day the test runs (`probe_clock`).
+        assert clock_part(h.PROBE_NOW.date()).text in user
+        assert "\nActive now:\n" in user and words in user.casefold()
 
 
 def test_a_failing_case_makes_every_validated_call_unavailable() -> None:

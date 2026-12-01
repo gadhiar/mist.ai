@@ -75,9 +75,9 @@ class TestDefaults:
         config = MemoryConfig()
 
         assert config.enabled is True
-        assert config.block_tokens == 500
+        assert config.block_tokens == 250
         assert config.continuity_share == 0.35
-        assert config.select_k == 8
+        assert config.select_k == 4
         assert config.facets is True
         assert config.deadline_ms == 50
         assert config.rerank_backend == "local"
@@ -209,7 +209,7 @@ class TestFromEnv:
 
         config = MemoryConfig.from_env(tz_resolver=_never_called)
 
-        assert config.block_tokens == 500
+        assert config.block_tokens == 250
         assert config.rerank_url is None
 
     @pytest.mark.parametrize("raw", ["true", "TRUE", "1", "yes", "on"])

@@ -28,8 +28,16 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterable, Sequence
-from contextlib import aclosing
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+    Sequence,
+)
+from contextlib import aclosing, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,6 +67,7 @@ from .harness import (
     FAILED,
     MAX_ROUNDS,
     META_NAMES,
+    PROBE_NOW,
     SESSION,
     Case,
     Run,
@@ -848,6 +857,25 @@ def turn_config(vault_root: Path, base_url: str) -> KnowledgeConfig:
     )
 
 
+@contextmanager
+def probe_clock() -> Iterator[None]:
+    """Pin the handler's clock to the world's, `PROBE_NOW`, while the handler is built.
+
+    `build_conversation_handler` reads `MIST_FIXED_CLOCK` once, through `build_now_fn`, and the
+    handler's date line reads that clock, so the turn names the day the world's `clock.now`
+    answers rather than the day the eval runs. The environment is put back afterwards.
+    """
+    before = os.environ.get("MIST_FIXED_CLOCK")
+    os.environ["MIST_FIXED_CLOCK"] = PROBE_NOW.isoformat()
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop("MIST_FIXED_CLOCK", None)
+        else:
+            os.environ["MIST_FIXED_CLOCK"] = before
+
+
 def register_prompt() -> str:
     """The persona's register sentence, read as the server reads it at startup."""
     profile = load_voice_settings(os.environ).profile
@@ -914,13 +942,14 @@ async def run_production_turn(
         chain = recorded_chain(
             server, recorder, budget_tokens=config.llm.tool_thinking_budget_tokens
         )
-        handler = build_conversation_handler(
-            config,
-            llm_provider=_HistoryRelay([answered for _, answered in case.history], chain),
-            graph_store=NullGraphStore(),
-            vector_store=NullVectorStore(),
-            register_prompt=register_prompt(),
-        )
+        with probe_clock():
+            handler = build_conversation_handler(
+                config,
+                llm_provider=_HistoryRelay([answered for _, answered in case.history], chain),
+                graph_store=NullGraphStore(),
+                vector_store=NullVectorStore(),
+                register_prompt=register_prompt(),
+            )
         handler.attach_capability_host(RecordingHost(world, case, recorder))
         origin: Literal["voice", "text"] = "voice" if case.voice else "text"
         channel: Literal["tts", "text"] = "tts" if case.voice else "text"

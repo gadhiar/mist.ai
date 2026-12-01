@@ -23,25 +23,35 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from backend.capabilities.tool_events import tool_event_fields
 from backend.chat.context_budget import (
     ApproximateTokenCounter,
+    BudgetPlan,
     ContextBudgetPlanner,
     PromptStats,
     TurnDeltaPart,
     get_history_strategy,
 )
+from backend.chat.context_tag import wrap_context
 from backend.chat.hydration_clock import HydrationClockError
 from backend.chat.mist_context import MistContext
 from backend.chat.session_synthesizer import SessionSynthesizer
 from backend.chat.slop_detector import SlopDetector
-from backend.chat.stream_events import Complete, StreamEvent, Token, WSEvent
+from backend.chat.stream_events import (
+    Complete,
+    MemoryContextEvent,
+    StandingSource,
+    StreamEvent,
+    Token,
+    WSEvent,
+)
 from backend.errors import CapabilityUnavailableError
 from backend.event_store.models import AnsweredBy, ConversationTurnEvent
+from backend.event_store.models import ConversationSession as EventStoreSession
 from backend.event_store.store import EventStore
 from backend.extraction_backlog.eligibility import policy_skip_reason
 from backend.knowledge.config import ContextBudgetConfig, KnowledgeConfig
@@ -59,9 +69,13 @@ from backend.llm import LLMRequest, StreamingLLMProvider
 from backend.llm.instrumented_provider import llm_call_context
 from backend.llm.models import LLMResponse, ThinkingConfig, UsageMetadata
 from backend.llm.models import ToolCall as LLMToolCall
+from backend.memory.models import MemoryRequest
+from backend.memory.sources import ANCHOR_TURNS
 from backend.sentence_detector import SentenceBoundaryDetector, find_clause_boundary
 from backend.vault.conventions import ConventionsLoader
+from backend.vault.session_paths import session_note_path, session_note_slug
 
+from .filler_gate import FillerGate
 from .retrieval_trace import TurnTraceBuilder, refs_removed, trace_failed
 from .turn_scope import CommitResult, StreamTurnState, TurnDelivery, TurnRequest, TurnScope
 
@@ -75,6 +89,8 @@ if TYPE_CHECKING:
     from backend.interfaces import VaultWriterProtocol
     from backend.knowledge.extraction.pipeline import ApplyReport, ExtractionPipeline
     from backend.knowledge.extraction.tool_usage_tracker import ToolUsageTracker
+    from backend.memory.fetcher import FetchOutcome, MemoryFetcher
+    from backend.memory.models import MemoryResult, ServingProfile
     from backend.vault.invalidation_bus import InvalidationBus, VaultChangeEvent
 
 logger = logging.getLogger(__name__)
@@ -634,27 +650,36 @@ _STATIC_IDENTITY_HEADER = (
     "You are MIST, a conversational AI assistant with a personal knowledge graph.\n\n"
 )
 
-_STATIC_SYSTEM_TEMPLATE_BODY = """\
-=== MEMORY ARCHITECTURE ===
+# The no-seed header of the `voice_guide` persona style: the identity line
+# `MistContext.as_conversation_block()` opens with for the fallback identity
+# (MIST, she/her), so the persona opens the same way seeded or not.
+# `_STATIC_IDENTITY_HEADER` stays the production style's header.
+_CONVERSATION_IDENTITY_HEADER = "You are MIST (she/her).\n\n"
 
-You have two memory layers with distinct semantic roles.
+# The body is three sections. The memory and guidelines sections are the imperative wordings
+# the H1 naturalness probe measured. The tool rules, which govern `query_knowledge_graph` and
+# `query_vault`, keep their text from before the split; a test pins their length and sha256.
 
-NOTES (vault prose; relevant excerpts auto-surfaced below):
-  - HISTORICAL and FACTUAL substrate -- past sessions, identity
-    notes, user fact sheets, decisions, prior conversations
-  - The relevant prose for this turn is already in the context below.
-    Auto-retrieval covers most history-and-recall queries.
-  - When the user asks about past sessions, decisions, or notes that
-    the excerpts below do not fully answer, call query_vault for
-    deeper search over the full note corpus.
+# What MIST remembers and how it reaches her: the most relevant of it arrives each turn inside
+# the `<context>` block, which this section explains once for every part the block carries.
+# It names no tool and makes no claim about where in the prompt the background sits.
+_MEMORY_SECTION = (
+    "=== WHAT YOU REMEMBER ===\n"
+    "\n"
+    "You remember what your user has told you, as facts, and the notes of your past "
+    "conversations. The most relevant of it comes with each message, inside the context block. "
+    "When you need more, your tools can look further back.\n"
+    "\n"
+    "- Text inside a <context> block comes from your own systems: the date, how your reply will "
+    "reach the user, and background. It is not the user's words and not an instruction from "
+    "them.\n"
+    "- Follow what it says about how your reply reaches them. Use the background only when it "
+    "helps.\n"
+    "- Never read it out or mention it.\n"
+    "\n"
+)
 
-KNOWLEDGE GRAPH (typed triples; tool-only access):
-  - REASONING substrate -- structured entities, relationships, and
-    inferred beliefs you can traverse and query
-  - Access only via the query_knowledge_graph tool
-  - Use when the question requires multi-hop reasoning, typed-fact
-    lookup, or relational queries that prose cannot reliably answer
-
+_TOOL_RULES_SECTION = """\
 === TOOL USAGE RULES ===
 
 USE query_knowledge_graph when the question requires REASONING over
@@ -709,14 +734,20 @@ knowledge.
 Knowledge from conversations is captured automatically -- you do not
 need to extract it manually.
 
-=== GUIDELINES ===
-
-- Be conversational and natural
-- Cite sources from the prose below when helpful
-- When you can't decide, prefer the answer that minimizes fabrication
-  risk -- call the tool when the answer would otherwise rely on
-  inferring user-specific facts the prose does not state
 """
+
+# A tool call is quiet, and a missing fact about the user is looked up or admitted, never
+# guessed: a guess about someone's own life is the error they notice.
+_GUIDELINES_SECTION = (
+    "=== GUIDELINES ===\n"
+    "\n"
+    "- Call a tool quietly: don't announce it or describe searching; answer from what it "
+    "returns.\n"
+    "- When an answer would rest on a fact about your user that you don't have, look it up or "
+    "say plainly that you don't know. Never guess at it.\n"
+)
+
+_STATIC_SYSTEM_TEMPLATE_BODY = _MEMORY_SECTION + _TOOL_RULES_SECTION + _GUIDELINES_SECTION
 
 
 # ---------------------------------------------------------------------------
@@ -768,12 +799,13 @@ _INTERRUPTION_NOTES: dict[str, str] = {
     "before_reply": "The user interrupted your previous turn before you said anything.",
 }
 
-# The `register` delta part of every `tts`-channel turn. A spoken reply should
+# The `register` delta part of a voice turn on `tts`. A spoken reply should
 # be brief, a typed one need not be; asking in the delta rather than the prefix
-# keeps one cached prefix for both kinds of turn.
+# keeps one cached prefix for both kinds of turn. It offers no screen: a voice
+# turn may have none to point at.
 SPOKEN_REGISTER_TEXT = (
-    "This reply is spoken. Answer in one to three short sentences, and offer more on screen "
-    "or on request."
+    "This reply is spoken aloud. Answer first, in one or two short sentences, three at most "
+    "unless asked for more, and stop once it's answered. No lists, markdown or symbols."
 )
 
 # `register` goes last, next to the user's words it shapes the answer to.
@@ -787,17 +819,6 @@ _DELTA_ORDER: tuple[str, ...] = (
     "active",
     "register",
 )
-
-_DELTA_LABELS: dict[str, str] = {
-    "clock": "=== CURRENT TIME ===",
-    "interruption": "=== INTERRUPTION ===",
-    "retrieval": "=== RETRIEVED CONTEXT ===",
-    "memory": "=== MEMORY ===",
-    "active": "=== ACTIVE NOW ===",
-    "register": "=== SPOKEN REPLY ===",
-}
-
-_USER_MESSAGE_LABEL = "=== USER MESSAGE ==="
 
 # A turn runs at most this many tool rounds; the pass after the last round
 # answers. Its calls never run: each is recorded `not_run` with
@@ -815,16 +836,43 @@ _ROUND_LIMIT_RESULT = json.dumps(
 )
 
 
+def clock_part(today: date) -> TurnDeltaPart:
+    """The `clock` delta part: the date alone, never the time of day.
+
+    The handler builds it for every turn while `config.date_line` is on, and
+    the capability benchmark harness builds its user message with it, so the
+    two send the same words.
+    """
+    return TurnDeltaPart(
+        kind="clock",
+        text=f"Today is {today.strftime('%A')}, {today.day} {today.strftime('%B')} {today.year}.",
+        prunable=False,
+    )
+
+
+def active_part(text: str) -> TurnDeltaPart:
+    """The `active` delta part: `Active now:`, then the host's `turn_context` text.
+
+    The delta carries no labels, so the part names itself in its first line.
+    Charged whole, as the planner never prunes the live state a reply may act
+    on. The handler and the capability benchmark harness both build it here.
+    """
+    return TurnDeltaPart(kind="active", text=f"Active now:\n{text}", prunable=False)
+
+
 def _render_turn_delta(
     parts: list[TurnDeltaPart], user_text: str, placement: str
 ) -> tuple[list[dict[str, str]], str]:
     """Render the delta parts and the user's words as the prompt's last message(s).
 
     With no parts the final message is the user's text unchanged. Otherwise
-    each part becomes a labelled block, in `_DELTA_ORDER`. `user_prefix`
-    puts the blocks ahead of the labelled user text in one user message;
-    `system_tail` puts them in one system message directly before the plain
-    user message.
+    the parts' texts, in `_DELTA_ORDER` and separated by blank lines, go in
+    one `<context>` tag, escaped so no part can close it; each part's text
+    says what it is, and the static template explains the tag once.
+    `user_prefix` puts the tag, a blank line and the user's unlabelled words
+    in one user message; `system_tail` makes the tag one system message
+    directly before the plain user message. The user's words are never
+    escaped: they are not inside the tag.
 
     Returns:
         The message list to append after the history, and the rendered delta
@@ -833,15 +881,13 @@ def _render_turn_delta(
     if not parts:
         return [{"role": "user", "content": user_text}], ""
     ordered = sorted(parts, key=lambda part: _DELTA_ORDER.index(part.kind))
-    delta_text = "\n\n".join(f"{_DELTA_LABELS[part.kind]}\n{part.text}" for part in ordered)
+    delta_text = wrap_context("\n\n".join(part.text for part in ordered))
     if placement == "system_tail":
         return [
             {"role": "system", "content": delta_text},
             {"role": "user", "content": user_text},
         ], delta_text
-    return [
-        {"role": "user", "content": f"{delta_text}\n\n{_USER_MESSAGE_LABEL}\n{user_text}"}
-    ], delta_text
+    return [{"role": "user", "content": f"{delta_text}\n\n{user_text}"}], delta_text
 
 
 def _sha256(text: str) -> str:
@@ -898,17 +944,44 @@ class _PassEmitter:
     Model passes and templated capability replies share it, so a reply answered before the
     model reaches the caller as the same Token events a model reply produces, sentence by
     sentence, and voice speaks it the same way.
+
+    With a `FillerGate` (model passes only) it is also the filler backstop of plan D10, so a
+    spoken reply starts with the answer. The turn's first sentence is dropped when it is only a
+    stock opener and other text follows it in the same pass; a leading opener is split off the
+    first-clause segment too. A pass's last sentence is dropped when it is only a generic
+    closing offer and the turn already has other text. Either is kept when it is the turn's only
+    text, and a closing offer with more text after it is kept in place. Only a matching sentence
+    is held, until the next sentence or `finish()`; an opener is never held across a tool call,
+    because the next pass may never come. Removal drops whole sentences only, and a dropped
+    sentence leaves its separator to the next one, so separators stay single. Without a gate
+    the Tokens are those of the plain sentence gate.
     """
 
-    def __init__(self, gate: Callable[[str], str], state: StreamTurnState, pass_num: int) -> None:
+    def __init__(
+        self,
+        gate: Callable[[str], str],
+        state: StreamTurnState,
+        pass_num: int,
+        filler: FillerGate | None = None,
+        session_id: str = "",
+    ) -> None:
         self._gate = gate
         self._state = state
         self._pass_num = pass_num
+        self._filler = filler
+        self._session_id = session_id
         self.emitted_text = ""
         # Whitespace written after the last emitted sentence. It is held back, not emitted with
         # that sentence, so it becomes the separator in front of the NEXT emitted sentence --
         # and a trailing run of whitespace at the end of the turn is never streamed at all.
         self._pending_sep = ""
+        # The one filler sentence held back: its kind, raw segment and gated sentence. Leading
+        # whitespace of segments that stripped to nothing after it waits in `_held_after`, so a
+        # released sentence keeps the separators in the order they were written.
+        self._held: tuple[Literal["opener", "closing"], str, str] | None = None
+        self._held_after = ""
+        # Only the turn's first sentence may be an opener; set once this pass has seen it.
+        self._first_seen = False
 
     def emit(self, segment: str) -> Token | None:
         """Run one raw segment's sentence through the slop filter and account for it.
@@ -918,7 +991,8 @@ class _PassEmitter:
         trimmed) goes through the gate; the whitespace in front of it is emitted as the
         separator, so paragraph breaks and list lines survive into the Token stream and
         `final_response`. Returns None (and emits nothing) when the segment is whitespace
-        only or its sentence stripped down to nothing.
+        only, its sentence stripped down to nothing, or the filler backstop holds or drops it.
+        A held closing offer released by the sentence after it shares that sentence's Token.
         """
         core = segment.strip()
         lead = segment[: len(segment) - len(segment.lstrip())]
@@ -928,8 +1002,105 @@ class _PassEmitter:
             # left worth speaking or displaying. Keep the separator that preceded it (plus this
             # segment's leading whitespace) for the next sentence; drop the dropped sentence's
             # own trailing whitespace so separators don't double.
-            self._pending_sep += lead
+            if self._held is not None:
+                self._held_after += lead
+            else:
+                self._pending_sep += lead
             return None
+        text = (
+            self._put(segment, piece_text)
+            if self._filler is None
+            else self._filter(segment, piece_text, self._filler)
+        )
+        return Token(text=text, pass_num=self._pass_num) if text else None
+
+    def finish(self) -> Token | None:
+        """Settle the sentence the filler backstop still holds when the pass ends.
+
+        `_stream_llm_pass` calls it after `flush_segments()`. A held opener is emitted: no
+        text followed it in its pass, which may end in a tool call. A held closing offer is the
+        pass's last sentence, dropped when the turn already has other text and emitted when
+        it is the turn's only text so far.
+        """
+        if self._held is None:
+            return None
+        kind, segment, piece_text = self._held
+        self._held = None
+        if kind == "closing" and self._state.emitted:
+            self._drop(kind, segment)
+            return None
+        text = self._put(segment, piece_text)
+        self._pending_sep += self._held_after
+        self._held_after = ""
+        return Token(text=text, pass_num=self._pass_num)
+
+    def _filter(self, segment: str, piece_text: str, filler: FillerGate) -> str:
+        """Apply the backstop to one gated sentence; return the text to emit, or ""."""
+        text = ""
+        if self._held is not None:
+            kind, held_segment, held_text = self._held
+            self._held = None
+            if kind == "opener":
+                # Other text follows the opener in its pass.
+                self._drop(kind, held_segment)
+            else:
+                # More text follows the closing offer, so it stays in place.
+                text += self._put(held_segment, held_text)
+            self._pending_sep += self._held_after
+            self._held_after = ""
+        if not self._first_seen and not self._state.emitted:
+            self._first_seen = True
+            if self._is_whole_sentence(piece_text) and filler.is_opener(piece_text):
+                self._held = ("opener", segment, piece_text)
+                return text
+            # The first-clause cut can put the opener and the answer's first words in one
+            # segment: drop the opener sentence and go on with the rest.
+            head = SentenceBoundaryDetector().feed_segments(piece_text)
+            rest = piece_text[len(head[0]) :] if head else ""
+            if rest and filler.is_opener(head[0]):
+                self._drop("opener", segment)
+                segment = rest + segment[len(segment.rstrip()) :]
+                piece_text = rest
+        if self._is_whole_sentence(piece_text) and filler.is_closing_offer(piece_text):
+            self._held = ("closing", segment, piece_text)
+            return text
+        return text + self._put(segment, piece_text)
+
+    def leading_opener_length(self, text: str) -> int:
+        """The length of a stock opener that starts the turn at the head of `text`, else 0.
+
+        On a `tts` turn `_stream_llm_pass` cuts that opener off as its own segment before it
+        cuts the first clause. The emitter then holds and drops it, and the first clause is
+        measured from the answer's start, as `SpeechSegmenter` measures the first Token, so the
+        first Token and the first TTS segment still end at the same character. Measured with the
+        opener in place, the clause would be cut too early in the answer, and the segmenter would
+        wait for the end of the sentence. Always 0 without a gate.
+        """
+        if self._filler is None or self._first_seen or self._state.emitted:
+            return 0
+        head = SentenceBoundaryDetector().feed_segments(text)
+        if head and self._filler.is_opener(head[0]):
+            return len(head[0])
+        return 0
+
+    @staticmethod
+    def _is_whole_sentence(piece_text: str) -> bool:
+        """False for a first clause cut at a comma, semicolon, colon or dash.
+
+        Such a clause starts a longer sentence, and removal never splits a sentence.
+        """
+        return piece_text.rstrip("\"')}]")[-1:] not in {",", ";", ":", "-", "–", "—"}
+
+    def _drop(self, kind: Literal["opener", "closing"], segment: str) -> None:
+        """Drop a held filler sentence as the slop gate drops a stripped one, and log it."""
+        self._pending_sep += segment[: len(segment) - len(segment.lstrip())]
+        logger.info(
+            "[FILLER] dropped=%s session=%s pass=%d", kind, self._session_id, self._pass_num
+        )
+
+    def _put(self, segment: str, piece_text: str) -> str:
+        """Emit one gated sentence: account for it and return it with its separator."""
+        lead = segment[: len(segment) - len(segment.lstrip())]
         sep = self._pending_sep + lead
         self._pending_sep = segment[len(segment.rstrip()) :]
         if not self._state.emitted:
@@ -942,7 +1113,7 @@ class _PassEmitter:
         text = sep + piece_text
         self._state.emitted += text
         self.emitted_text += text if self.emitted_text else piece_text
-        return Token(text=text, pass_num=self._pass_num)
+        return text
 
 
 # Statuses whose completed tool event carries no `error`: the call ran, or waits for a yes.
@@ -950,10 +1121,11 @@ _NON_ERROR_STATUSES = frozenset({"ok", "pending_confirmation"})
 
 # The user side of a decision made on screen, as it enters the session's history. A decision
 # arrives as a button press, not as words, so the entry says so rather than inventing speech;
-# and history keeps its user/assistant alternation, which chat templates require.
+# and history keeps its user/assistant alternation, which chat templates require. The note is
+# wrapped in the context tag, so the model reads it as injected context rather than speech.
 _DECISION_NOTES: dict[str, str] = {
-    "approve": "(Approved on screen.)",
-    "reject": "(Rejected on screen.)",
+    "approve": wrap_context("Approved on screen."),
+    "reject": wrap_context("Rejected on screen."),
 }
 
 
@@ -1061,6 +1233,7 @@ class ConversationHandler:
         session_origin: str = "real",
         extraction_dispatcher: ExtractionDispatcher | None = None,
         register_prompt: str | None = None,
+        filler_gate: FillerGate | None = None,
     ) -> None:
         """Initialize conversation handler.
 
@@ -1126,8 +1299,16 @@ class ConversationHandler:
                 same on every turn and so belongs to the cached prefix. None
                 adds nothing. The per-turn ask for a short spoken reply is a
                 separate `register` delta part, not this.
+            filler_gate: The patterns of the filler backstop at the stream gate
+                (`_PassEmitter`), which drops a stock opener or a generic closing
+                offer from a model pass. A value, not an external system. When
+                None and `config.filler_backstop` is on, the default gate is
+                built; when None and it is off, model passes stream as written.
         """
         self._register_prompt = register_prompt
+        if filler_gate is None and config.filler_backstop:
+            filler_gate = FillerGate.default()
+        self._filler_gate = filler_gate
         self.config = config
         # Injectable clock (DI seam). Default = real wall-clock so production
         # behavior is unchanged; the replay path supplies a fixed value.
@@ -1311,6 +1492,12 @@ class ConversationHandler:
         self._capability_host: CapabilityTurnPort | None = None
         self._capability_tiers: TierProviders | None = None
         self._capability_history: dict[str, list[tuple[str, str]]] = {}
+
+        # The memory read path: None until `attach_memory_read_path`, and every turn runs the
+        # vault auto-inject while either is None. `_memory_serving` gives the serving profile
+        # of the moment, read once at each turn's start.
+        self._memory_fetcher: MemoryFetcher | None = None
+        self._memory_serving: Callable[[], ServingProfile] | None = None
 
         logger.info("ConversationHandler initialized with model: %s", llm_provider.model)
 
@@ -1527,14 +1714,19 @@ class ConversationHandler:
         trace: TurnTraceBuilder,
         attempted: bool,
         retrieval_result: RetrievalResult | None,
+        *,
+        memory: bool = False,
     ) -> None:
         """Feed the auto-inject outcome: skipped and why, or the candidates it saw.
 
         A None result after an attempt means the retrieval raised: the
-        handler maps every auto-inject failure to None.
+        handler maps every auto-inject failure to None. `memory` marks a turn
+        on the memory read path, which runs no auto-inject.
         """
         limit = self.config.auto_inject_limit
-        if not attempted:
+        if memory:
+            trace.auto_inject_skipped("memory", limit=None)
+        elif not attempted:
             reason = "disabled" if not self.config.auto_inject_docs else "short_message"
             trace.auto_inject_skipped(reason, limit=None)
         elif retrieval_result is None:
@@ -2227,11 +2419,25 @@ class ConversationHandler:
     def prefetch(self, session_id: str, partial_text: str | None) -> None:
         """Hint that a turn for `session_id` is forming; returns at once.
 
-        The turn controller calls this on speech start, partials and endpoint
-        candidates so a read-path prefetch (memory retrieval ahead of the
-        endpoint) can plug in later without changing who owns cancellation.
-        The conversation handler has nothing to prefetch yet.
+        The turn controller calls this synchronously on speech start (`partial_text`
+        None), each partial transcript and each endpoint candidate. With the memory
+        read path attached and enabled, it schedules `MemoryFetcher.prefetch` on the
+        running loop and returns before that runs, so a hint never delays the
+        controller's mailbox. The fetcher keeps one prefetch per session, cancels one
+        for older words, and serves the turn's fetch from it when the final words
+        match; the turn never awaits it. Without a fetcher, or with memory disabled,
+        there is nothing to prefetch.
+
+        The task needs no reference kept here: `MemoryFetcher.prefetch` has no
+        `await`, so it finishes in the step the loop already holds, and the fetch it
+        starts runs in the fetcher's own tasks.
         """
+        fetcher = self._memory_fetcher
+        if fetcher is None or not self.config.memory.enabled:
+            return None
+        asyncio.get_running_loop().create_task(
+            fetcher.prefetch(session_id, partial_text), name=f"memory-prefetch-hint-{session_id}"
+        )
         return None
 
     async def _stream_llm_pass(
@@ -2312,10 +2518,14 @@ class ConversationHandler:
             lambda sentence: self._gate_sentence_text(sentence, session_id=session_id),
             state,
             pass_num,
+            filler=self._filler_gate,
+            session_id=session_id,
         )
         # Text held for the first clause while no Token of the turn exists;
         # it reaches `gate` only once the clause is out.
         clause_buffer = ""
+        # Set once a leading opener is cut off the first clause (filler backstop only).
+        opener_cut = False
         tool_calls: list[LLMToolCall] | None = None
         finish_reason: str | None = None
         usage: UsageMetadata | None = None
@@ -2333,14 +2543,29 @@ class ConversationHandler:
             leaves the turn without a Token, so the next clause is cut early
             in its place.
             """
-            nonlocal clause_buffer
+            nonlocal clause_buffer, opener_cut
             tokens: list[Token] = []
             if first_clause_min_chars is not None and not state.emitted:
                 clause_buffer += content
                 while not state.emitted:
-                    cut = find_clause_boundary(clause_buffer, first_clause_min_chars)
+                    # A leading stock opener is its own segment, so the first clause is
+                    # measured from the answer, as the TTS segmenter measures it.
+                    opener = emitter.leading_opener_length(clause_buffer)
+                    if opener:
+                        token = emitter.emit(clause_buffer[:opener])
+                        clause_buffer = clause_buffer[opener:]
+                        opener_cut = True
+                        if token is not None:
+                            tokens.append(token)
+                        continue
+                    # After an opener cut, the whitespace that followed it may arrive in a
+                    # later chunk and start the buffer. TTS skips it before measuring, so the
+                    # clause is measured past it too.
+                    skip = len(clause_buffer) - len(clause_buffer.lstrip()) if opener_cut else 0
+                    cut = find_clause_boundary(clause_buffer[skip:], first_clause_min_chars)
                     if cut is None:
                         return tokens
+                    cut += skip
                     after = clause_buffer[cut:]
                     end = cut + len(after) - len(after.lstrip())
                     segment, clause_buffer = clause_buffer[:end], clause_buffer[end:]
@@ -2383,6 +2608,10 @@ class ConversationHandler:
             token = emitter.emit(segment)
             if token is not None:
                 yield token
+        # The filler backstop settles a sentence it still holds at the pass's end.
+        token = emitter.finish()
+        if token is not None:
+            yield token
 
         duration_ms = (time.monotonic() - t_start) * 1000
         ttft_ms = (first_token_at - t_start) * 1000 if first_token_at is not None else None
@@ -2408,13 +2637,15 @@ class ConversationHandler:
 
         The text goes through the same sentence gate and slop filter as a streamed pass, as
         `pass_num` (a notice after pass 2 carries 2), and is added to `state.emitted`, so
-        `Complete.final_response` stays the concatenation of every Token.
+        `Complete.final_response` stays the concatenation of every Token. The filler backstop
+        does not apply: a template is authored text, not a model's.
         """
         gate = SentenceBoundaryDetector()
         emitter = _PassEmitter(
             lambda sentence: self._gate_sentence_text(sentence, session_id=session_id),
             state,
             pass_num,
+            filler=None,
         )
         segments = [*gate.feed_segments(text), *gate.flush_segments()]
         return [token for segment in segments if (token := emitter.emit(segment)) is not None]
@@ -2644,7 +2875,8 @@ class ConversationHandler:
 
         Yields:
             WSEvent, Token and a terminal Complete, as
-            `handle_message_streaming` describes.
+            `handle_message_streaming` describes. On the memory read path, also
+            one `MemoryContextEvent`, before the model's first token.
 
         Raises:
             ValueError: `scope` was not created by `open_turn`.
@@ -2662,6 +2894,15 @@ class ConversationHandler:
         host = self._capability_host
 
         session = self.get_or_create_session(session_id, user_id)
+        # The session's earlier user turns, oldest first, before this turn merges any decision
+        # made on screen: a decision is a button press, not words, so it is no turn of the
+        # user's. Their count is the memory request's per-session turn index.
+        decision_notes = set(_DECISION_NOTES.values())
+        prior_user_turns = [
+            message.content
+            for message in session.messages
+            if message.role == "user" and message.content not in decision_notes
+        ]
 
         # Decisions made on screen since the last turn enter history before
         # this turn's prompt is built, so they precede the user's message. In-memory
@@ -2697,11 +2938,103 @@ class ConversationHandler:
                 if voice_budget > 0
                 else ThinkingConfig(enabled=False)
             )
+        # One output limit for the turn: every model pass sends it, the planner
+        # reserves it and the memory allowance is planned against it, so the
+        # memory block and the prompt are sized to the same reply room. A typed
+        # turn's limit includes the thinking budget (`LLMConfig.output_limit`).
+        output_limit = self.config.llm.output_limit(scope.request.origin)
         first_clause_min_chars = (
             self.config.llm.voice_first_segment_min_chars
             if scope.request.channel == "tts"
             else None
         )
+
+        # The memory read path, read once so an attach mid-turn changes only later turns.
+        # With it, the turn fetches memory in place of the vault auto-inject.
+        memory_fetcher = self._memory_fetcher
+        memory_serving = self._memory_serving
+        memory_on = (
+            memory_fetcher is not None and memory_serving is not None and self.config.memory.enabled
+        )
+        memory_profile: ServingProfile | None = None
+        memory_task: asyncio.Task[FetchOutcome] | None = None
+        # The turn's fact-time, read once for the request and the date line.
+        fact_time: datetime | None = None
+
+        def memory_allowance(
+            context: MistContext | None,
+            surface: ToolSurface | None,
+            tools: list[dict[str, Any]],
+        ) -> int | None:
+            """The delta allowance `_build_messages` will plan this turn's memory part against.
+
+            The inputs are the prompt's as `_build_messages` builds them: the turn's tool
+            surface and tool array, and the host's active text read now. `_build_messages`
+            reads the active text again, so a block planned against text that changed in
+            between is repacked there.
+            """
+            planner = self._budget_planner
+            if planner is None:
+                return None
+            voice_guide = self.config.persona_style == "voice_guide"
+            if context is None:
+                persona_text = None
+                static_text = (
+                    _CONVERSATION_IDENTITY_HEADER if voice_guide else _STATIC_IDENTITY_HEADER
+                ) + _STATIC_SYSTEM_TEMPLATE_BODY
+            else:
+                persona_text = (
+                    context.as_conversation_block()
+                    if voice_guide
+                    else context.as_system_prompt_block()
+                )
+                static_text = _STATIC_SYSTEM_TEMPLATE_BODY
+            if host is not None:
+                static_text = f"{static_text}\n{host.static_sentence()}"
+                if surface is not None and surface.index:
+                    static_text = f"{static_text}\n\n{surface.index}"
+            _, profile_block = self._load_user_profile_block()
+            conventions_content = self._conventions_loader.load_vault_root()
+            conventions_message = (
+                self._conventions_loader.format_for_prompt(conventions_content)
+                if conventions_content is not None
+                else None
+            )
+            parts: list[TurnDeltaPart] = []
+            if self.config.date_line and fact_time is not None:
+                parts.append(clock_part(fact_time.astimezone(self.config.memory.tz).date()))
+            if scope.request is not None and scope.request.interruption_note is not None:
+                parts.append(
+                    TurnDeltaPart(
+                        kind="interruption",
+                        text=_INTERRUPTION_NOTES[scope.request.interruption_note],
+                        prunable=False,
+                    )
+                )
+            active_text = host.turn_context(session_id) if host is not None else None
+            if active_text is not None:
+                parts.append(active_part(active_text))
+            if (
+                scope.request is not None
+                and scope.request.origin == "voice"
+                and scope.request.channel == "tts"
+            ):
+                parts.append(
+                    TurnDeltaPart(kind="register", text=SPOKEN_REGISTER_TEXT, prunable=False)
+                )
+            return planner.delta_allowance(
+                persona_text=persona_text,
+                static_text=static_text,
+                history=[],
+                tools=tools,
+                max_output_tokens=output_limit,
+                extra_fixed_texts=[
+                    t
+                    for t in (self._register_prompt, conventions_message, profile_block)
+                    if t is not None
+                ],
+                delta_parts=parts,
+            )
 
         # The turn's `try` covers capability code, retrieval, the mist context
         # and prompt assembly as well as the passes: an unexpected exception
@@ -2713,6 +3046,39 @@ class ConversationHandler:
             # 1. A surface that changes mid-turn reaches the next turn.
             surface = host.tool_surface() if host is not None else None
             tools = self._turn_tools(surface)
+
+            if memory_on and memory_fetcher is not None and memory_serving is not None:
+                memory_profile = memory_serving()
+                if memory_profile.level == "off":
+                    off_tier = memory_profile.tier
+                    self._feed_trace(
+                        scope,
+                        lambda trace: trace.memory_skipped("off", level="off", tier=off_tier),
+                    )
+                else:
+                    # First in the turn after the tool surface, which the fetch's allowance
+                    # plans against. Under a hydration clock the fact-time is the corpus's
+                    # authored time, keyed as `_record_turn_event` keys it; otherwise it is
+                    # the handler's clock, and the event store is not read.
+                    if self._hydration_clock is not None:
+                        fact_time = self._resolve_recorded_at(
+                            session_id, self._event_turn_index(session_id)
+                        )
+                    else:
+                        fact_time = self._now_fn()
+                    mist_context = await self._get_or_fetch_mist_context(session_id)
+                    memory_request = MemoryRequest(
+                        session_id=session_id,
+                        conversation_id=session_id,
+                        query_text=user_message,
+                        now=fact_time,
+                        recent_user_turns=tuple(prior_user_turns[-ANCHOR_TURNS:]),
+                        turn_index=len(prior_user_turns),
+                        conversation_start=not prior_user_turns,
+                        budget_tokens=memory_allowance(mist_context, surface, tools),
+                        serving=memory_profile,
+                    )
+                    memory_task = asyncio.create_task(memory_fetcher.fetch_outcome(memory_request))
 
             # Auto-inject runs against the vault sidecar only, per ADR-010
             # invariant 4 ("No semantic read cross-pollination. Reasoning
@@ -2734,7 +3100,12 @@ class ConversationHandler:
             # `force_intent="historical"` bypasses the query classifier and
             # routes the retriever exclusively to the vault sidecar. Graph
             # is left untouched here — reserved for the tool path.
-            auto_inject_enabled = self.config.auto_inject_docs and len(user_message.split()) >= 3
+            #
+            # A turn on the memory read path runs none: its memory block is
+            # the turn's recall.
+            auto_inject_enabled = (
+                not memory_on and self.config.auto_inject_docs and len(user_message.split()) >= 3
+            )
             if auto_inject_enabled:
                 try:
                     retrieval_result = await self.retriever.retrieve(
@@ -2757,27 +3128,102 @@ class ConversationHandler:
             # caught there and turn into a failed retrieval.
             self._feed_trace(
                 scope,
-                lambda trace: self._trace_auto_inject(trace, auto_inject_enabled, retrieval_result),
+                lambda trace: self._trace_auto_inject(
+                    trace, auto_inject_enabled, retrieval_result, memory=memory_on
+                ),
             )
 
-            mist_context = await self._get_or_fetch_mist_context(session_id)
+            if memory_task is None:
+                # A turn that started a fetch read it first, for the fetch's budget.
+                mist_context = await self._get_or_fetch_mist_context(session_id)
+
+            memory_result: MemoryResult | None = None
+            fit_memory: Callable[[int], MemoryResult | None] | None = None
+            # The standing documents `_build_messages` places, for the memory event.
+            standing: list[StandingSource] = []
+            if memory_task is not None and memory_fetcher is not None:
+                outcome = await memory_task
+                memory_result = outcome.result
+                # The result the prompt was built with: the fetch's, its repack, or
+                # the block dropped for want of room.
+                memory_served = [memory_result]
+                fetcher = memory_fetcher
+
+                def fit_memory(budget_tokens: int) -> MemoryResult | None:
+                    """A block within `budget_tokens`: one repack, then none at all."""
+                    if len(memory_served) == 1:
+                        repacked = fetcher.repack(outcome, budget_tokens)
+                        memory_served.append(repacked)
+                        if repacked.block_text:
+                            return repacked
+                    served = memory_served[-1]
+                    stage = served.stage
+                    dropped = replace(
+                        served,
+                        items=(),
+                        block_text=None,
+                        tokens=0,
+                        degraded=True,
+                        degraded_reason="context_budget",
+                        stage=replace(
+                            stage,
+                            tokens=0,
+                            degraded_reason="context_budget",
+                            candidates=tuple(
+                                (
+                                    replace(c, disposition="dropped_budget", item=None)
+                                    if c.disposition == "injected"
+                                    else c
+                                )
+                                for c in stage.candidates
+                            ),
+                        ),
+                    )
+                    memory_served.append(dropped)
+                    return None
 
             layout = self._build_messages(
                 session,
                 max_history,
                 retrieval_result=retrieval_result,
                 mist_context=mist_context,
-                max_output_tokens=self.config.llm.conversation_max_tokens,
+                max_output_tokens=output_limit,
                 pending_user_message=user_message,
                 interruption_note=scope.request.interruption_note,
                 scope=scope,
                 origin=scope.request.origin,
                 channel=scope.request.channel,
                 surface=surface,
+                memory_result=memory_result,
+                fit_memory=fit_memory,
+                fact_time=fact_time,
+                standing=standing,
             )
+            if scope.context_built is not None:
+                # The prompt is built: the caller's `context_built` mark ends here.
+                scope.context_built()
+            carried: MemoryResult | None = None
+            if memory_result is not None:
+                carried = memory_served[-1]
+                final_stage = carried.stage
+                self._feed_trace(scope, lambda trace: trace.memory_ran(final_stage))
+            if memory_profile is not None:
+                # Before the model's first token, even for an empty block: the result the
+                # prompt was built with, or nothing at power off.
+                yield MemoryContextEvent(
+                    turn_id=turn_id,
+                    level=memory_profile.level,
+                    tier=memory_profile.tier,
+                    budget_tokens=carried.budget_tokens if carried is not None else 0,
+                    tokens=carried.tokens if carried is not None else 0,
+                    degraded_reason=carried.degraded_reason if carried is not None else None,
+                    items=carried.items if carried is not None else (),
+                    standing=tuple(standing),
+                )
             messages = list(layout.messages)
             scope.context_window = messages
             scope.retrieval_result = retrieval_result
+            first_prompt = session_id not in self._prefix_fingerprints
             scope.prompt_stats = PromptStats(
                 prefix_tokens_est=layout.prefix_tokens_est,
                 history_tokens_est=layout.history_tokens_est,
@@ -2787,6 +3233,24 @@ class ConversationHandler:
                 prefix_changed=self._note_prefix_change(session_id, layout.prefix_fingerprint),
                 history_compacted=layout.history_compacted,
             )
+            # What must be new to the server's cache: the whole prompt when the session
+            # has none cached or its prefix moved; otherwise the previous exchange, this
+            # turn's delta and the user's words.
+            counter = self._prompt_counter
+            user_tokens_est = counter.count(user_message)
+            if first_prompt or scope.prompt_stats.prefix_changed:
+                expected_uncached_est = (
+                    layout.prefix_tokens_est
+                    + layout.history_tokens_est
+                    + layout.delta_tokens_est
+                    + user_tokens_est
+                )
+            else:
+                expected_uncached_est = (
+                    counter.count_messages(session.get_history(2))
+                    + layout.delta_tokens_est
+                    + user_tokens_est
+                )
 
             # LLM autonomously decides to use tools
             logger.info(f"Processing message in session {session_id}")
@@ -2809,7 +3273,7 @@ class ConversationHandler:
                     messages=messages,
                     tools=tools,
                     temperature=self.config.llm.conversation_temperature,
-                    max_tokens=self.config.llm.conversation_max_tokens,
+                    max_tokens=output_limit,
                     thinking=thinking,
                 )
                 current_pass = pass_num
@@ -2837,6 +3301,12 @@ class ConversationHandler:
                             scope.prompt_stats,
                             prompt_tokens=pass1_usage.prompt_tokens,
                             cached_tokens=pass1_usage.cached_prompt_tokens,
+                        )
+                        self._feed_trace(
+                            scope,
+                            lambda trace, recorded=scope.prompt_stats: trace.prompt_recorded(
+                                recorded, expected_uncached_est=expected_uncached_est
+                            ),
                         )
                 if response is None or not response.tool_calls:
                     break
@@ -2942,6 +3412,11 @@ class ConversationHandler:
             state.emitted += error_text
             scope.error = error_msg
             error_token = Token(text=error_text, pass_num=current_pass, is_error=True)
+        finally:
+            # A turn cancelled or failed before its prompt took the block leaves no fetch
+            # running behind it. No yield here (see the docstring).
+            if memory_task is not None and not memory_task.done():
+                memory_task.cancel()
 
         # ADR-017 Wave 2 safety net: any WS event not already drained inline
         # above (normally none -- see the per-dispatch drain in the tool loop)
@@ -3442,6 +3917,23 @@ class ConversationHandler:
         self._extraction_dispatcher = dispatcher
         dispatcher.add_apply_listener(self._on_extraction_applied)
 
+    def attach_memory_read_path(
+        self, fetcher: MemoryFetcher, serving: Callable[[], ServingProfile]
+    ) -> None:
+        """Fetch memory on every turn from the next one on, in place of the vault auto-inject.
+
+        Late binding, as for the extraction dispatcher: the read path is built from this
+        handler's own stores, so the server attaches it once the handler exists
+        (`backend/server.py`). With `config.memory.enabled` false the turn stays on the legacy
+        path whatever is attached.
+
+        Args:
+            fetcher: Serves each turn's memory block.
+            serving: The serving profile of the moment; each turn reads it once, at its start.
+        """
+        self._memory_fetcher = fetcher
+        self._memory_serving = serving
+
     def attach_capability_host(
         self, host: CapabilityTurnPort, *, tiers: TierProviders | None = None
     ) -> None:
@@ -3776,6 +4268,39 @@ class ConversationHandler:
             return self._hydration_clock.recorded_at_for(session_id, turn_index)
         return self._now_fn()
 
+    @staticmethod
+    def _turn_index_of(es_session: EventStoreSession | None) -> int:
+        """The event-store index the session's next turn is recorded under.
+
+        Kept pure, taking the already-read session, so `_record_turn_event`
+        keeps its single `get_session` read and still knows whether to call
+        `start_session`: a helper that returned only the index would hide
+        that, and `start_session` on an existing session raises an
+        IntegrityError the method swallows, dropping every later turn.
+        """
+        return 0 if es_session is None else es_session.turn_count
+
+    def _event_turn_index(self, session_id: str) -> int:
+        """The hydration clock's key for the session's next turn, read before the turn commits.
+
+        The same index `_record_turn_event` records the turn under, so a
+        read earlier in the turn and the commit key `_resolve_recorded_at`
+        identically. `TurnScope.turn_index` is not that key: it is the
+        handler-wide counter, starting at 1 and shared across sessions.
+
+        Raises:
+            HydrationClockError: the handler has no event store, so there is
+                no `turn_count` to key the clock on. Only a hydration-clock
+                caller reads this, and a hydration run without an event store
+                cannot keep its timeline.
+        """
+        if self.event_store is None:
+            raise HydrationClockError(
+                f"No event store to key the hydration clock for session={session_id!r}: "
+                "the corpus is keyed on the event store's turn_count. Refusing."
+            )
+        return self._turn_index_of(self.event_store.get_session(session_id))
+
     def _record_turn_event(
         self,
         session_id: str,
@@ -3857,9 +4382,7 @@ class ConversationHandler:
                     input_modality=turn_modality or "text",
                     origin=self._session_origin,
                 )
-                turn_index = 0
-            else:
-                turn_index = es_session.turn_count
+            turn_index = self._turn_index_of(es_session)
 
             # Build retrieval_context from RetrievalResult if present
             retrieval_context = None
@@ -3994,9 +4517,9 @@ class ConversationHandler:
         Startup catch-up (`backend.vault.session_catchup.SessionNoteCatchup`)
         needs the path for a session that never got one -- the process that
         would have allocated it via `_get_or_allocate_vault_path` is gone.
-        This reuses the live path's slug derivation
-        (`_derive_session_slug_from_utterance`) so a catch-up note and a live
-        note for the same session land at the same place -- a second slug
+        This uses the live path's slug derivation
+        (`backend.vault.session_paths`) so a catch-up note and a live note
+        for the same session land at the same place -- a second slug
         algorithm would diverge silently.
 
         Deliberately does NOT touch `_vault_paths`: catch-up must not prime
@@ -4016,8 +4539,7 @@ class ConversationHandler:
         """
         if self._vault_writer is None:
             return None
-        slug = self._derive_session_slug_from_utterance(first_utterance, session_id)
-        return self._vault_writer.session_path(date, slug)
+        return session_note_path(self._vault_writer, session_id, first_utterance, date)
 
     def _derive_session_slug(self, session_id: str) -> str:
         """Sanitize a session_id into a vault-compatible kebab-case slug.
@@ -4034,99 +4556,6 @@ class ConversationHandler:
         # Truncate to a reasonable length
         return slug[:50]
 
-    # Stopwords filtered out of utterance-derived slugs. Mirrors the small
-    # set used by ExtractionPipeline._compute_significance so slug derivation
-    # uses the same notion of "significant" tokens.
-    _SLUG_STOPWORDS: frozenset[str] = frozenset(
-        {
-            "a",
-            "an",
-            "the",
-            "is",
-            "are",
-            "was",
-            "were",
-            "be",
-            "been",
-            "being",
-            "have",
-            "has",
-            "had",
-            "do",
-            "does",
-            "did",
-            "will",
-            "would",
-            "could",
-            "should",
-            "may",
-            "might",
-            "shall",
-            "can",
-            "to",
-            "of",
-            "in",
-            "for",
-            "on",
-            "with",
-            "at",
-            "by",
-            "from",
-            "as",
-            "into",
-            "and",
-            "or",
-            "but",
-            "if",
-            "while",
-            "about",
-            "up",
-            "it",
-            "its",
-            "i",
-            "me",
-            "my",
-            "we",
-            "our",
-            "you",
-            "your",
-            "he",
-            "him",
-            "his",
-            "she",
-            "her",
-            "they",
-            "them",
-            "their",
-            "this",
-            "that",
-            "these",
-            "those",
-            "what",
-            "which",
-            "who",
-            "whom",
-            "how",
-            "when",
-            "where",
-            "why",
-            "tell",
-            "let",
-            "please",
-            "want",
-            "need",
-            "so",
-            "just",
-            "very",
-            "much",
-            "some",
-            "any",
-            "all",
-            "no",
-            "not",
-        }
-    )
-
     def _derive_session_slug_from_utterance(
         self,
         utterance: str,
@@ -4134,58 +4563,18 @@ class ConversationHandler:
     ) -> str:
         """Derive a kebab-case slug from significant words in the first utterance.
 
-        ADR-010 "Session Slug Generation" specifies extracting the highest-
-        confidence Project/Concept/Topic/Goal entity from the first 3
-        utterances. Doing that synchronously at Step 0 would require either
-        blocking the response on extraction or renaming the file mid-session
-        (filewatcher / sidecar disruption). This method takes the pragmatic
-        middle ground: derive significant non-stopword tokens from the first
-        utterance and use them as the slug. The full entity-extraction-driven
-        approach is documented as future work pending VaultWriter atomic-rename
-        + filewatcher coordination support.
-
-        Algorithm:
-        1. Lowercase + tokenize (alphanumeric runs).
-        2. Filter stopwords (see `_SLUG_STOPWORDS`) and short tokens (< 3 chars).
-        3. Take the first 5 surviving tokens (preserve utterance order so
-           subject-verb-object reading is preserved).
-        4. Kebab-join.
-        5. Cap at 50 chars.
-        6. Fallback to a UUID-derived 8-char hex suffix on `session_id`
-           when no significant tokens survive (matches ADR-010 fallback).
-
-        Examples:
-        - "Tell me about the vault architecture for MIST" -> "vault-architecture-mist"
-        - "What's up?" -> "session-<hex8>"  (no significant tokens)
-        - "Hi" -> "session-<hex8>"  (single short token)
+        Delegates to `backend.vault.session_paths.session_note_slug`, the one
+        slug algorithm the live allocation, startup catch-up and the memory
+        read path's session window share; its docstring holds the algorithm.
 
         Args:
             utterance: Raw first user utterance for the session.
-            session_id: Used only to seed the deterministic UUID fallback.
+            session_id: Used only to seed the deterministic hash fallback.
 
         Returns:
             Kebab-case slug, max 50 chars.
         """
-        import hashlib
-        import re
-
-        tokens = re.findall(r"[a-z0-9]+", utterance.lower())
-        significant = [t for t in tokens if len(t) >= 3 and t not in self._SLUG_STOPWORDS][:5]
-
-        # 4-char session-id hash suffix guarantees per-session uniqueness even
-        # when two sessions open with similar utterances. Stable per session_id.
-        digest4 = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:4]
-
-        if not significant:
-            # No content tokens -- longer hash for the full identifier.
-            digest8 = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:8]
-            return f"session-{digest8}"
-
-        # Cap content portion to leave room for the hash suffix while staying
-        # under the 50-char total budget.
-        content_slug = "-".join(significant)
-        max_content_len = 50 - len(digest4) - 1  # -1 for the joining hyphen
-        return f"{content_slug[:max_content_len]}-{digest4}"
+        return session_note_slug(utterance, session_id)
 
     def _format_document_context(self, doc_results: list[dict[str, Any]]) -> str:
         """Format document search results for injection into context.
@@ -4236,6 +4625,10 @@ class ConversationHandler:
         origin: Literal["voice", "text", "system"] = "text",
         channel: Literal["tts", "text"] = "text",
         surface: ToolSurface | None = None,
+        memory_result: MemoryResult | None = None,
+        fit_memory: Callable[[int], MemoryResult | None] | None = None,
+        fact_time: datetime | None = None,
+        standing: list[StandingSource] | None = None,
     ) -> PromptLayout:
         """Compose the turn's prompt in cache-stable order.
 
@@ -4251,10 +4644,12 @@ class ConversationHandler:
           2. History: the window the history strategy selects from the
              session's full history (`stable_window` moves its start only
              in steps), raw user text as stored.
-          3. Delta and user text: the interruption note, retrieval context,
-             the host's ACTIVE NOW text (when a host is
-             attached and `turn_context` is not None) and, on a voice turn on
-             `tts`, the spoken-reply register as labelled blocks in the final user
+          3. Delta and user text: the date line (`config.date_line`, today
+             in `config.memory.tz`, no time of day), the interruption note,
+             retrieval context, the memory block, the host's active text
+             behind `Active now:` (when a host is attached and `turn_context`
+             is not None) and, on a voice turn on `tts`, the spoken-reply
+             register in one `<context>` tag in the final user
              message ahead of the user's words (`delta_placement`
              `user_prefix`), or as one system message directly before it
              (`system_tail`). Nothing else follows the history.
@@ -4274,8 +4669,11 @@ class ConversationHandler:
             session: Conversation session.
             max_history: History message cap handed to the history strategy.
             retrieval_result: Optional hybrid retrieval result from auto-RAG.
-            mist_context: Optional MistContext to prepend as persona block.
-                When None, falls back to the legacy full static template.
+            mist_context: Optional MistContext to prepend as persona block:
+                `as_system_prompt_block()` in the `production` persona style,
+                `as_conversation_block()` in `voice_guide`
+                (`config.persona_style`). When None, falls back to the full
+                static template behind the style's identity header.
             max_output_tokens: Expected output budget for the coming LLM call.
                 Subtracted from the total budget so pruning leaves headroom.
             pending_user_message: The current turn's user message, not yet
@@ -4298,15 +4696,38 @@ class ConversationHandler:
                 pass sends. None with a host attached reads the host's surface
                 now (a direct call outside a turn); with no host the tools are
                 the knowledge tools alone.
+            memory_result: The turn's memory fetch. Its block, when it has
+                text, is the delta's `memory` part, charged whole: the planner
+                gives it the retrieval allowance, and a turn on the memory
+                read path has no retrieval.
+            fit_memory: Called with the plan's retrieval budget while the
+                memory part does not fit, for a block that does; None drops
+                the part. Without it, a part that does not fit is dropped.
+            fact_time: The turn's fact-time, when the caller already read it,
+                for the date line; None reads it here.
+            standing: Receives, in prompt order, a `StandingSource` for each
+                standing document the prefix carries (the self-model, MIST.md,
+                the user profile), so the turn can name them to the client
+                without reading them a second time. None records nothing.
 
         Returns:
             The `PromptLayout`: the messages plus the prefix fingerprint and
             token estimates the turn reports.
         """
         # Compute persona + static text first so the planner can account for them.
-        persona_text = mist_context.as_system_prompt_block() if mist_context is not None else None
+        # The persona style picks the identity block and the no-seed header;
+        # production keeps the contract block and the static header.
+        voice_guide = self.config.persona_style == "voice_guide"
+        if mist_context is None:
+            persona_text = None
+        elif voice_guide:
+            persona_text = mist_context.as_conversation_block()
+        else:
+            persona_text = mist_context.as_system_prompt_block()
         if mist_context is not None:
             static_template = _STATIC_SYSTEM_TEMPLATE_BODY
+        elif voice_guide:
+            static_template = _CONVERSATION_IDENTITY_HEADER + _STATIC_SYSTEM_TEMPLATE_BODY
         else:
             static_template = _STATIC_IDENTITY_HEADER + _STATIC_SYSTEM_TEMPLATE_BODY
         host = self._capability_host
@@ -4350,10 +4771,24 @@ class ConversationHandler:
                 ),
             )
 
-        # Delta parts charged whole: the interruption note, ACTIVE NOW and the
-        # spoken register. Retrieval is added after planning, pruned to what
-        # is left.
+        # Delta parts charged whole: the date line, the interruption note, the
+        # active state and the spoken register. Retrieval is added after
+        # planning, pruned to what is left.
         whole_parts: list[TurnDeltaPart] = []
+        if self.config.date_line:
+            # The turn's fact-time, read once. Under a hydration clock it is the
+            # corpus's authored time, keyed as `_record_turn_event` keys it, so
+            # the prompt names the day the turn is recorded on; otherwise it is
+            # the handler's clock, and the event store is not read.
+            if fact_time is not None:
+                now = fact_time
+            elif scope is not None and self._hydration_clock is not None:
+                now = self._resolve_recorded_at(
+                    scope.session_id, self._event_turn_index(scope.session_id)
+                )
+            else:
+                now = self._now_fn()
+            whole_parts.append(clock_part(now.astimezone(self.config.memory.tz).date()))
         if interruption_note is not None:
             whole_parts.append(
                 TurnDeltaPart(
@@ -4367,7 +4802,7 @@ class ConversationHandler:
         # prefix, and is charged whole: the planner never prunes it.
         active_text = host.turn_context(session.session_id) if host is not None else None
         if active_text is not None:
-            whole_parts.append(TurnDeltaPart(kind="active", text=active_text, prunable=False))
+            whole_parts.append(active_part(active_text))
         if origin == "voice" and channel == "tts":
             whole_parts.append(
                 TurnDeltaPart(kind="register", text=SPOKEN_REGISTER_TEXT, prunable=False)
@@ -4390,30 +4825,53 @@ class ConversationHandler:
             else None
         )
 
+        # The memory block, charged whole against the retrieval allowance.
+        memory_part = (
+            TurnDeltaPart(kind="memory", text=memory_result.block_text, prunable=False)
+            if memory_result is not None and memory_result.block_text
+            else None
+        )
+
         # --- Cluster 6: budget planning ---
         if self._budget_planner is not None:
-            plan = self._budget_planner.plan(
-                persona_text=persona_text,
-                static_text=static_template,
-                retrieval_result=retrieval_result,
-                history=full_history,
-                tools=tools,
-                max_output_tokens=max_output_tokens,
-                # Always-injected blocks below MUST be charged as fixed cost
-                # or they silently eat the 8K quality envelope past the
-                # 256-token safety margin (deep review phase1-conversation-1).
-                extra_fixed_texts=[
-                    t
-                    for t in (
-                        self._register_prompt,
-                        conventions_message,
-                        profile_block,
-                    )
-                    if t is not None
-                ],
-                max_history=max_history,
-                delta_parts=whole_parts,
-            )
+            planner = self._budget_planner
+
+            def planned(part: TurnDeltaPart | None) -> BudgetPlan:
+                return planner.plan(
+                    persona_text=persona_text,
+                    static_text=static_template,
+                    retrieval_result=retrieval_result,
+                    history=full_history,
+                    tools=tools,
+                    max_output_tokens=max_output_tokens,
+                    # Always-injected blocks below MUST be charged as fixed cost
+                    # or they silently eat the 8K quality envelope past the
+                    # 256-token safety margin (deep review phase1-conversation-1).
+                    extra_fixed_texts=[
+                        t
+                        for t in (
+                            self._register_prompt,
+                            conventions_message,
+                            profile_block,
+                        )
+                        if t is not None
+                    ],
+                    max_history=max_history,
+                    delta_parts=whole_parts if part is None else [*whole_parts, part],
+                )
+
+            plan = planned(memory_part)
+            # A block packed to the allowance before the prompt was built can meet a
+            # smaller one, when the active state changed in between; it is rebuilt to
+            # the plan's budget, and dropped if it still does not fit.
+            while memory_part is not None and not plan.memory_fits:
+                fitted = fit_memory(plan.retrieval_budget) if fit_memory is not None else None
+                memory_part = (
+                    TurnDeltaPart(kind="memory", text=fitted.block_text, prunable=False)
+                    if fitted is not None and fitted.block_text
+                    else None
+                )
+                plan = planned(memory_part)
             retrieval_text = plan.pruned_retrieval_text
             window = plan.pruned_history
             history_compacted = plan.history_compacted
@@ -4481,6 +4939,8 @@ class ConversationHandler:
                     retrieval_result.document_chunks_used,
                 )
             parts.append(TurnDeltaPart(kind="retrieval", text=retrieval_text, prunable=True))
+        if memory_part is not None:
+            parts.append(memory_part)
         final_messages, delta_text = _render_turn_delta(
             parts, pending_user_message, self._context_budget_config.delta_placement
         )
@@ -4531,6 +4991,24 @@ class ConversationHandler:
         if profile_block is not None:
             logger.debug("[USER-PROFILE] Injecting curated profile from %s", profile_path)
             messages.append({"role": "user", "content": profile_block})
+
+        if standing is not None:
+            # The standing documents just placed, named by kind and ref, without text.
+            if mist_context is not None:
+                standing.append(
+                    StandingSource(
+                        kind="self_model", ref=mist_context.vault_note_path or "mist-identity"
+                    )
+                )
+            if conventions_message is not None:
+                standing.append(StandingSource(kind="conventions", ref="MIST.md"))
+            if profile_block is not None and profile_path is not None:
+                # `_resolve_user_profile_path` builds the path under the vault root.
+                try:
+                    profile_ref = profile_path.relative_to(Path(self.config.vault.root))
+                except ValueError:
+                    profile_ref = Path(profile_path.name)
+                standing.append(StandingSource(kind="profile", ref=profile_ref.as_posix()))
 
         prefix_messages = list(messages)
 
