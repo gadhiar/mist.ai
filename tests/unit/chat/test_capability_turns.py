@@ -1227,14 +1227,14 @@ class TestDecideProposal:
         assert history(handler) == [
             ("user", "turn off the bedroom lights"),
             ("assistant", "Should I turn them off?"),
-            ("user", "(Approved on screen.)"),
+            ("user", wrap_context("Approved on screen.")),
             ("assistant", "Bedroom lights off."),
             ("user", "thanks"),
             ("assistant", "Sure."),
         ]
         sent = [(m["role"], m["content"]) for m in provider.calls[1].messages][-3:]
         assert sent[:2] == [
-            ("user", "(Approved on screen.)"),
+            ("user", wrap_context("Approved on screen.")),
             ("assistant", "Bedroom lights off."),
         ]
         # The words go unchanged after a tag that holds only the date line.
