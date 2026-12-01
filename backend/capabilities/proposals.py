@@ -396,11 +396,22 @@ class ConfirmationCapability(Capability):
         raise CapabilityInvocationError(f"{CONFIRM_TOOL} is answered by the capability host")
 
     def turn_context(self, session_id: str) -> tuple[str, ...]:
-        """Return the waiting question for ACTIVE NOW, or nothing while none is live."""
+        """Return the waiting question for ACTIVE NOW, or nothing while none is live.
+
+        The line says the user's next words answer it through `confirmation.decide`, and that
+        calling the waiting tool again does not answer it. A repeat of the held call from a
+        later turn gets `invalid_args` with the host's `REPEAT_SUMMARY` and reason `repeat`
+        (`CapabilityHost._propose`); the proposal stays live and unanswered, and only
+        `confirmation.decide` runs it.
+        """
         live = self._proposals.live(session_id)
         if live is None:
             return ()
-        return (f"MIST asked: {live.summary}. Waiting for the user's yes or no ({CONFIRM_TOOL}).",)
+        return (
+            f"MIST asked: {live.summary}. The user's next words answer it: record their yes or"
+            f" no with {CONFIRM_TOOL}. Calling the waiting tool again does not answer it; it"
+            " only asks again.",
+        )
 
 
 def _summarize_answer(args: BaseModel) -> str:
