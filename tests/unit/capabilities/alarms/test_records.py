@@ -18,6 +18,7 @@ from backend.capabilities.alarms.records import (
     AlarmRecords,
     ArmRequest,
     identity_for,
+    match_label,
     normalise_label,
 )
 from backend.capabilities.db import CapabilitiesDb
@@ -368,6 +369,50 @@ class TestIdentity:
         await records.cancel([result.occurrence.occurrence_id], at=T0, source="fastpath")
 
         assert (await record_of(records, "alarm:one_off:07:00")).active is False
+
+
+class TestMatchLabel:
+    @pytest.mark.parametrize(
+        ("given", "labels", "found"),
+        [
+            ("pasta timer", ["pasta"], "pasta"),
+            ("work alarm", ["gym", "work"], "work"),
+            ("my Work  alarm", ["Work"], "Work"),
+            ("the morning work alarm", ["morning work", "gym"], "morning work"),
+        ],
+    )
+    def test_the_one_label_whose_words_are_all_given_is_found(self, given, labels, found):
+        assert match_label(given, labels) == found
+
+    @pytest.mark.parametrize(
+        ("given", "labels", "found"),
+        [
+            ("Pasta  Timer", ["pasta", "pasta timer"], "pasta timer"),
+            ("pasta timer", ["pasta timer", "pasta", "timer"], "pasta timer"),
+            ("gym", ["gym", "Gym"], "gym"),
+        ],
+    )
+    def test_an_exact_label_wins_over_a_partial_one(self, given, labels, found):
+        assert match_label(given, labels) == found
+
+    @pytest.mark.parametrize(
+        ("given", "labels"),
+        [
+            ("pasta egg timer", ["pasta", "egg"]),  # two partial matches
+            ("pasta timer", ["eggs", "tea"]),  # none
+            ("pasta", ["pasta timer"]),  # a label's word the user did not say
+            ("past timer", ["pasta"]),  # words, not substrings
+            ("pasta", []),
+        ],
+    )
+    def test_two_partial_matches_or_none_give_none(self, given, labels):
+        assert match_label(given, labels) is None
+
+    def test_one_label_seen_twice_is_one_match(self):
+        assert match_label("pasta timer", ["pasta", "Pasta", "eggs"]) == "pasta"
+
+    def test_labels_may_be_any_iterable_read_once(self):
+        assert match_label("work alarm", (label for label in ["gym", "work"])) == "work"
 
 
 class TestMigrate:

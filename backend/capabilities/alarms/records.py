@@ -362,6 +362,33 @@ def normalise_label(label: str) -> str:
     return " ".join(label.split()).casefold()
 
 
+def match_label(given: str, labels: Iterable[str]) -> str | None:
+    """Return the one of `labels` that `given` names, or None when it names none or several.
+
+    The model often passes the label with a word the user said around it ("pasta timer" for the
+    timer labelled "pasta"), so a label whose words are all among `given`'s words matches when it
+    is the only one that does. An exact match in `normalise_label` form wins over any such
+    partial match. Labels equal in that form count as one, and the first spelling is returned.
+    """
+    wanted = normalise_label(given)
+    given_words = set(wanted.split())
+    exact: str | None = None
+    partial: dict[str, str] = {}
+    for label in labels:
+        form = normalise_label(label)
+        if not form:
+            continue
+        if form == wanted:
+            exact = label if exact is None else exact
+        elif set(form.split()) <= given_words:
+            partial.setdefault(form, label)
+    if exact is not None:
+        return exact
+    if len(partial) == 1:
+        return next(iter(partial.values()))
+    return None
+
+
 def identity_for(request: ArmRequest) -> tuple[AlarmCategory, str]:
     """Return the category and the unique identity of the record `request` arms.
 

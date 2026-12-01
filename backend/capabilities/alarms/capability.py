@@ -57,6 +57,7 @@ from .records import (
     Occurrence,
     ReportOutcome,
     ReportResult,
+    match_label,
     normalise_label,
 )
 from .ringing import DESKTOP, RingDelivery
@@ -912,6 +913,15 @@ class AlarmsCapability(_ScheduledCapability):
         ring_on = self._ring_on(args.ring_on, ctx)
         if isinstance(ring_on, ToolOutcome):
             return ring_on
+        said = args.label
+        if args.time is None and said is not None:
+            # A re-arm by label alone names a saved alarm, so a label said with a word more
+            # ("work alarm") finds it. A set with a time keeps its label: a new one is a new alarm.
+            saved = await self._records.saved()
+            tags = [r.label for r in saved if r.kind == "alarm" and r.category == "tagged"]
+            found = match_label(said, [label for label in tags if label is not None])
+            if found is not None:
+                args = args.model_copy(update={"label": found})
         request = _alarm_request(args, ctx.now, tz, ring_on)
         if isinstance(request, ToolOutcome):
             return request
@@ -919,7 +929,7 @@ class AlarmsCapability(_ScheduledCapability):
             result = await scheduler.schedule(request, source=ctx.source)
         except LookupError:
             return ToolOutcome(
-                status="invalid_args", summary=f"There is no saved alarm called {args.label}."
+                status="invalid_args", summary=f"There is no saved alarm called {said}."
             )
         occurrence = result.occurrence
         key = (
@@ -963,11 +973,13 @@ class AlarmsCapability(_ScheduledCapability):
         if args.alarm_id is not None:
             return await self._cancel_by_id(args.alarm_id, live, ctx, tz)
         if args.label is not None:
-            wanted = normalise_label(args.label)
+            found = match_label(args.label, [o.record.label for o in live if o.record.label])
             matches = [
                 o
                 for o in live
-                if o.record.label is not None and normalise_label(o.record.label) == wanted
+                if found is not None
+                and o.record.label is not None
+                and normalise_label(o.record.label) == normalise_label(found)
             ]
             if not matches:
                 return ToolOutcome(
@@ -1162,12 +1174,19 @@ class TimersCapability(_ScheduledCapability):
         if isinstance(ring_on, ToolOutcome):
             return ring_on
         total = args.total_s()
+        label = args.label
+        if total is None and label is not None:
+            # A re-arm by label alone names a saved timer, so a label said with a word more
+            # ("pasta timer") finds it. A start with a duration keeps its label: a new timer.
+            saved = await self._records.saved()
+            tags = [r.label for r in saved if r.kind == "timer" and r.category == "tagged"]
+            label = match_label(label, [tag for tag in tags if tag is not None]) or label
         request = ArmRequest(
             kind="timer",
             fire_at=None if total is None else ctx.now + timedelta(seconds=total),
             wall_time=None,
             duration_s=total,
-            label=args.label,
+            label=label,
             days=None,
             ring_on=ring_on,
         )
@@ -1213,11 +1232,13 @@ class TimersCapability(_ScheduledCapability):
                     return _timer_cancelled(count)
             return ToolOutcome(status="invalid_args", summary=f"There is no timer {args.timer_id}.")
         if args.label is not None:
-            wanted = normalise_label(args.label)
+            found = match_label(args.label, [o.record.label for o in live if o.record.label])
             matches = [
                 o
                 for o in live
-                if o.record.label is not None and normalise_label(o.record.label) == wanted
+                if found is not None
+                and o.record.label is not None
+                and normalise_label(o.record.label) == normalise_label(found)
             ]
             if not matches:
                 return ToolOutcome(
