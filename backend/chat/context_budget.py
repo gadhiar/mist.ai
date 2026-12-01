@@ -386,9 +386,9 @@ class TurnDeltaPart:
     one `<context>` tag it is rendered in; it adds no label, so `text` says
     what the block is. `prunable` marks a block the planner may shorten to
     fit the delta budget (retrieval, memory); the others are charged whole.
-    No producer of `clock` or `memory` parts exists yet. `register` asks a
-    `tts` turn for a short spoken reply; it is in the delta rather than the
-    prefix so that typed and spoken turns share one cached prefix.
+    `register` asks a `tts` turn for a short spoken reply; it is in the
+    delta rather than the prefix so that typed and spoken turns share one
+    cached prefix.
     """
 
     kind: Literal["clock", "interruption", "retrieval", "memory", "active", "register"]

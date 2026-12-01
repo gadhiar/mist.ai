@@ -1,8 +1,9 @@
 """The one tag that marks injected turn context in a prompt.
 
-Everything the handler adds to a turn that the user did not say (the interruption note, the
-live-data advisory, retrieval, the memory block, the spoken register) reaches the model inside
-one `<context>` block, which the static template explains once. A block is only a boundary if
+Everything the handler adds to a turn that the user did not say (the date line, the
+interruption note, retrieval, the memory block, the active state, the spoken register) reaches
+the model inside one `<context>` block, which the static template explains once; a decision made
+on screen enters history as a note in a block of its own. A block is only a boundary if
 nothing inside it can close it or open another, so every text wrapped here is escaped first.
 
 The escape copies the shape `backend/memory/block.py` uses for memory tags rather than importing
