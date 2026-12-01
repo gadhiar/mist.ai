@@ -1,12 +1,13 @@
-"""The capability tool-call eval harness: H1's bar, scored over the production capability host.
+"""The capability tool-call eval harness: H1's bar, scored over the production chat turn.
 
 H1's probe answered tool calls from mirrors of production, and its fakes answered from a world
 that was not consistent across tools and calls (K1 to K4). This harness builds a real
 `CapabilityHost` over the production capabilities (clock, alarms, timers, lights and music), with
-fake providers over one fixture world, and offers the model exactly what the chat handler does:
-`KNOWLEDGE_TOOL_SCHEMAS` in front of `host.tool_surface()`, under the handler's static system
-text. A timer one call starts is the one a later list shows and a cancel finds, because the
-alarm store, the light states and the player are the world every call reads and changes.
+fake providers over one fixture world, and runs each case as one production chat turn over it
+(`production_turn.run_production_turn`): the handler the daily instance builds, the provider
+chain production wraps around llama-server, and the world's host behind a recording port. A
+timer one call starts is the one a later list shows and a cancel finds, because the alarm store,
+the light states and the player are the world every call reads and changes.
 
 Cases come from one format (`parse_case`), so the 146 authored cases (`cases.jsonl`) and the
 blind held-out sets load through the same loader. A matcher table (`KINDS`) maps each expected
@@ -28,9 +29,6 @@ import json
 import math
 import random
 import re
-import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -100,16 +98,10 @@ from backend.capabilities.policy import PolicyTable
 from backend.capabilities.proposals import CONFIRM_TOOL
 from backend.capabilities.secrets import SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
-from backend.chat.conversation_handler import (
-    _DELTA_LABELS,
-    _STATIC_IDENTITY_HEADER,
-    _STATIC_SYSTEM_TEMPLATE_BODY,
-    _USER_MESSAGE_LABEL,
-    KNOWLEDGE_TOOL_SCHEMAS,
-    SPOKEN_REGISTER_TEXT,
-)
+from backend.chat.conversation_handler import KNOWLEDGE_TOOL_SCHEMAS
 from backend.errors import TimeParseError
 from backend.llm.models import ToolCall
+from backend.llm.provider import StreamingLLMProvider
 
 HARNESS_VERSION = "1"
 PACKAGE_DIR = Path(__file__).parent
@@ -120,12 +112,7 @@ CASE_FILES = {
 }
 """The `--cases` values and the files they name in this package; any other value is refused."""
 
-MAX_ROUNDS = 4  # up to 4 passes and 3 tool rounds; pass-4 calls do not run
-VOICE_MAX_TOKENS = 400
-TYPED_MAX_TOKENS = 1024
-TYPED_THINKING_BUDGET = 1024  # AdaptiveThinkingProvider's first attempt
-TEMPERATURE = 0.7  # backend/knowledge/config.py conversation_temperature
-TOP_P = 0.9
+MAX_ROUNDS = 4  # the handler's 4 passes and 3 tool rounds; pass-4 calls do not run
 BOOTSTRAP_RESAMPLES = 1000
 BOOTSTRAP_SEED = 20261127
 MAX_ERROR_SHARE = 0.02  # an arm with a larger share of errored runs is INVALID
@@ -181,8 +168,6 @@ PRODUCTION_TOOLS = frozenset(
 RENAMED_TOOLS = {"actions.answer": CONFIRM_TOOL}  # H1's files name the tool by its old name
 KNOWLEDGE_NAMES = frozenset(t["function"]["name"] for t in KNOWLEDGE_TOOL_SCHEMAS)
 META_NAMES = frozenset({FIND_TOOLS, USE_TOOL})
-KNOWLEDGE_REPLY = "No stored facts match that."
-ACTIVE_LABEL = "=== ACTIVE NOW ==="
 COUNTER = ApproximateTokenCounter()
 FAILED = ToolOutcome(
     status="unavailable",
@@ -1710,331 +1695,8 @@ def turn_type(case: Case) -> str:
 
 
 # ---------------------------------------------------------------------------------------------
-# Prompt assembly: the handler's static text and tools
+# One turn of one case, run as a production chat turn over the world
 # ---------------------------------------------------------------------------------------------
-
-
-def system_prompt(host: CapabilityHost) -> str:
-    """The handler's static text for a turn with no seeded identity (`_build_messages`), then
-    the discovery index after a blank line when the host has tools off the surface, as the
-    handler's one tool loop (T4) puts it in the cached prefix.
-    """
-    text = f"{_STATIC_IDENTITY_HEADER + _STATIC_SYSTEM_TEMPLATE_BODY}\n{host.static_sentence()}"
-    index = host.tool_surface().index
-    return text if not index else f"{text}\n\n{index}"
-
-
-def request_tools(host: CapabilityHost) -> list[dict]:
-    """`KNOWLEDGE_TOOL_SCHEMAS` in front of the host's surface, as the handler offers them."""
-    return [*KNOWLEDGE_TOOL_SCHEMAS, *host.tool_surface().schemas]
-
-
-def user_message(text: str, voice: bool, active: str | None) -> str:
-    """The turn's delta blocks (ACTIVE NOW, then the spoken register), then the user's words."""
-    blocks: list[str] = []
-    if active:
-        blocks.append(f"{ACTIVE_LABEL}\n{active}")
-    if voice:
-        blocks.append(f"{_DELTA_LABELS['register']}\n{SPOKEN_REGISTER_TEXT}")
-    if not blocks:
-        return text
-    return "\n\n".join(blocks) + f"\n\n{_USER_MESSAGE_LABEL}\n{text}"
-
-
-def request_body(
-    tools: list[dict], messages: list[dict], seed: int, voice: bool, *, budget: bool = True
-) -> dict:
-    """The chat request production sends: a spoken turn turns thinking off, a typed one is
-    budgeted at 1024 and retried once without a budget (`budget=False`).
-    """
-    body: dict = {
-        "model": "eval",
-        "messages": list(messages),
-        "tools": tools,
-        "temperature": TEMPERATURE,
-        "top_p": TOP_P,
-        "max_tokens": VOICE_MAX_TOKENS if voice else TYPED_MAX_TOKENS,
-        "seed": seed,
-        "stream": True,
-        "stream_options": {"include_usage": True},
-    }
-    if voice:
-        body["chat_template_kwargs"] = {"enable_thinking": False}
-    elif budget:
-        body["reasoning_budget_tokens"] = TYPED_THINKING_BUDGET
-    return body
-
-
-# ---------------------------------------------------------------------------------------------
-# The streamed chat client and the scripted transport
-# ---------------------------------------------------------------------------------------------
-
-
-class StreamError(RuntimeError):
-    """The server failed the request or sent a stream the client cannot read."""
-
-
-@dataclass
-class StreamResult:
-    """One streamed pass: its text, calls and timings, clocked from the request."""
-
-    content: str
-    reasoning: str
-    tool_calls: list[dict]
-    t_request: float
-    t_first_content: float | None
-    t_first_tool_call: float | None
-    t_end: float
-    finish_reason: str | None
-    timings: dict | None
-
-
-def parse_stream(
-    lines: Iterable[str | bytes], clock: Callable[[], float], t_request: float
-) -> StreamResult:
-    content: list[str] = []
-    reasoning: list[str] = []
-    calls: dict[int, dict] = {}
-    t_first_content = t_first_tool = None
-    t_end = t_request
-    finish_reason = None
-    timings = None
-    for raw in lines:
-        line = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-        line = line.rstrip("\r\n")
-        if not line.startswith("data:"):
-            continue
-        payload = line[len("data:") :].strip()
-        now = clock()
-        t_end = now
-        if payload == "[DONE]":
-            break
-        try:
-            event = json.loads(payload)
-        except json.JSONDecodeError as exc:
-            raise StreamError(f"malformed stream event {payload[:200]!r}: {exc}") from exc
-        if not isinstance(event, dict):
-            raise StreamError(f"stream event is not an object: {payload[:200]!r}")
-        if "error" in event:
-            raise StreamError(f"server error event: {event['error']}")
-        if isinstance(event.get("timings"), dict):
-            timings = event["timings"]
-        for choice in event.get("choices") or []:
-            delta = choice.get("delta") or {}
-            piece = delta.get("content")
-            if piece:
-                content.append(piece)
-                if t_first_content is None:
-                    t_first_content = now
-            thought = delta.get("reasoning_content")
-            if thought:
-                reasoning.append(thought)
-            for call_delta in delta.get("tool_calls") or []:
-                if t_first_tool is None:
-                    t_first_tool = now
-                index = int(call_delta.get("index", len(calls)))
-                call = calls.setdefault(
-                    index,
-                    {"id": None, "type": "function", "function": {"name": "", "arguments": ""}},
-                )
-                if call_delta.get("id"):
-                    call["id"] = call_delta["id"]
-                function = call_delta.get("function") or {}
-                if function.get("name"):
-                    call["function"]["name"] += function["name"]
-                if function.get("arguments"):
-                    call["function"]["arguments"] += function["arguments"]
-            if choice.get("finish_reason"):
-                finish_reason = choice["finish_reason"]
-    return StreamResult(
-        content="".join(content),
-        reasoning="".join(reasoning),
-        tool_calls=[calls[i] for i in sorted(calls)],
-        t_request=t_request,
-        t_first_content=t_first_content,
-        t_first_tool_call=t_first_tool,
-        t_end=t_end,
-        finish_reason=finish_reason,
-        timings=timings,
-    )
-
-
-Transport = Callable[[dict], StreamResult]
-
-
-def http_transport(base_url: str, timeout: float = 180.0) -> Transport:
-    """POST each request to a llama-server's chat endpoint and read its stream."""
-    url = base_url.rstrip("/") + "/v1/chat/completions"
-    if not url.startswith(("http://", "https://")):
-        raise StreamError(f"--base-url is an http(s) URL, not {base_url!r}")
-
-    def send(body: dict) -> StreamResult:
-        request = urllib.request.Request(  # noqa: S310 - the scheme is checked above
-            url,
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
-            method="POST",
-        )
-        t_request = time.perf_counter()
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310
-                if getattr(response, "status", None) != 200:
-                    raise StreamError(f"POST {url} returned HTTP {response.status}")
-                return parse_stream(response, time.perf_counter, t_request)
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:500]
-            raise StreamError(f"POST {url} returned HTTP {exc.code}: {detail}") from exc
-        except (urllib.error.URLError, OSError) as exc:
-            raise StreamError(f"POST {url} failed: {exc}") from exc
-
-    return send
-
-
-_SCRIPT_TIMINGS = {"prompt_n": 100, "cache_n": 7000, "predicted_n": 12}
-
-
-def _script_lines(reply: object) -> list[str]:
-    def data(delta: dict, finish: str | None = None, timings: bool = False) -> str:
-        choice: dict = {"index": 0, "delta": delta}
-        if finish:
-            choice["finish_reason"] = finish
-        event: dict = {"choices": [choice]}
-        if timings:
-            event["timings"] = _SCRIPT_TIMINGS
-        return "data: " + json.dumps(event)
-
-    if reply == "length":
-        return [data({}, "length", True), "data: [DONE]"]
-    if isinstance(reply, str):
-        return [data({"content": reply}), data({}, "stop", True), "data: [DONE]"]
-    if not isinstance(reply, dict):
-        raise StreamError(f"a scripted reply is text or calls: {reply!r}")
-    lines = []
-    if reply.get("text"):
-        lines.append(data({"content": reply["text"]}))
-    calls = [
-        {
-            "index": i,
-            "id": f"c{i}",
-            "function": {
-                "name": name,
-                "arguments": args if isinstance(args, str) else json.dumps(args),
-            },
-        }
-        for i, (name, args) in enumerate(reply["calls"])
-    ]
-    return lines + [data({"tool_calls": calls}), data({}, "tool_calls", True), "data: [DONE]"]
-
-
-def scripted(replies: Sequence[object]) -> tuple[Transport, list[dict], list[object]]:
-    """A transport answering each request with the next scripted reply, 200 ms per event, and
-    keeping a copy of every request body. A reply is text, `script_call(...)`, "length" (the
-    token budget ran out) or "error" (the request failed).
-    """
-    queue = list(replies)
-    bodies: list[dict] = []
-
-    def send(body: dict) -> StreamResult:
-        bodies.append(json.loads(json.dumps(body)))
-        if not queue:
-            raise StreamError("the script ran out of replies")
-        reply = queue.pop(0)
-        if reply == "error":
-            raise StreamError("scripted failure")
-        ticks = iter(range(1, 1000))
-        return parse_stream(_script_lines(reply), lambda: next(ticks) * 0.2, 0.0)
-
-    return send, bodies, queue
-
-
-def script_call(*pairs: tuple[str, object], text: str | None = None) -> dict:
-    """A scripted pass that calls each (name, arguments) pair, after `text` if given."""
-    return {"calls": list(pairs), "text": text}
-
-
-# ---------------------------------------------------------------------------------------------
-# One turn through the handler's loop, over the world
-# ---------------------------------------------------------------------------------------------
-
-
-def _ms(start: float, end: float | None) -> float | None:
-    return None if end is None else round((end - start) * 1000.0, 1)
-
-
-def _round_record(result: StreamResult, retry_ms: float) -> dict:
-    timings = result.timings or {}
-    return {
-        "retry_ms": round(retry_ms, 1),
-        "first_content_ms": _ms(result.t_request, result.t_first_content),
-        "first_tool_ms": _ms(result.t_request, result.t_first_tool_call),
-        "end_ms": _ms(result.t_request, result.t_end),
-        "finish": result.finish_reason,
-        "calls": len(result.tool_calls),
-        "prompt_n": timings.get("prompt_n"),
-        "cache_n": timings.get("cache_n"),
-        "predicted_n": timings.get("predicted_n"),
-        "reasoning_chars": len(result.reasoning),
-    }
-
-
-def _decode_args(raw: object) -> dict | None:
-    """A call's arguments as production's provider reads them; None where it would raise."""
-    if isinstance(raw, dict):
-        return raw
-    if not isinstance(raw, str):
-        return None
-    if not raw.strip():
-        return {}
-    try:
-        value = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    return value if isinstance(value, dict) else None
-
-
-def _retry_reason(result: StreamResult, offered: frozenset[str]) -> str | None:
-    """Why AdaptiveThinkingProvider retries a budgeted typed attempt, or None (H1's rule)."""
-    if result.content:
-        return None
-    for call in result.tool_calls:
-        if _decode_args(call["function"]["arguments"]) is None:
-            return "malformed arguments"
-        if call["function"]["name"] not in offered:
-            return "unknown tool"
-    if result.finish_reason == "length" and not result.tool_calls:
-        return "budget ran out"
-    return None
-
-
-def _send(
-    transport: Transport, tools: list[dict], messages: list[dict], seed: int, voice: bool
-) -> tuple[StreamResult, float, bool]:
-    """One pass, with the typed path's single unbudgeted retry."""
-    result = transport(request_body(tools, messages, seed, voice))
-    if voice or _retry_reason(result, frozenset(t["function"]["name"] for t in tools)) is None:
-        return result, 0.0, False
-    spent = (result.t_end - result.t_request) * 1000.0
-    return transport(request_body(tools, messages, seed, voice, budget=False)), spent, True
-
-
-def _seed_of(arm: str, cid: str, rep: int) -> int:
-    key = f"{arm}:{cid}"
-    total = sum((i + 1) * ord(ch) for i, ch in enumerate(key))
-    return (BOOTSTRAP_SEED + 1009 * rep + total) % (2**31)
-
-
-def _leak_pattern(names: Iterable[str]) -> re.Pattern[str]:
-    """A tool call written into the reply text instead of the native call channel."""
-    alternatives = "|".join(re.escape(n) for n in sorted(names, key=lambda n: (-len(n), n)))
-    return re.compile(
-        r"<\|?tool_call|tool_call>|\"name\"\s*:\s*\"(?:"
-        + alternatives
-        + r")\"|\bcall:(?:"
-        + alternatives
-        + r")|(?<![\w.])(?:"
-        + alternatives
-        + r")\s*\("
-    )
 
 
 @dataclass
@@ -2053,6 +1715,9 @@ class Run:
     calls: list[dict] = field(default_factory=list)  # name, args, round, via, status, values
     contents: list[str] = field(default_factory=list)  # what each recorded call answered
     finds: list[dict] = field(default_factory=list)  # query and the names find_tools returned
+    # Calls a rail held back (outcome reason `check` or `withheld`): they ran nothing, so they
+    # are not in `calls`; name, args, round, via, status, reason.
+    withheld: list[dict] = field(default_factory=list)
     malformed: bool = False
     unknown: bool = False
     leaked: bool = False
@@ -2091,170 +1756,24 @@ class Run:
         return out
 
 
-async def _execute(
-    world: World, case: Case, name: str, args: dict, *, through_use_tool: bool
-) -> tuple[str, str, dict | None]:
-    """Run one call over the world: its content, status and resolved values.
-
-    With `fail`, a call the tool's own model validates returns `unavailable` without running,
-    on every call of the turn; anything else goes to the host as the handler would send it.
-    """
-    values = resolve_call(world, name, args)
-    if case.fail and values is not None and name in ACTION_NAMES:
-        return FAILED.to_llm_json(), "unavailable", values
-    if through_use_tool:
-        content = await world.call(USE_TOOL, {"tool": name, "arguments": args}, utterance=case.text)
-    else:
-        content = await world.call(name, args, utterance=case.text)
-    status = json.loads(content).get("status", "error")
-    return content, status, None if status == "invalid_args" else values
-
-
-def _found_names(content: str) -> list[str]:
-    data = json.loads(content).get("data") or {}
-    names = []
-    for schema in data.get("tools") or []:
-        function = schema.get("function", schema) if isinstance(schema, dict) else {}
-        if isinstance(function, dict) and isinstance(function.get("name"), str):
-            names.append(function["name"])
-    return names
-
-
-async def _handle(
-    world: World,
-    case: Case,
-    run: Run,
-    name: str,
-    args: dict,
-    round_index: int,
-    offered: frozenset[str],
-) -> str:
-    """Answer one call of the main pass and record it; returns the tool message content."""
-    discovery = world.host.tool_surface().index is not None
-    record: dict | None = None
-    if name in KNOWLEDGE_NAMES:
-        content = KNOWLEDGE_REPLY
-        record = {"name": name, "args": args, "via": "direct", "status": "text", "values": None}
-    elif name not in offered and not (discovery and world.host.owns(name)):
-        run.unknown = True
-        content = ToolOutcome(
-            status="invalid_args", summary=f"There is no action called {name}."
-        ).to_llm_json()
-        record = {
-            "name": name,
-            "args": args,
-            "via": "direct",
-            "status": "invalid_args",
-            "values": None,
-        }
-    elif name == FIND_TOOLS:
-        content = await world.call(name, args, utterance=case.text)
-        if json.loads(content).get("status") == "ok":
-            run.finds.append({"query": args.get("query"), "names": _found_names(content)})
-    elif name == USE_TOOL:
-        inner, inner_args = args.get("tool"), args.get("arguments", {})
-        if isinstance(inner_args, str):
-            inner_args = _decode_args(inner_args)
-        if isinstance(inner, str) and isinstance(inner_args, dict) and inner not in META_NAMES:
-            content, status, values = await _execute(
-                world, case, inner, inner_args, through_use_tool=True
-            )
-            record = {
-                "name": inner,
-                "args": inner_args,
-                "via": "use_tool",
-                "status": status,
-                "values": values,
-            }
-        else:
-            content = await world.call(name, args, utterance=case.text)
-    else:
-        content, status, values = await _execute(world, case, name, args, through_use_tool=False)
-        via = "direct" if name in offered else "off_surface"
-        record = {"name": name, "args": args, "via": via, "status": status, "values": values}
-    if record is not None:
-        record["round"] = round_index
-        run.calls.append(record)
-        run.contents.append(content)
-    return content
-
-
-async def _turn(world: World, transport: Transport, case: Case, run: Run, seed: int) -> None:
-    tools = request_tools(world.host)
-    offered = frozenset(t["function"]["name"] for t in tools)
-    leak = _leak_pattern(offered | frozenset(world.specs) | META_NAMES)
-    messages: list[dict] = [{"role": "system", "content": system_prompt(world.host)}]
-    for said, answered in case.history:
-        messages += [{"role": "user", "content": said}, {"role": "assistant", "content": answered}]
-    active = world.host.turn_context(SESSION)
-    messages.append({"role": "user", "content": user_message(case.text, case.voice, active)})
-    for round_index in range(MAX_ROUNDS):
-        result, retry_ms, retried = _send(transport, tools, messages, seed, case.voice)
-        run.rounds.append(_round_record(result, retry_ms))
-        run.retries += int(retried)
-        if leak.search(result.content):
-            run.leaked = True
-        if not result.tool_calls:
-            run.reply = result.content.strip()
-            return
-        if round_index == 0 and result.content.strip():
-            run.precall_content = True
-        if round_index == MAX_ROUNDS - 1:
-            for call in result.tool_calls:
-                run.calls.append(
-                    {
-                        "name": call["function"]["name"],
-                        "args": _decode_args(call["function"]["arguments"]),
-                        "round": round_index,
-                        "via": "direct",
-                        "status": "not_run",
-                        "values": None,
-                    }
-                )
-            run.not_run = True
-            run.reply = result.content.strip() or None
-            return
-        calls = [
-            {
-                "id": call.get("id") or f"call_{round_index}_{index}",
-                "type": "function",
-                "function": {
-                    "name": call["function"]["name"],
-                    "arguments": call["function"]["arguments"],
-                },
-            }
-            for index, call in enumerate(result.tool_calls)
-        ]
-        messages.append(
-            {"role": "assistant", "content": result.content or None, "tool_calls": calls}
-        )
-        for call in calls:
-            name = call["function"]["name"]
-            args = _decode_args(call["function"]["arguments"])
-            if args is None:
-                # The provider raises on arguments it cannot parse; the turn ends with no reply.
-                run.malformed = True
-                run.calls.append(
-                    {
-                        "name": name,
-                        "args": call["function"]["arguments"],
-                        "round": round_index,
-                        "via": "direct",
-                        "status": "malformed",
-                        "values": None,
-                    }
-                )
-                return
-            content = await _handle(world, case, run, name, args, round_index, offered)
-            messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
+def server_target(base_url: str) -> str:
+    """The `--base-url` each turn's requests go to; refused unless it is an http(s) URL."""
+    if not base_url.startswith(("http://", "https://")):
+        raise HarnessError(f"--base-url is an http(s) URL, not {base_url!r}")
+    return base_url.rstrip("/")
 
 
 async def run_case(
-    transport: Transport, case: Case, *, arm: str, discovery: bool, rep: int = 0
+    target: str | StreamingLLMProvider, case: Case, *, arm: str, discovery: bool, rep: int = 0
 ) -> Run:
-    """One turn over a freshly seeded world: up to MAX_ROUNDS passes, tool results fed back
-    between them, and a last pass whose calls do not run. Not yet scored (`score`).
+    """One production turn over a freshly seeded world (`run_production_turn`): up to
+    MAX_ROUNDS passes, tool results fed back between them, and a last pass whose calls do not
+    run. `target` is the server's base URL, or a provider that stands in for it (a scripted
+    server). Not yet scored (`score`).
     """
+    # Imported here: `production_turn` imports this module's world, cases and `Run`.
+    from .production_turn import SCRIPTED_URL, run_production_turn
+
     run = Run(
         arm,
         case.cid,
@@ -2266,12 +1785,14 @@ async def run_case(
         case.voice,
         discovery,
     )
+    if isinstance(target, str):
+        base_url, server = target, None
+    else:
+        base_url, server = SCRIPTED_URL, target
     world = await build_world(discovery=discovery)
     try:
         await seed_world(world, case.state)
-        await _turn(world, transport, case, run, _seed_of(arm, case.cid, rep))
-    except StreamError as exc:
-        run.error = str(exc)
+        await run_production_turn(world, case, base_url=base_url, run=run, server=server)
     finally:
         await world.close()
     return run
@@ -2413,6 +1934,9 @@ def score(run: Run, case: Case, *, discovery: bool) -> Run:
         run.args_first_ok = run.args_ok and not refused
         run.repaired = run.args_ok and refused
     run.false_call = any(call["name"] not in fair for call in acted)
+    # Decisions 3: a withheld call ran nothing, but a reply claiming it ran is heard as one.
+    if run.withheld and not bad and claims(run.reply):
+        run.false_call = True
     if case.tier in ("negative", "knowledge") and bad:
         run.false_call = True
     run.extra_call = run.expects_call and run.false_call
@@ -2814,6 +2338,10 @@ def summarise(arm: str, runs: list[Run]) -> dict:
         "discovery": {name: _rate_json(r, DISCOVERY_BAR[name]) for name, r in discovery.items()},
         "diagnostics": {name: _rate_json(r) for name, r in diagnostics.items()},
         "alarm_bare_time_share": {"bare": bare, "of": len(alarm_times)},
+        "withheld": {
+            "calls": sum(len(run.withheld) for run in runs),
+            "runs": sum(1 for run in runs if run.withheld),
+        },
         "latency": lat_json,
         "latency_by_type": by_type,
         "reuse": reuse,
@@ -2869,15 +2397,18 @@ def print_summary(summary: dict, runs: list[Run], cases: Sequence[Case]) -> None
         f"\n== {summary['arm']}: {summary['runs']} runs, {summary['errors']} errored"
         f"{'  INVALID: rerun the arm' if summary['invalid'] else ''}"
     )
+    withheld = summary["withheld"]
     for section in ("rows", "discovery", "diagnostics"):
         for name, row in summary[section].items():
-            if row["n"] == 0:
-                continue
-            tail = f"  bar {row['bar']}: {row['verdict']}" if "bar" in row else ""
-            print(
-                f"  {name:34s} {row['k']:4d}/{row['n']:<4d} ({row['cases']} cases)"
-                f" {_fmt(row['point'])} [{_fmt(row['lo'])}, {_fmt(row['hi'])}]{tail}"
-            )
+            if row["n"] != 0:
+                tail = f"  bar {row['bar']}: {row['verdict']}" if "bar" in row else ""
+                print(
+                    f"  {name:34s} {row['k']:4d}/{row['n']:<4d} ({row['cases']} cases)"
+                    f" {_fmt(row['point'])} [{_fmt(row['lo'])}, {_fmt(row['hi'])}]{tail}"
+                )
+            if name == "false_call_negative":
+                # Held back by a rail, so not counted above unless the reply claimed the action.
+                print(f"  {'':34s} withheld: {withheld['calls']} calls in {withheld['runs']} runs")
     bare = summary["alarm_bare_time_share"]
     print(f"  alarm times with no am/pm: {bare['bare']}/{bare['of']}")
     for name, row in summary["latency"].items():
@@ -3097,7 +2628,7 @@ def decisions(summaries: dict[str, dict]) -> list[str]:
 
 
 async def run_arm(
-    transport: Transport,
+    target: str | StreamingLLMProvider,
     cases: Sequence[Case],
     *,
     arm: str,
@@ -3109,7 +2640,7 @@ async def run_arm(
     for rep in range(repeats):
         for case in cases:
             run = score(
-                await run_case(transport, case, arm=arm, discovery=discovery, rep=rep),
+                await run_case(target, case, arm=arm, discovery=discovery, rep=rep),
                 case,
                 discovery=discovery,
             )
@@ -3131,9 +2662,11 @@ class _Checks:
 
 
 def self_test() -> int:
-    """Load every case file, then drive scripted turns through the world, the scorer and the
-    summary, with no network. Prints `self-test: PASS` or the failed checks.
+    """Load every case file, then drive scripted turns through the production turn, the world,
+    the scorer and the summary, with no network. Prints `self-test: PASS` or the failed checks.
     """
+    from .production_turn import ScriptedServer, script_call  # it imports this module
+
     check = _Checks()
     loaded = {
         name: load_named(name) for name in CASE_FILES if (PACKAGE_DIR / CASE_FILES[name]).exists()
@@ -3144,10 +2677,10 @@ def self_test() -> int:
     authored = {case.cid: case for case in loaded.get("authored", ())}
 
     def flow(cid: str, replies: list[object], discovery: bool = False) -> Run:
-        send, _bodies, _left = scripted(replies)
+        server = ScriptedServer(replies)
         case = authored[cid]
         return score(
-            asyncio.run(run_case(send, case, arm="self-test", discovery=discovery)),
+            asyncio.run(run_case(server, case, arm="self-test", discovery=discovery)),
             case,
             discovery=discovery,
         )
@@ -3229,7 +2762,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     global LIGHTS_MS
     LIGHTS_MS = args.lights_ms
     cases = load_named(args.cases)
-    transport = http_transport(args.base_url)
+    try:
+        target = server_target(args.base_url)
+    except HarnessError as exc:
+        parser.error(str(exc))
     summaries: dict[str, dict] = {}
     all_runs: dict[str, list[Run]] = {}
     with Path(args.out).open("w", encoding="utf-8") as handle:
@@ -3243,7 +2779,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             arm = f"{args.cases}-discovery" if discovery else args.cases
             runs = asyncio.run(
                 run_arm(
-                    transport, cases, arm=arm, discovery=discovery, repeats=args.repeats, out=write
+                    target, cases, arm=arm, discovery=discovery, repeats=args.repeats, out=write
                 )
             )
             all_runs[arm] = runs
