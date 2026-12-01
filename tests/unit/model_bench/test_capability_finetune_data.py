@@ -1,0 +1,455 @@
+"""Training examples for the capability turn (`scripts/model_bench/capability_tools/finetune_data`).
+
+Every turn runs through the production turn with `ScriptedServer` as the model: no network, no
+model. The overlap test reads the case files only at run time and reports counts, never a line,
+so no held-out text reaches an assertion message or the output.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from backend.llm.models import LLMRequest
+from scripts.model_bench.capability_tools import finetune_data as fd
+from scripts.model_bench.capability_tools import harness as h
+from scripts.model_bench.capability_tools import production_turn as pt
+from scripts.model_bench.finetune.train_lora import example_from_object, load_examples
+
+BASE_URL = "http://scripted.invalid"
+TODAYS_LIGHTS = {
+    "bedroom ceiling": "bedroom",
+    "bedside lamp": "bedroom",
+    "desk lamp": "office",
+    "hallway light": "hallway",
+    "kitchen pendant": "kitchen",
+    "kitchen strip": "kitchen",
+    "living room ceiling": "living room",
+    "living room floor lamp": "living room",
+    "office shelf strip": "office",
+}
+CASE_FILES = (
+    "cases.jsonl",
+    "heldout_cases.jsonl",
+    "heldout_cases_v2.jsonl",
+    "heldout_cases_v3.jsonl",
+    "heldout_cases_v4.jsonl",
+)
+POWER_OFF = {"pass": 0, "name": "lights.power", "arguments": {"target": "anglepoise", "on": False}}
+
+
+def _line(**changes: object) -> dict:
+    line: dict = {
+        "id": "x1",
+        "text": "Turn the anglepoise off.",
+        "voice": True,
+        "tier": "direct",
+        "state": None,
+        "history": [],
+        "calls": [POWER_OFF],
+    }
+    line.update(changes)
+    return line
+
+
+def _phrasing(**changes: object) -> fd.Phrasing:
+    return fd.parse_phrasing(_line(**changes))
+
+
+async def _count(body: dict) -> int:
+    return len(json.dumps(body))
+
+
+class _Spy(pt.ScriptedServer):
+    """The scripted server, keeping each instance so a test reads the bodies it was sent."""
+
+    made: list[pt.ScriptedServer] = []
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+        _Spy.made.append(self)
+
+
+@pytest.fixture
+def spy(monkeypatch: pytest.MonkeyPatch) -> list[pt.ScriptedServer]:
+    _Spy.made = []
+    monkeypatch.setattr(fd, "ScriptedServer", _Spy)
+    return _Spy.made
+
+
+def _calls(phrasing: fd.Phrasing) -> fd.LineResult:
+    return asyncio.run(fd.render_calls(phrasing, base_url=BASE_URL, model="m", count=_count))
+
+
+def _chat(phrasing: fd.Phrasing, stateless: pt.ScriptedServer) -> fd.LineResult:
+    return asyncio.run(
+        fd.render_chat(
+            phrasing, base_url=BASE_URL, model="m", count=_count, stateless=lambda: stateless
+        )
+    )
+
+
+def _messages_text(body: dict) -> str:
+    return json.dumps(body["messages"]).casefold()
+
+
+# -- The world takes its names -------------------------------------------------------------------
+
+
+async def _seeded(names: h.WorldNames | None) -> tuple[dict, list, list, h.WorldNames]:
+    world = await (h.build_world() if names is None else h.build_world(names=names))
+    try:
+        await h.seed_world(world, None)
+        lights = {
+            name: (light.area, light.on, light.brightness_pct)
+            for name, light in world.lights.lights.items()
+        }
+        _, live = await world.records.snapshot()
+        saved = await world.records.saved()
+        return (
+            lights,
+            sorted((o.record.kind, o.record.label or "") for o in live),
+            sorted(record.label or "" for record in saved),
+            world.names,
+        )
+    finally:
+        await world.close()
+
+
+def test_a_world_with_no_names_is_todays_world() -> None:
+    lights, live, saved, names = asyncio.run(_seeded(None))
+    assert names is h.GATE_NAMES
+    assert {name: area for name, (area, _, _) in lights.items()} == TODAYS_LIGHTS
+    lit = {name: (on, pct) for name, (_, on, pct) in lights.items() if on}
+    assert lit == {"desk lamp": (True, 80)}
+    assert live == [("alarm", ""), ("alarm", "work"), ("timer", "pasta")]
+    assert "gym" in saved
+
+
+def test_gate_names_are_todays_names() -> None:
+    assert dict(h.GATE_NAMES.lights) == TODAYS_LIGHTS and h.GATE_NAMES.lights == h.LIGHTS
+    assert (h.GATE_NAMES.lit, h.GATE_NAMES.work_label) == ("desk lamp", "work")
+    assert (h.GATE_NAMES.saved_label, h.GATE_NAMES.timer_label) == ("gym", "pasta")
+
+
+def test_a_world_takes_the_training_names() -> None:
+    lights, live, saved, names = asyncio.run(_seeded(fd.TRAIN_NAMES))
+    assert names is fd.TRAIN_NAMES
+    assert {name: area for name, (area, _, _) in lights.items()} == dict(fd.TRAIN_NAMES.lights)
+    lit = {name: (on, pct) for name, (_, on, pct) in lights.items() if on}
+    assert lit == {"anglepoise": (True, 80)}
+    assert live == [("alarm", ""), ("alarm", "carpool"), ("timer", "flapjack")]
+    assert "rowing" in saved
+
+
+def test_training_names_share_no_light_name_or_label_with_the_gate() -> None:
+    def words(names: h.WorldNames) -> set[str]:
+        lights = {name for name, _ in names.lights}
+        return lights | {names.work_label, names.saved_label, names.timer_label}
+
+    assert words(fd.TRAIN_NAMES) & words(h.GATE_NAMES) == set()
+    assert {area for _, area in fd.TRAIN_NAMES.lights} <= set(h.AREAS)
+
+
+# -- Examples ------------------------------------------------------------------------------------
+
+
+def test_an_examples_request_is_the_body_the_turn_sent(spy: list[pt.ScriptedServer]) -> None:
+    result = _calls(_phrasing())
+    assert result.failures == [] and len(result.examples) == 1
+    (server,) = spy
+    record = result.examples[0].record()
+    assert record["id"] == "x1/0" and record["voice"] is True
+    assert record["request"] == server.bodies[0]
+    assert {"messages", "tools", "temperature", "max_tokens", "top_p"} <= set(record["request"])
+    assert record["target"] == {
+        "content": "",
+        "tool_calls": [{k: POWER_OFF[k] for k in ("name", "arguments")}],
+    }
+    assert record["prompt_tokens"] == len(json.dumps(server.bodies[0]))
+    loaded = example_from_object(json.loads(json.dumps(record)), line=1)
+    assert loaded.request == server.bodies[0]
+
+
+def test_a_pass_one_call_follows_an_ok_pass_zero_list(spy: list[pt.ScriptedServer]) -> None:
+    adjust = {"target": "anglepoise", "brightness_pct": 50}
+    phrasing = _phrasing(
+        calls=[
+            {"pass": 0, "name": "lights.status", "arguments": {"target": "anglepoise"}},
+            {"pass": 1, "name": "lights.adjust", "arguments": adjust},
+        ]
+    )
+    result = _calls(phrasing)
+    assert result.failures == []
+    first, second = (example.record() for example in result.examples)
+    (server,) = spy
+    assert (first["id"], second["id"]) == ("x1/0", "x1/1")
+    assert (first["request"], second["request"]) == (server.bodies[0], server.bodies[1])
+    assert second["target"]["tool_calls"] == [{"name": "lights.adjust", "arguments": adjust}]
+    results = [m for m in second["request"]["messages"] if m.get("role") == "tool"]
+    assert len(results) == 1 and "anglepoise is on at 80%" in results[0]["content"]
+
+
+def test_a_held_cancel_all_ends_the_lines_examples(spy: list[pt.ScriptedServer]) -> None:
+    phrasing = _phrasing(
+        text="I won't need any of my alarms.",
+        calls=[
+            {"pass": 0, "name": "alarms.cancel", "arguments": {"all": True}},
+            {"pass": 1, "name": "alarms.list", "arguments": {}},
+        ],
+    )
+    result = _calls(phrasing)
+    assert result.failures == []
+    assert [example.eid for example in result.examples] == ["x1/0"]
+    (server,) = spy
+    assert len(server.bodies) == 1
+
+
+def test_a_no_call_lines_target_comes_from_the_stateless_pass(
+    spy: list[pt.ScriptedServer],
+) -> None:
+    phrasing = _phrasing(
+        text="I was dreaming about penguins.", tier="negative", state="alarm_ringing", calls=[]
+    )
+    stateless = pt.ScriptedServer(["Penguins make good dreams."])
+    result = _chat(phrasing, stateless)
+    assert result.failures == [] and not result.dropped
+    (record,) = (example.record() for example in result.examples)
+    assert record["target"] == {"content": "Penguins make good dreams.", "tool_calls": []}
+    (stated,) = spy
+    assert record["request"] == stated.bodies[0]
+    assert "is ringing now" not in _messages_text(stateless.bodies[0])
+    assert "is ringing now" in _messages_text(record["request"])
+
+
+def test_a_stateless_knowledge_call_is_kept(spy: list[pt.ScriptedServer]) -> None:
+    phrasing = _phrasing(text="What do you know about me?", tier="knowledge", calls=[])
+    call = ("query_knowledge_graph", {"query": "me"})
+    stateless = pt.ScriptedServer([pt.script_call(call), "Not much yet."])
+    result = _chat(phrasing, stateless)
+    (record,) = (example.record() for example in result.examples)
+    assert record["target"]["tool_calls"] == [{"name": call[0], "arguments": call[1]}]
+    assert record["request"] == stateless.bodies[0] and spy == []
+
+
+def test_a_no_call_line_whose_stateless_pass_calls_a_capability_is_dropped() -> None:
+    phrasing = _phrasing(text="It's dark in here.", tier="negative", calls=[])
+    stateless = pt.ScriptedServer(
+        [pt.script_call(("lights.power", {"target": "anglepoise", "on": True})), "Done."]
+    )
+    rendered = asyncio.run(
+        fd.render(
+            [phrasing], base_url=BASE_URL, model="m", count=_count, stateless=lambda: stateless
+        )
+    )
+    assert rendered.examples == [] and rendered.failures == []
+    assert rendered.tallies["negative"] == fd.Tally(read=1, written=0, dropped=1)
+
+
+def _write(path: Path, lines: list[dict]) -> Path:
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+    return path
+
+
+def test_the_cli_writes_examples_the_trainer_loads(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    phrasings = _write(
+        tmp_path / "p.jsonl",
+        [_line(), _line(id="n1", text="Good morning.", tier="negative", calls=[])],
+    )
+    out = tmp_path / "examples.jsonl"
+    code = fd.main(
+        ["--phrasings", str(phrasings), "--base-url", BASE_URL, "--out", str(out)],
+        stateless=lambda: pt.ScriptedServer(["Morning."]),
+        count=_count,
+    )
+    assert code == 0
+    assert [example.id for example in load_examples(out)] == ["x1/0", "n1/0"]
+    assert capsys.readouterr().out.splitlines() == [
+        "direct: 1 read, 1 examples, 0 dropped",
+        "negative: 1 read, 1 examples, 0 dropped",
+    ]
+
+
+def test_the_cli_exits_1_when_a_wanted_call_misses_its_status(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad = {"pass": 0, "name": "alarms.set", "arguments": {"time": "half past never"}}
+    phrasings = _write(tmp_path / "p.jsonl", [_line(calls=[bad])])
+    out = tmp_path / "examples.jsonl"
+    code = fd.main(
+        ["--phrasings", str(phrasings), "--base-url", BASE_URL, "--out", str(out)],
+        stateless=lambda: pt.ScriptedServer([]),
+        count=_count,
+    )
+    assert code == 1
+    printed = capsys.readouterr().out
+    assert "failed: x1: pass 0 alarms.set returned " in printed and "wanted ok" in printed
+    assert out.read_text(encoding="utf-8") == ""
+
+
+def test_the_prompt_count_resends_the_body_with_max_tokens_one() -> None:
+    sent: list[dict] = []
+
+    async def create(**kwargs: object) -> SimpleNamespace:
+        sent.append(kwargs)
+        return SimpleNamespace(usage=SimpleNamespace(prompt_tokens=321))
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    extra = {"chat_template_kwargs": {"enable_thinking": False}}
+    messages = [{"role": "user", "content": "hi"}]
+    body = {
+        "model": "m",
+        "messages": messages,
+        "max_tokens": 400,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "extra_body": extra,
+    }
+    assert asyncio.run(fd.server_prompt_tokens(client, body)) == 321  # type: ignore[arg-type]
+    assert sent == [
+        {"model": "m", "messages": messages, "max_tokens": 1, "stream": False, "extra_body": extra}
+    ]
+    assert body["max_tokens"] == 400 and body["stream"] is True
+
+
+def test_the_capturing_server_keeps_the_body_the_scripted_server_keeps() -> None:
+    request = LLMRequest(
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "clock.now", "parameters": {}}}],
+        temperature=0.3,
+        max_tokens=200,
+    )
+    scripted = pt.ScriptedServer(["hello"], model="m")
+    capturing = fd.CapturingServer("http://127.0.0.1:9", "m")
+    capturing._async_client = scripted._async_client  # the I/O boundary: answers from a script
+
+    async def drain() -> list[str | None]:
+        return [chunk.content async for chunk in capturing.generate(request, stream=True)]
+
+    assert asyncio.run(drain())[0] == "hello"
+    assert len(capturing.bodies) == 1 and capturing.bodies == scripted.bodies
+
+
+def test_a_retry_answers_its_own_pass() -> None:
+    a, b, c = ({"messages": [n]} for n in range(3))
+    assert fd.answering_requests([a, a, b, c, c]) == [1, 2, 4]
+    assert fd.answering_requests([]) == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param({"tier": "chatty"}, id="unknown-tier"),
+        pytest.param({"state": "raining"}, id="unknown-state"),
+        pytest.param({"voice": "yes"}, id="voice-not-bool"),
+        pytest.param({"extra": 1}, id="unknown-key"),
+        pytest.param(
+            {"calls": [{"pass": 2, "name": "clock.now", "arguments": {}}]}, id="third-pass"
+        ),
+        pytest.param(
+            {"calls": [{"pass": 1, "name": "clock.now", "arguments": {}}]}, id="pass-1-alone"
+        ),
+        pytest.param({"history": [{"user": "hi"}]}, id="history-without-reply"),
+    ],
+)
+def test_a_phrasing_out_of_format_is_refused(change: dict) -> None:
+    with pytest.raises(fd.PhrasingError):
+        fd.parse_phrasing(_line(**change))
+
+
+# -- The training phrasings ----------------------------------------------------------------------
+
+
+def test_the_training_phrasings_load_and_call_production_tools() -> None:
+    phrasings = fd.load_phrasings(fd.PHRASINGS)
+    assert len(phrasings) == 596
+    names = {call.name for phrasing in phrasings for call in phrasing.calls}
+    assert names <= h.PRODUCTION_TOOLS
+
+
+def _normalise(text: str) -> str:
+    folded = text.casefold().replace("'", "").replace("’", "")
+    return " ".join(re.findall(r"[a-z0-9]+", folded))
+
+
+def _holds(text: str, name: str) -> bool:
+    return f" {_normalise(name)} " in f" {_normalise(text)} "
+
+
+def _overlap_counts() -> tuple[int, int, int]:
+    """The three overlap counts, computed in a frame of their own.
+
+    pytest shows a failing test's local variables, so the test's own frame holds these ints
+    and nothing read from a case file.
+    """
+    train = [json.loads(line) for line in fd.PHRASINGS.read_text(encoding="utf-8").splitlines()]
+    train_texts = {_normalise(line["text"]) for line in train}
+    names = fd.TRAIN_NAMES
+    train_words = [name for name, _ in names.lights]
+    train_words += [names.work_label, names.saved_label, names.timer_label]
+    equal = 0
+    named = 0
+    for file_name in CASE_FILES:
+        per_name = dict.fromkeys(train_words, 0)
+        for raw in (h.PACKAGE_DIR / file_name).read_text(encoding="utf-8").splitlines():
+            if not raw.strip():
+                continue
+            case = json.loads(raw)
+            equal += int(_normalise(case["text"]) in train_texts)
+            texts = [case["text"], *(v for turn in case["history"] for v in turn.values())]
+            found = [w for w in train_words if any(_holds(t, w) for t in texts)]
+            named += int(bool(found))
+            for word in found:
+                per_name[word] += 1
+        for word, count in per_name.items():
+            if count:
+                print(f"training name in a case text: {word} {file_name} {count}")
+    gate_lights = [name for name, _ in h.GATE_NAMES.lights]
+    gate_named = 0
+    for line in train:
+        whole = json.dumps(line, ensure_ascii=False)
+        gate_named += int(any(_holds(whole, name) for name in gate_lights))
+    return equal, named, gate_named
+
+
+def test_no_training_phrasing_overlaps_a_case_file() -> None:
+    """Counts only: a case file's lines never reach an assertion message or the output."""
+    equal, named, gate_named = _overlap_counts()
+    print(
+        f"overlap: {equal} equal texts, {named} case lines name a training name,"
+        f" {gate_named} training lines name a gate light"
+    )
+    assert equal == 0, f"{equal} training phrasings equal a case line"
+    assert named == 0, f"{named} case lines name a TRAIN_NAMES name"
+    assert gate_named == 0, f"{gate_named} training phrasings name a GATE_NAMES light"
+
+
+def test_a_light_named_beside_a_room_is_in_that_room() -> None:
+    """Training data, not sealed: a failure names the phrasing, its target and its rooms."""
+    areas = sorted({area for _, area in fd.TRAIN_NAMES.lights})
+    area_of = dict(fd.TRAIN_NAMES.lights)
+    lines = 0
+    targets = 0
+    offending: list[str] = []
+    for phrasing in fd.load_phrasings(fd.PHRASINGS):
+        text = phrasing.text
+        rooms = {a for a in areas if re.search(rf"\b{re.escape(a)}\b", text, re.IGNORECASE)}
+        if not rooms:
+            continue
+        lines += 1
+        for call in phrasing.calls:
+            target = call.arguments.get("target")
+            if not isinstance(target, str) or target.casefold() not in area_of:
+                continue
+            targets += 1
+            if area_of[target.casefold()] not in rooms:
+                offending.append(f"{phrasing.pid}: {target} named {sorted(rooms)}")
+    print(f"room check: {lines} lines name a room, {targets} light targets checked")
+    assert not offending, "\n".join(offending)
