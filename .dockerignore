@@ -71,6 +71,14 @@ docker/extraction/*
 !docker/backend/
 docker/backend/*
 !docker/backend/models.lock
+# The same chain for the LoRA trainer: docker/llm-finetune/train.Dockerfile runs
+# `COPY docker/llm-finetune/requirements-train.txt`, so that one file is
+# re-included and everything else under `docker/llm-finetune/` (the Dockerfile
+# itself, any host file) stays excluded. The same test module checks it, and
+# checks every `COPY` source of train.Dockerfile against these rules.
+!docker/llm-finetune/
+docker/llm-finetune/*
+!docker/llm-finetune/requirements-train.txt
 
 # Node artifacts
 node_modules/
