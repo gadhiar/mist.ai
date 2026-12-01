@@ -149,6 +149,11 @@ BACKUP_ONCE = ("python", "-m", "scripts.backup.scheduler", "--once")
 
 ACCEPT_SUSPECT = ("python", "-m", "scripts.backup.scheduler", "--accept-suspect")
 
+# The interactive model's LoRA adapter: the opt-in overlay, used only while `daily.env` sets
+# `LLM_LORA_FILE` and the release has it. llama-server's `--lora` has no environment variable,
+# so the overlay repeats mist-llm's command with the adapter appended.
+LORA_COMPOSE_FILE = "deploy/daily/compose.lora.yml"
+
 # Room devices (item 11): the opt-in overlay, used only while `daily.env` sets the bind. The
 # forwarder publishes the one LAN port; nothing else of the instance leaves loopback.
 DEVICES_COMPOSE_FILE = "deploy/daily/compose.devices.yml"
@@ -1046,8 +1051,12 @@ class Instance:
     def compose(self) -> list[str]:
         """The `docker compose` prefix every project command starts with (item 5).
 
-        With the device bind set it adds the overlay and its profile, so `down` and `status` see
-        the forwarder `up` started, and no call recreates mist-backend without its device mount.
+        With `LLM_LORA_FILE` set and the release carrying the LoRA overlay it adds that overlay
+        after the base file, so no call, `gaming-mode off` included, recreates mist-llm without
+        the adapter. With the device bind set it adds the device overlay and its profile, so
+        `down` and `status` see the forwarder `up` started, and no call recreates mist-backend
+        without its device mount. A release without the LoRA overlay gets the prefix without it,
+        so `down`, `status` and `gaming-mode off` still run there; `up` refuses it.
         """
         prefix = [
             "docker",
@@ -1059,9 +1068,21 @@ class Instance:
             "--env-file",
             str(self.env_path),
         ]
+        if _lora_file(self) and _lora_compose_file(self).is_file():
+            prefix += ["-f", str(_lora_compose_file(self))]
         if _device_bind(self):
             prefix += ["-f", str(_devices_compose_file(self)), "--profile", DEVICES_PROFILE]
         return prefix
+
+
+def _lora_file(inst: Instance) -> str:
+    """`LLM_LORA_FILE`, empty when unset or blank; the one switch for the adapter."""
+    return inst.env.get("LLM_LORA_FILE", "").strip()
+
+
+def _lora_compose_file(inst: Instance) -> Path:
+    """The tag's own LoRA overlay, beside its compose file."""
+    return inst.release_dir().joinpath(*LORA_COMPOSE_FILE.split("/"))
 
 
 def _device_bind(inst: Instance) -> str:
@@ -1313,27 +1334,36 @@ def _normalized(path: str) -> str:
 def _foreign_containers(inst: Instance, containers: Sequence[ContainerInfo]) -> list[str]:
     """`<name> uses <files>` for each container not made from the release's own compose files.
 
-    Compose records the files a container was created from in a label, so a
-    `docker compose -p mist-daily -f <another file> up` shows here. The release's files are its
-    compose file alone, or that file then its device overlay. Compose recreates a container only
-    when its configuration changes, so the services the overlay leaves alone may carry either
-    label; mist-backend, which the overlay changes, must carry the overlay exactly when the bind
-    is set, and the forwarder, which only the overlay defines, whenever the bind is set.
+    Compose records the files a container was created from in a label, in `-f` order, so a
+    `docker compose -p mist-daily -f <another file> up` shows here. The release's file sets are
+    its compose file followed by an in-order subset of its overlays, as `compose()` adds them:
+    the LoRA overlay, when the release has one, then the device overlay. Compose recreates a
+    container only when its configuration changes, so a service no overlay changes may carry
+    any of those sets. mist-llm, which the LoRA overlay changes, must carry it exactly when
+    `compose()` adds it; mist-backend, which the device overlay changes, must carry that
+    overlay exactly when the bind is set; and the forwarder, which only the device overlay
+    defines, must carry it whenever the bind is set.
     """
-    alone = [_normalized(str(inst.compose_file()))]
-    with_overlay = [*alone, _normalized(str(_devices_compose_file(inst)))]
+    base = _normalized(str(inst.compose_file()))
+    lora = _normalized(str(_lora_compose_file(inst)))
+    devices = _normalized(str(_devices_compose_file(inst)))
+    release_sets = [[base], [base, devices]]
+    if _lora_compose_file(inst).is_file():
+        release_sets += [[base, lora], [base, lora, devices]]
+    lora_on = bool(_lora_file(inst)) and _lora_compose_file(inst).is_file()
     bind = bool(_device_bind(inst))
     foreign = []
     for container in containers:
         label = str(container.labels.get(CONFIG_FILES_LABEL, ""))
         files = [_normalized(entry) for entry in label.split(",") if entry]
         service = container.labels.get(SERVICE_LABEL)
-        if service == DEVICE_FORWARD_SERVICE and bind:
-            accepted = [with_overlay]
+        accepted = release_sets
+        if service == LLM_SERVICE:
+            accepted = [s for s in release_sets if (lora in s) == lora_on]
         elif service == BACKEND_SERVICE:
-            accepted = [with_overlay] if bind else [alone]
-        else:
-            accepted = [alone, with_overlay]
+            accepted = [s for s in release_sets if (devices in s) == bind]
+        elif service == DEVICE_FORWARD_SERVICE and bind:
+            accepted = [s for s in release_sets if devices in s]
         if files not in accepted:
             foreign.append(f"{container.name} uses {label or '(no config-file label)'}")
     return foreign
@@ -1379,8 +1409,17 @@ def instance_up(inst: Instance, ctx: Context, wait_minutes: int) -> None:
     apply is reported, not fatal: turns queue while it is down. A release whose record has no
     extraction image predates night extraction, so it gets a note instead of an apply, and a
     rollback to it exits 0.
+
+    A release without the LoRA overlay is refused while `LLM_LORA_FILE` is set, before any
+    Docker call, since it would start mist-llm without the adapter and say nothing.
     """
     _check_static_configuration(inst, ctx)
+    if _lora_file(inst) and not _lora_compose_file(inst).is_file():
+        raise RefusedError(
+            f"{inst.env_path} sets LLM_LORA_FILE, but release {inst.tag} has no "
+            f"{LORA_COMPOSE_FILE}, so it cannot load the adapter; delete the LLM_LORA_FILE line "
+            "or use a release that has the overlay"
+        )
     deadline = ctx.monotonic() + wait_minutes * 60
     _wait_for_docker(ctx, wait_minutes)
     _check_release_image(inst, ctx)
@@ -1431,9 +1470,12 @@ def instance_up(inst: Instance, ctx: Context, wait_minutes: int) -> None:
     else:
         if not bind:
             containers = _remove_leftover_forwarders(ctx, containers, problems)
-        expected = str(inst.compose_file())
+        overlays = [str(_lora_compose_file(inst))] if _lora_file(inst) else []
         if bind:
-            expected = f"{expected} with {_devices_compose_file(inst)}"
+            overlays.append(str(_devices_compose_file(inst)))
+        expected = str(inst.compose_file())
+        if overlays:
+            expected = f"{expected} with {' and '.join(overlays)}"
         foreign = _foreign_containers(inst, containers)
         problems.extend(f"container {entry}, not {expected}" for entry in foreign)
     if problems:
@@ -2901,11 +2943,20 @@ def _is_current(
     """Whether the container is what the release's compose file would make now.
 
     A `daily.env` change to a serving setting changes the config hash, and a container from
-    another release's file or image is another release's service, so any of those is stale.
+    another release's files or image is another release's service, so any of those is stale.
+    Extraction starts through `compose()`, so a pair created while an overlay was on carries it
+    in its label; any of the release's file sets, in `compose()`'s order, is the release's own.
+    Neither overlay changes the extraction services, so the hash still tells a stale one.
     """
     label = str(container.labels.get(CONFIG_FILES_LABEL, ""))
-    files = [entry for entry in label.split(",") if entry]
-    if len(files) != 1 or _normalized(files[0]) != _normalized(str(inst.compose_file())):
+    files = [_normalized(entry) for entry in label.split(",") if entry]
+    base = _normalized(str(inst.compose_file()))
+    lora = _normalized(str(_lora_compose_file(inst)))
+    devices = _normalized(str(_devices_compose_file(inst)))
+    release_sets = [[base], [base, devices]]
+    if _lora_compose_file(inst).is_file():
+        release_sets += [[base, lora], [base, lora, devices]]
+    if files not in release_sets:
         return False
     if container.labels.get(CONFIG_HASH_LABEL) != config_hash:
         return False
