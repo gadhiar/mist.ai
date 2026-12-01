@@ -355,3 +355,12 @@ class CapabilityTurnPort(Protocol):
     def drain_events(self, session_id: str) -> list[dict[str, object]]:
         """Return and clear this session's in-turn events."""
         ...
+
+    def round_reply(self, records: Sequence[ActionRecord]) -> str | None:
+        """Return the redacted template that ends the turn after a tool round, or None.
+
+        `records` are the round's capability records in call order. Not None when the round
+        held a call or one failed (`replies.round_end_reply`): the handler then streams this
+        text and sends no further pass.
+        """
+        ...

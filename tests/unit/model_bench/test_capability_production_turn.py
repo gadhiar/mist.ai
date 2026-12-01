@@ -191,9 +191,32 @@ def test_a_fail_call_returns_unavailable_without_reaching_the_worlds_host() -> N
     run = asyncio.run(_turn(case, server, world_hook=hook))
     assert [call["status"] for call in run.calls] == ["unavailable"]
     assert reached == []
-    tool_message = server.bodies[1]["messages"][-1]
-    assert tool_message["role"] == "tool"
-    assert json.loads(tool_message["content"])["status"] == "unavailable"
+    assert json.loads(run.contents[0])["status"] == "unavailable"
+
+
+def test_a_fail_case_streams_the_failure_template_and_sends_no_second_pass() -> None:
+    case = _authored("t01")
+    assert case.fail is True
+    server = _Server(
+        [pt.script_call(("timers.start", {"minutes": 10})), "Your ten minute timer is set."]
+    )
+    run = asyncio.run(_turn(case, server))
+    assert len(server.bodies) == 1 and len(server.received) == 1
+    assert server.replies == ["Your ten minute timer is set."]
+    assert run.reply == "Timers is unavailable: provider unreachable."
+    assert len(run.rounds) == 1 and run.error is None
+
+
+def test_a_held_call_streams_the_question_and_sends_no_second_pass() -> None:
+    case = _authored("t09")
+    server = _Server(
+        [pt.script_call(("timers.cancel", {"all": True})), "All your timers are cancelled."]
+    )
+    run = asyncio.run(_turn(case, server))
+    assert [call["status"] for call in run.calls] == ["pending_confirmation"]
+    assert len(server.bodies) == 1
+    assert run.reply is not None
+    assert run.reply.startswith("Should I ") and run.reply.endswith("? Say yes or no.")
 
 
 def test_a_seeded_question_is_decided_from_the_case_turn() -> None:

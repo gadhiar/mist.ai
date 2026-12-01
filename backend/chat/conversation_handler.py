@@ -1812,6 +1812,7 @@ class ConversationHandler:
         received_at: float,
         place_result: Callable[[dict[str, object]], None] | None = None,
         entry: dict[str, object] | None = None,
+        records: list[ActionRecord] | None = None,
     ) -> str:
         """Run one capability call through the host and put its result on `scope`.
 
@@ -1824,6 +1825,9 @@ class ConversationHandler:
         `entry` is the call's `scope.tool_calls` entry. It gains `actions` only once the host
         returns, so an entry still running at commit carries none: the row cannot say what
         ran, and marks it `effect_unknown` instead.
+
+        `records`, when given, is extended with the result's records, which the round hands
+        to `host.round_reply` to decide whether the turn ends with the template.
         """
         result = await host.call(
             scope.session_id,
@@ -1835,6 +1839,8 @@ class ConversationHandler:
         )
         if entry is not None:
             entry["actions"] = _call_actions(result.records, host.redact)
+        if records is not None:
+            records.extend(result.records)
         for record in result.records:
             for payload in _capability_tool_events(record, host.redact):
                 scope.emit(payload)
@@ -1855,6 +1861,7 @@ class ConversationHandler:
         utterance: str,
         received_at: float,
         results: list[str],
+        records: list[ActionRecord],
     ) -> AsyncIterator[WSEvent]:
         """Run one pass's tool calls, concurrently by owner, and stream their events.
 
@@ -1874,7 +1881,8 @@ class ConversationHandler:
         cancelled mid-round still records each of them. Events stream as calls finish. Results
         reach `scope.tool_results`, and `results` (each call's tool message content, since an
         async generator cannot return a value), in call order whatever order the calls finished
-        in.
+        in. `records` gains the capability calls' `ActionRecord`s, also in call order, for
+        `host.round_reply`; a knowledge call adds none.
         """
         session_id = scope.session_id
         # Every earlier round finished before this pass, so this round's
@@ -1892,6 +1900,9 @@ class ConversationHandler:
 
         last_of_owner: dict[str | None, asyncio.Task[str]] = {}
         waiters: dict[asyncio.Future[str], int] = {}
+        # One list per call, joined in call order once the round ends, since calls of
+        # different owners finish in any order.
+        call_records: list[list[ActionRecord]] = [[] for _ in tool_calls]
         for position, tc in enumerate(tool_calls):
             logger.info("[TOOLS] Executing tool: %s", tc.name)
             logger.info("[TOOLS]   Args: %s", tc.arguments)
@@ -1928,6 +1939,7 @@ class ConversationHandler:
                     received_at=received_at,
                     place_result=_placer(position),
                     entry=entry,
+                    records=call_records[position],
                 )
             # Each tool runs as its own task held by the scope and is awaited
             # through `asyncio.shield`: cancelling this stream (a barge-in)
@@ -1954,6 +1966,7 @@ class ConversationHandler:
                 )
                 logger.info("[TOOLS]   Result: %s", result_preview)
         results.extend(round_results[position] for position in range(len(tool_calls)))
+        records.extend(itertools.chain.from_iterable(call_records))
 
     def _record_not_run(
         self,
@@ -2535,7 +2548,13 @@ class ConversationHandler:
         tool-event pair per record; any other call runs through the knowledge
         dispatch. Each result goes back as a tool message, and the next pass
         reads it and may call tools again: at most three tool rounds, so at
-        most four passes. Calls on the fourth pass never run; each is recorded
+        most four passes. A round that held a capability call for the user's
+        yes, or had one fail (unavailable, error or denied), sends no further
+        pass: the turn ends with `host.round_reply`'s template, streamed as the
+        next pass number, after any text the model streamed before its calls,
+        so the model cannot claim the call ran. A rail's own repair outcome
+        (`replies.RAIL_REASONS`, such as a repeat of the waiting call) does not
+        end the turn. Calls on the fourth pass never run; each is recorded
         `not_run` with reason "tool round limit", and the turn ends with that
         pass's text, or "I stopped before finishing that." when it streamed
         none. A turn whose every tool call was a capability call is
@@ -2776,7 +2795,9 @@ class ConversationHandler:
             # that calls tools is followed by a round that runs them and a
             # pass that reads their results, for at most `_MAX_TOOL_ROUNDS`
             # rounds. A pass with no call is the answer: its streamed content
-            # (already in state.emitted) ends the turn. Vault-only
+            # (already in state.emitted) ends the turn. A round whose
+            # `host.round_reply` is not None (a held or failed call) ends the
+            # turn with that template instead of a reading pass. Vault-only
             # auto-inject was already in pass 1's context; graph access is
             # the tool path's.
             pass_num = 1
@@ -2843,6 +2864,7 @@ class ConversationHandler:
                 await scope.dispatch_gate.wait()
 
                 round_results: list[str] = []
+                round_records: list[ActionRecord] = []
                 async with aclosing(
                     self._run_tool_round(
                         scope,
@@ -2852,6 +2874,7 @@ class ConversationHandler:
                         utterance=user_message,
                         received_at=received_at,
                         results=round_results,
+                        records=round_records,
                     )
                 ) as round_events:
                     async for ws_event in round_events:
@@ -2871,6 +2894,17 @@ class ConversationHandler:
                 for tc, tool_result in zip(response.tool_calls, round_results, strict=True):
                     messages.append({"role": "tool", "content": tool_result, "tool_call_id": tc.id})
                 pass_num += 1
+
+                # The round-end rail: a round that held a call for the user's yes, or had
+                # one fail, ends the turn with the host's template as the next pass, and no
+                # model pass follows, so no model text can claim the call ran.
+                round_reply = host.round_reply(round_records) if host is not None else None
+                if round_reply is not None:
+                    for token in self._template_tokens(
+                        round_reply, session_id=session_id, state=state, pass_num=pass_num
+                    ):
+                        yield token
+                    break
 
             # T3/v2: slop filtering already happened inline, per gated
             # sentence, inside _stream_llm_pass -- state.emitted IS the

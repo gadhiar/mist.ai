@@ -723,6 +723,11 @@ class _TimerHost:
     def drain_events(self, session_id: str) -> list[dict[str, object]]:
         return []
 
+    def round_reply(self, records: Any) -> str | None:
+        from backend.capabilities.replies import round_end_reply
+
+        return round_end_reply(records)
+
 
 class TestEndToEnd:
     @pytest.mark.asyncio

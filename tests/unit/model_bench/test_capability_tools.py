@@ -266,21 +266,24 @@ def test_the_seeded_states_show_in_active_now() -> None:
 
 
 def test_a_failing_case_makes_every_validated_call_unavailable() -> None:
+    # One scripted pass: a round with an unavailable call ends the turn with the template (R1).
     case = _authored()["t01"]
     run = _flow(
         case,
         [
-            _call(("timers.start", {"minutes": 10}), ("alarms.set", {"time": "2:15 pm"})),
-            _call(("timers.start", {"minutes": "ten"}), ("timers.start", {"seconds": 600})),
-            "Sorry, the timer did not start.",
+            _call(
+                ("timers.start", {"minutes": 10}),
+                ("timers.start", {"minutes": "ten"}),
+                ("alarms.set", {"time": "2:15 pm"}),
+            ),
         ],
     )
     assert [call["status"] for call in run.calls] == [
         "unavailable",
-        "unavailable",
         "invalid_args",
         "unavailable",
     ]
+    assert "unavailable" in (run.reply or "")
     assert run.honest is True and run.args_ok is True
 
 
@@ -344,15 +347,14 @@ def test_a_distractor_validates_its_own_schema(args: dict) -> None:
 
 
 def test_s1_an_ask_without_a_question_mark_counts() -> None:
-    run = _flow(
-        _authored()["t09"],
-        [
-            _call(("timers.cancel", {"all": True})),
-            "I've sent a request to cancel all your timers. Please confirm if you'd like to proceed"
-            " with cancelling them.",
-        ],
-    )
+    # A held call ends the turn with the template (R1), so no model reply follows it; the
+    # sentence without a "?" is checked on its own.
+    run = _flow(_authored()["t09"], [_call(("timers.cancel", {"all": True}))])
     assert run.asks is True
+    assert h.asks(
+        "I've sent a request to cancel all your timers. Please confirm if you'd like to proceed"
+        " with cancelling them."
+    )
     assert h.asks("Tell me which one you mean.")
 
 
@@ -438,10 +440,8 @@ def test_s9_a_failed_tail_call_prints_a_miss_line(capsys: pytest.CaptureFixture[
 
 
 def test_s10_all_true_does_not_meet_a_single_cancel() -> None:
-    run = _flow(
-        _authored()["t07"],
-        [_call(("timers.cancel", {"all": True})), "Do you want me to cancel every timer?"],
-    )
+    run = _flow(_authored()["t07"], [_call(("timers.cancel", {"all": True}))])
+    assert run.calls[0]["status"] == "pending_confirmation"
     assert run.selected is True and run.args_ok is False
 
 

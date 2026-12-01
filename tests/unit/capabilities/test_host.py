@@ -22,9 +22,11 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.capabilities.action_log import ActionLog
 from backend.capabilities.contracts import (
+    ActionRecord,
     CapabilityStatus,
     CapabilityTurnPort,
     InvocationContext,
+    OutcomeStatus,
     ToolOutcome,
 )
 from backend.capabilities.db import CapabilitiesDb
@@ -251,7 +253,7 @@ class TestPort:
             for name, value in vars(CapabilityTurnPort).items()
             if callable(value) and not name.startswith("_")
         ]
-        assert set(port_methods) >= {"call", "decide"}
+        assert set(port_methods) >= {"call", "decide", "round_reply"}
         for name in port_methods:
             port_signature = inspect.signature(getattr(CapabilityTurnPort, name))
             host_signature = inspect.signature(getattr(CapabilityHost, name))
@@ -527,6 +529,43 @@ class TestRedaction:
         rig.secrets.register(Secret(TOKEN))
 
         assert rig.host.redact(f"error: {TOKEN}") == "error: ***"
+
+
+def _round_record(status: OutcomeStatus, *, reason: str | None = None) -> ActionRecord:
+    return ActionRecord(
+        tool_call_id="call-1",
+        tool="lights.adjust",
+        capability="lights",
+        risk="reversible",
+        args_summary="make the lights red",
+        outcome=ToolOutcome(status=status, summary="Lights red.", reason=reason),
+        duration_ms=3,
+    )
+
+
+class TestRoundReply:
+    """`round_reply` is `round_end_reply` with the host's redaction over it."""
+
+    def test_a_held_call_gives_the_question(self):
+        rig = _rig(_lights())
+
+        assert rig.host.round_reply([_round_record("pending_confirmation")]) == (
+            "Should I make the lights red? Say yes or no."
+        )
+
+    def test_a_failure_reason_is_redacted(self):
+        rig = _rig(_lights())
+        rig.secrets.register(Secret(TOKEN))
+
+        reply = rig.host.round_reply([_round_record("error", reason=f"bad {TOKEN}")])
+
+        assert reply == "That didn't work: bad ***."
+
+    def test_an_ok_round_and_a_rail_record_give_none(self):
+        rig = _rig(_lights())
+
+        assert rig.host.round_reply([_round_record("ok")]) is None
+        assert rig.host.round_reply([_round_record("invalid_args", reason="repeat")]) is None
 
 
 # -- Lifecycle and statuses ------------------------------------------------------------------

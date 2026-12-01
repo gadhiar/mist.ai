@@ -14,6 +14,7 @@ recording vault writer.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any
 
@@ -21,6 +22,7 @@ import pytest
 
 from backend.capabilities.catalog import ToolSurface
 from backend.capabilities.contracts import ActionRecord, ToolCallResult, ToolOutcome
+from backend.capabilities.replies import round_end_reply
 from backend.chat.conversation_handler import ConversationHandler
 from backend.chat.session_synthesizer import SessionSynthesis, SessionSynthesizer
 from backend.knowledge.retrieval.knowledge_retriever import KnowledgeRetriever
@@ -96,6 +98,9 @@ class _CommandHost:
 
     def drain_events(self, session_id: str) -> list[dict[str, object]]:
         return []
+
+    def round_reply(self, records: Sequence[ActionRecord]) -> str | None:
+        return round_end_reply(records)
 
 
 class _RecordingSynthesisLLM:

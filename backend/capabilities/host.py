@@ -125,7 +125,7 @@ from .proposals import (
     ProposalStore,
     ProposedCall,
 )
-from .replies import NoAddress, ReplyRegister, reply_for, with_address
+from .replies import NoAddress, ReplyRegister, reply_for, round_end_reply, with_address
 from .schema import to_function_schema
 from .secrets import SecretRegistry, redact
 
@@ -875,6 +875,15 @@ class CapabilityHost(CapabilityTurnPort):
     def drain_events(self, session_id: str) -> list[dict[str, object]]:
         """Return and clear this session's buffered in-turn payloads, oldest first."""
         return self._events.pop(session_id, [])
+
+    def round_reply(self, records: Sequence[ActionRecord]) -> str | None:
+        """Return `round_end_reply` over a tool round's records, redacted, or None.
+
+        Redacted here because the text is streamed to the client and kept in history, and a
+        failure's reason can carry a provider's secret.
+        """
+        text = round_end_reply(records)
+        return None if text is None else self.redact(text)
 
     # -- Native tool calls -----------------------------------------------------------------
 
