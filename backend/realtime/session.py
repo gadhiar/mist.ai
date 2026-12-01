@@ -782,11 +782,10 @@ class RealtimeSession:
     def _power_admits(self, event: object) -> bool:
         """Whether an ingress event may reach the controller at the current power.
 
-        Without a model no turn starts speculatively, so an `EndpointCandidate` is dropped: a
-        held turn would run the capability path, which acts on the world, before its utterance
-        is known to have ended. While voice is blocked an ended utterance closes with `dropped
-        power_off` instead of opening a turn, and the session stops voice on the next step,
-        outside the ingress callback that emitted the event.
+        Without a model no turn starts speculatively, so an `EndpointCandidate` is dropped: every
+        turn is refused then, so a held turn would have nothing to run. While voice is blocked an
+        ended utterance closes with `dropped power_off` instead of opening a turn, and the session
+        stops voice on the next step, outside the ingress callback that emitted the event.
         """
         gate = self._services.power_gate
         if gate is None or gate.model_available():

@@ -40,8 +40,10 @@ from scripts.golden_log.generate import build_golden_turns, materialize_isolated
 from tests.integration.knowledge.test_log_regenerator import (
     _ENDPOINT,
     _LIVE_URI,
+    ReplayOnlySkillFold,
     _build_staging_pipeline,
     _stage_components,
+    _staging_executor,
     _staging_uri,
 )
 from tests.integration.knowledge.test_log_regenerator import (
@@ -72,6 +74,8 @@ async def _rebuild_into_staging(staging_conn, root):
         staging_curation_pipeline=_build_staging_pipeline(staging_conn),
         journal=EventStoreRebuildJournal(materialized.event_store),
         staging_seeder=FakeStagingSeeder(),
+        staging_skill_fold=ReplayOnlySkillFold(),
+        staging_executor=_staging_executor(staging_conn),
         **_stage_components(),
     )
     report = await regenerator.rebuild(

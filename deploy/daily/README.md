@@ -163,6 +163,21 @@ A release is an annotated tag `daily-YYYY.MM.DD[.N]` on main. The instance CLI,
    minutes against a release with no night extraction, and `extraction off` leaves the mode
    `off` if you later switch forward again.
 
+The extraction service deploys before the backend. The backend sends each turn's capability
+actions in extraction contract 1.4.0, and its dispatcher does not send work to a service whose
+`/v1/info` reports an older contract: the backlog waits, `stalled` with the reason "service
+contract ... predates 1.4.0", until the service is upgraded
+(`backend/extraction_backlog/dispatcher.py`). So deploy a release in this order:
+
+1. Rebuild and restart, from the same tag, each extraction service that runs outside the
+   instance (`docker-compose.extraction.yml` on the workstation,
+   `docker/extraction/compose.host.yml` on the remote host), and check that its `/v1/info`
+   reports contract 1.4.0 or later.
+2. Then `switch <tag>`. The instance's own backend calls only its own `mist-extraction`, and
+   there the order holds by itself: `mist-extraction:<tag>` is built from the same archive as
+   `mist-backend:<tag>`, and `switch` removes the old release's extraction containers before
+   `up` starts the new backend.
+
 No working tree is involved at runtime: there are no source bind mounts, and
 `pull_policy: never` means compose neither builds nor pulls (a pull of `mist-backend:<tag>` could
 fetch an unrelated public image of that name). `up` and `switch` refuse when the tag's image ID
@@ -599,14 +614,13 @@ Activation. Set the rows, then run `up` to apply a changed `daily.env` on the sa
 `switch <tag>` for a new release (which runs `up` itself). Either recreates `mist-backend` with
 the new environment.
 
-At the off level, while gaming mode is on, the backend keeps running: alarms and timers already
-set ring and time out on schedule, because the scheduler needs no model. Spoken messages are
-refused, because Whisper is released. A typed message goes to the capability host's model-free
-step alone: one it handles (a ringing alarm or timer, a yes or no to a waiting proposal, or a
-fast-path command such as "set a timer for 10 minutes") is answered with no model call, and any
-other typed message gets the refusal: the yielded message, or the resume-failed message when
-the speech model could not be reloaded after gaming mode. With capabilities off
-(`MIST_CAPABILITIES_ENABLED=false`, so no host), every typed message gets that refusal.
+At the off level, while gaming mode is on, every message is refused, typed or spoken, with
+capabilities on or off: it gets the yielded reply (Gaming mode, above) and no turn is recorded.
+The model chooses every capability call, so without the model no command is taken
+(`backend/realtime/power.py`). The backend keeps running: alarms and timers already set ring and
+time out on schedule, because the scheduler needs no model, and the client's stop, snooze or
+dismiss of an alarm (`alarm_action`) and its answer to a waiting confirmation
+(`action_decision`) still reach the capability host, outside any turn.
 
 Rollback, behaviour: set `MIST_CAPABILITIES_ENABLED=false` in `daily.env` and run `up`. No host
 is built, and the WebSocket and `/capabilities` answer as disabled. Rollback, code:

@@ -8,13 +8,30 @@ interpolation of an unset variable yields an empty string. Secret values are not
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 from backend.errors import CapabilityConfigError
 
+logger = logging.getLogger(__name__)
+
 KNOWN_CAPABILITIES = ("clock", "alarms", "timers", "lights", "music")
+
+# The variables the deleted router and decoder read. They configure nothing now, but a deployment
+# may still set them, so a set one is named once in the log rather than refused or silently
+# dropped, and any value is accepted.
+_INERT_VARIABLES = (
+    "MIST_CAPABILITY_FAST_PATH",
+    "MIST_CAPABILITY_DECODE_TIMEOUT_S",
+    "MIST_CAPABILITY_WAKE_WORDS",
+    "MIST_CAPABILITY_ROUTER_STICKY_TURNS",
+    "MIST_CAPABILITY_ROUTER_EMBEDDING_THRESHOLD",
+    "MIST_CAPABILITY_TOOL_TOKEN_BUDGET",
+)
+_warned_inert: set[str] = set()
+"""The inert variables already warned about in this process, so a reload stays quiet."""
 
 _TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
 _FALSE_WORDS = frozenset({"0", "false", "no", "off"})
@@ -24,18 +41,23 @@ _FALSE_WORDS = frozenset({"0", "false", "no", "off"})
 # the current time; an unbounded value overflows `datetime` there. An alarm still ringing an
 # hour after it fired has gone unheard, and a proposal's expiry is what keeps a late "yes" from
 # approving an action the user no longer has in mind, so both bounds stay in minutes.
-# The missed-grace window and the tool and decode timeouts feed no date arithmetic and stay
-# unbounded.
+# The missed-grace window and the tool timeout feed no date arithmetic and stay unbounded.
 RING_TIMEOUT_MAX_S = 3600.0
 PROPOSAL_TTL_MAX_S = 600.0
 
+RESIDENT_TOKEN_BUDGET_DEFAULT = 3359
+"""Tokens of capability tool schemas the main pass carries before tools go behind discovery.
 
-@dataclass(frozen=True, slots=True)
-class RouterSettings:
-    """Router stickiness and the embedding stage's threshold (None keeps the stage off)."""
-
-    sticky_turns: int
-    embedding_threshold: float | None
+The unit is the catalog's own (A26): `catalog.schema_tokens` of each function schema, which with
+`ApproximateTokenCounter` is the schema's JSON length over 3.6 characters, rounded up. It charges
+the capability tool schemas, the pinned confirmation tool included, plus each capability's
+`refine_allowance_tokens`; past the budget the meta-tools and the discovery index are charged
+too. The knowledge tools the chat handler adds are not in its scope.
+Every production tool fits under it. The ceiling is 3359 in this unit: the H1 probe's 40-tool
+arm less its knowledge tools, whose indirect selection and false calls were worse than the
+13-tool arm's.
+`tests/unit/capabilities/test_resident_budget.py` fails when a tool no longer fits.
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,11 +109,7 @@ class CapabilitiesConfig:
     policy_file: str | None
     tool_timeout_s: float
     proposal_ttl_s: float
-    tool_token_budget: int
-    fast_path: bool
-    decode_timeout_s: float
-    wake_words: tuple[str, ...]
-    router: RouterSettings
+    resident_token_budget: int
     alarms: AlarmSettings
     lights: LightsSettings
     music: MusicSettings
@@ -104,7 +122,8 @@ def load_capabilities_config(env: Mapping[str, str]) -> CapabilitiesConfig:
         env: The environment to read, usually `os.environ` passed in by the caller.
 
     Returns:
-        The parsed configuration; unset or blank variables take their documented defaults.
+        The parsed configuration; unset or blank variables take their documented defaults. A
+        set variable the deleted router read is logged once per process as ignored.
 
     Raises:
         CapabilityConfigError: A value does not parse or is out of range, or
@@ -113,6 +132,7 @@ def load_capabilities_config(env: Mapping[str, str]) -> CapabilitiesConfig:
             endpoint's own ring always starts before the owner would mark the alarm missed;
             that refusal names both variables.
     """
+    _warn_inert(env)
     missed_grace_s = _seconds(env, "MIST_ALARM_MISSED_GRACE_S", default=900.0, allow_zero=True)
     fallback_after_s = _seconds(env, "MIST_RING_FALLBACK_AFTER_S", default=30.0, high=300.0)
     if fallback_after_s < 5.0:
@@ -139,15 +159,11 @@ def load_capabilities_config(env: Mapping[str, str]) -> CapabilitiesConfig:
         proposal_ttl_s=_seconds(
             env, "MIST_CAPABILITY_PROPOSAL_TTL_S", default=60.0, high=PROPOSAL_TTL_MAX_S
         ),
-        tool_token_budget=_int(env, "MIST_CAPABILITY_TOOL_TOKEN_BUDGET", default=1200, low=1),
-        fast_path=_bool(env, "MIST_CAPABILITY_FAST_PATH", default=True),
-        decode_timeout_s=_seconds(env, "MIST_CAPABILITY_DECODE_TIMEOUT_S", default=10.0),
-        wake_words=_list(
-            env, "MIST_CAPABILITY_WAKE_WORDS", default=("mist", "hey mist", "ok mist", "okay mist")
-        ),
-        router=RouterSettings(
-            sticky_turns=_int(env, "MIST_CAPABILITY_ROUTER_STICKY_TURNS", default=2, low=0),
-            embedding_threshold=_threshold(env, "MIST_CAPABILITY_ROUTER_EMBEDDING_THRESHOLD"),
+        resident_token_budget=_int(
+            env,
+            "MIST_CAPABILITY_RESIDENT_TOKEN_BUDGET",
+            default=RESIDENT_TOKEN_BUDGET_DEFAULT,
+            low=1,
         ),
         alarms=AlarmSettings(
             ring_timeout_s=_seconds(
@@ -173,6 +189,17 @@ def load_capabilities_config(env: Mapping[str, str]) -> CapabilitiesConfig:
             spotify_device=_text(env, "MIST_SPOTIFY_DEVICE"),
         ),
     )
+
+
+def _warn_inert(env: Mapping[str, str]) -> None:
+    for name in _INERT_VARIABLES:
+        if name in _warned_inert or _text(env, name) is None:
+            continue
+        _warned_inert.add(name)
+        logger.warning(
+            "%s is set but ignored: the capability router and decoder it configured are removed",
+            name,
+        )
 
 
 def _text(env: Mapping[str, str], name: str) -> str | None:
@@ -248,17 +275,4 @@ def _seconds(
         raise CapabilityConfigError(f"{name}={raw!r} must be a finite number {bound}")
     if high is not None and value > high:
         raise CapabilityConfigError(f"{name}={raw!r} is out of range (<= {high:g} s)")
-    return value
-
-
-def _threshold(env: Mapping[str, str], name: str) -> float | None:
-    raw = _text(env, name)
-    if raw is None:
-        return None
-    try:
-        value = float(raw)
-    except ValueError as exc:
-        raise CapabilityConfigError(f"{name}={raw!r} is not a number") from exc
-    if not -1.0 <= value <= 1.0:
-        raise CapabilityConfigError(f"{name}={raw!r} is not a cosine similarity (-1..1)")
     return value

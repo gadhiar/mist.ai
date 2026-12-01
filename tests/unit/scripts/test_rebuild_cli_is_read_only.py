@@ -41,7 +41,9 @@ justification for a weaker test is how the weaker test survives review.
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import ExitStack
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -49,11 +51,14 @@ from unittest.mock import patch
 
 import pytest
 
+from backend.event_store.models import ConversationTurnEvent
 from backend.event_store.store import EventStore
+from backend.knowledge.curation.capability_skills import CapabilitySkillFold
 from backend.knowledge.extraction_cache import ExtractionCache
 from backend.knowledge.regeneration.log_regenerator import LogRegenerator
 from backend.knowledge.regeneration.rebuild_journal import NullRebuildJournal
 from tests.mocks.config import build_test_config
+from tests.unit.knowledge.regeneration.test_rebuild_skill_fold import SkillGraph
 
 # Function-local imports in `_build_log_regenerator`, so the SOURCE modules are the
 # patch targets -- `mist_admin.EmbeddingGenerator` does not exist to patch.
@@ -789,6 +794,75 @@ class TestTheJournalIsNonDurable:
             "job rows nothing reads into the LIVE event store, twice per invocation."
         )
         assert regen._journal.durable is False
+
+
+def _append_capability_turns(db_path: str) -> None:
+    """Three real turns that each ran `alarms.set`: enough for one skill."""
+    store = EventStore(db_path)
+    store.start_session("s-cli", input_modality="text", origin="real")
+    for index in range(3):
+        store.append_turn(
+            ConversationTurnEvent(
+                session_id="s-cli",
+                turn_index=index,
+                timestamp=datetime.fromisoformat(f"2026-07-01T09:0{index}:00+00:00"),
+                user_utterance="wake me at seven",
+                system_response="Set.",
+                tool_calls=[
+                    {
+                        "name": "alarms.set",
+                        "args": {},
+                        "kind": "capability",
+                        "actions": [{"tool": "alarms.set", "capability": "alarms", "status": "ok"}],
+                    }
+                ],
+                ontology_version=ONTOLOGY,
+                event_id=f"t-cli-{index}",
+            )
+        )
+    store.close()
+
+
+class TestTheSkillFoldReadsTheReplaySource:
+    """The rebuild folds MIST's skills from the store it replays, and writes only staging."""
+
+    def test_the_fold_reads_the_replay_source_under_the_epochs_version(self, tmp_path):
+        # Arrange
+        db_path = _seed_replay_sources(tmp_path)
+
+        # Act
+        regen, epoch = _build(db_path)
+
+        # Assert
+        fold = regen._skill_fold
+        assert type(fold) is CapabilitySkillFold
+        assert fold._event_store is regen._events, (
+            "the skill fold reads a different event store from the one the rebuild "
+            "replays, so the rebuilt skills are not a fold of the replayed log"
+        )
+        assert fold._ontology_version == epoch["ontology_version"] == ONTOLOGY
+
+    def test_running_the_fold_writes_nothing_to_either_replay_source(self, tmp_path):
+        # Arrange
+        db_path = _seed_replay_sources(tmp_path)
+        _append_capability_turns(db_path)
+        cache_path = tmp_path / "extraction_cache.db"
+        before = _store_fingerprint(Path(db_path), cache_path)
+        regen, _epoch = _build(db_path)
+        staging = SkillGraph()
+
+        # Act
+        skills = asyncio.run(regen._skill_fold.run(staging))
+
+        # Assert
+        assert [skill.entity_id for skill in skills] == [
+            "mist-skill-alarms"
+        ], "precondition: the fold must have read the store's actions"
+        assert list(staging.nodes) == ["mist-skill-alarms"]
+        assert _store_fingerprint(Path(db_path), cache_path) == before, (
+            "running the rebuild's skill fold CHANGED a replay source; it may only read "
+            "the store and write the staging graph"
+        )
 
 
 # The identity a test binds an epoch to; any well-formed pair serves.

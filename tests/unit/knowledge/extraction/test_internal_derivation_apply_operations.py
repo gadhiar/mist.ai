@@ -189,6 +189,49 @@ class TestApplyOperations:
 
         assert result == ()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "op",
+        [
+            {"op": "CREATE_CAPABILITY", "id": "mist-skill-alarms", "display_name": "Alarms"},
+            {"op": "CREATE_TRAIT", "id": "mist-skill-timers", "display_name": "Timers"},
+            {"op": "UPDATE", "entity_id": "mist-skill-clock", "fields": {"proficiency": 1.0}},
+            {"op": "DEPRECATE", "entity_id": "mist-skill-lights", "reason": "unused"},
+        ],
+        ids=["create-capability", "create-other-type", "update", "deprecate"],
+    )
+    async def test_refuses_and_logs_an_operation_on_a_capability_skill_id(self, op, caplog):
+        """The fold recomputes `mist-skill-*` nodes from the log; a Stage 9 write
+        to one would be overwritten or deleted on the next fold, and in between
+        would show a skill the log does not support.
+        """
+        conn = FakeNeo4jConnection()
+        deriver = InternalKnowledgeDeriver(llm=FakeLLM(), executor=FakeGraphExecutor(conn))
+
+        with caplog.at_level("WARNING"):
+            result = await deriver.apply_operations([op], session_id="s1", event_id="e1")
+
+        assert result == ()
+        conn.assert_no_writes()
+        assert any("capability skill id" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_a_refused_operation_does_not_stop_the_rest_of_the_batch(self):
+        conn = FakeNeo4jConnection()
+        deriver = InternalKnowledgeDeriver(llm=FakeLLM(), executor=FakeGraphExecutor(conn))
+
+        result = await deriver.apply_operations(
+            [
+                {"op": "DEPRECATE", "entity_id": "mist-skill-lights", "reason": "x"},
+                {"op": "DEPRECATE", "entity_id": "preference-old", "reason": "x"},
+            ],
+            session_id="s1",
+            event_id="e1",
+        )
+
+        assert [op["entity_id"] for op in result] == ["preference-old"]
+        assert [params["entity_id"] for _, params in conn.writes] == ["preference-old"]
+
 
 class TestFetchExistingInternalEntitiesAlias:
     @pytest.mark.asyncio

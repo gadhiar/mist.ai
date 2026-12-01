@@ -13,7 +13,7 @@ from collections.abc import AsyncGenerator, Generator
 from typing import Any
 
 import httpx
-from openai import AsyncOpenAI, OpenAI
+from openai import AsyncOpenAI, OpenAI, Timeout
 
 from backend.errors import LLMResponseError
 from backend.llm.models import LLMRequest, LLMResponse, ToolCall, UsageMetadata
@@ -50,13 +50,15 @@ class LlamaServerProvider(StreamingLLMProvider):
                 a pooled connection, with 5 s to connect. The extraction
                 service passes its own per-call timeout, so a long reasoning
                 call is not cut at the SDK's 600 s read default before the
-                engine's own bound. None keeps the SDK default.
+                engine's own bound. None keeps the SDK default. It is built
+                as the SDK's own `Timeout`, because openai 3.x runs on
+                httpx2, which refuses httpx's `Timeout` from 2.17 on.
         """
         self.model = model
         self._base_url = base_url
         client_options: dict[str, Any] = {}
         if timeout is not None:
-            client_options["timeout"] = httpx.Timeout(timeout, connect=5.0)
+            client_options["timeout"] = Timeout(timeout, connect=5.0)
         self._async_client = AsyncOpenAI(
             base_url=f"{base_url}/v1", api_key="not-needed", **client_options
         )

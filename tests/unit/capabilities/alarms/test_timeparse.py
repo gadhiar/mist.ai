@@ -12,7 +12,6 @@ from backend.capabilities.alarms.timeparse import (
     RepeatRule,
     next_occurrence,
     parse_alarm_time,
-    parse_repeat,
 )
 from backend.errors import TimeParseError
 
@@ -105,6 +104,31 @@ class TestBareHour:
         assert parse("7:00", now=MON_0800) == local(5, 19)
 
 
+class TestOclock:
+    """F2: "o'clock" adds nothing to the hour, so "7 o'clock" reads as the bare hour 7."""
+
+    @pytest.mark.parametrize(
+        "text",
+        # The spelling without an apostrophe is built in two parts, as codespell flags it.
+        ["7 o'clock", "7 o" + "clock", "7 O'Clock", "7o'clock", "7 o’clock", " 7  o'clock "],
+    )
+    def test_oclock_follows_the_bare_hour_rule(self, text):
+        assert parse(text, now=MON_0600) == local(5, 7)
+        assert parse(text, now=MON_0800) == local(5, 19)
+        assert parse(text, now=MON_2000) == local(6, 7)
+
+    def test_oclock_with_a_meridiem_takes_the_meridiem(self):
+        assert parse("7 o'clock pm", now=MON_0600) == local(5, 19)
+        assert parse("7 o'clock am", now=MON_0800) == local(6, 7)
+
+    def test_oclock_on_a_day_is_that_morning(self):
+        assert parse("7 o'clock", "tomorrow", MON_2000) == local(6, 7)
+
+    def test_oclock_alone_is_not_a_time(self):
+        with pytest.raises(TimeParseError, match="o'clock"):
+            parse("o'clock")
+
+
 class TestLeadingZero:
     """A leading-zero hour is a 24-hour clock, never the bare-hour next occurrence."""
 
@@ -120,7 +144,7 @@ class TestLeadingZero:
 
 
 class TestSpacedMinutes:
-    """T3's normaliser turns "seven thirty pm" into "7 30 pm"."""
+    """A time may arrive with its minutes after a space: "7 30 pm"."""
 
     def test_spaced_minutes_with_meridiem(self):
         assert parse("7 30 pm", now=MON_0800) == local(5, 19, 30)
@@ -616,93 +640,3 @@ class TestCustomDaylightSaving:
         result = next_occurrence(sundays, first_0130, zone)
 
         assert result == datetime(2026, 11, 8, 6, 30, tzinfo=UTC)  # 01:30 EST a week on
-
-
-# `parse_repeat` reads `normalize_utterance` output: lower case, punctuation gone, so
-# "every Monday, Thursday and Friday" arrives as "every monday thursday and friday".
-REPEAT_PHRASES = [
-    ("every day", "daily", None),
-    ("every weekday", "weekdays", None),
-    ("weekdays", "weekdays", None),
-    ("on weekends", "weekends", None),
-    ("every monday", "custom", {MONDAY}),
-    ("every sunday", "custom", {SUNDAY}),
-    ("every monday and thursday", "custom", {MONDAY, THURSDAY}),
-    ("every saturday and sunday", "custom", {SATURDAY, SUNDAY}),
-    ("every monday wednesday", "custom", {MONDAY, WEDNESDAY}),
-    ("every monday wednesday and friday", "custom", {MONDAY, WEDNESDAY, FRIDAY}),
-    ("every tuesday thursday saturday", "custom", {TUESDAY, THURSDAY, SATURDAY}),
-    (
-        "every monday tuesday wednesday thursday friday saturday and sunday",
-        "custom",
-        set(range(7)),
-    ),
-    ("every friday and monday", "custom", {MONDAY, FRIDAY}),
-    ("  every   monday and thursday ", "custom", {MONDAY, THURSDAY}),
-]
-
-NOT_REPEAT_PHRASES = [
-    "every now and then",
-    "every 5 minutes",
-    "every 2 days",
-    "every other day",
-    "every week",
-    "every month",
-    "every",
-    "",
-    "monday",
-    "on monday",
-    "every mon",
-    "every funday",
-    "every monday and",
-    "every and monday",
-    "every monday and tuesday and friday",
-    "every day at 7am",
-    "set an alarm every day",
-    "every weekday and monday",
-    "weekday",
-    "every weekend",
-]
-
-
-class TestParseRepeat:
-    def test_fixture_size(self):
-        assert len(REPEAT_PHRASES) >= 12
-        assert len(NOT_REPEAT_PHRASES) >= 12
-
-    @pytest.mark.parametrize(("text", "kind", "days"), REPEAT_PHRASES)
-    def test_reads_a_repeat_phrase(self, text, kind, days):
-        rule = parse_repeat(text, hour=7, minute=0)
-
-        assert rule is not None
-        assert rule.kind == kind
-        assert rule.days == (None if days is None else frozenset(days))
-
-    @pytest.mark.parametrize("text", NOT_REPEAT_PHRASES)
-    def test_anything_else_is_none(self, text):
-        assert parse_repeat(text, hour=7, minute=0) is None
-
-    def test_reads_case_and_commas_too(self):
-        rule = parse_repeat("Every Monday, Thursday", hour=7, minute=0)
-
-        assert rule is not None
-        assert rule.days_set() == frozenset({MONDAY, THURSDAY})
-
-    def test_the_rule_rings_at_the_given_time(self):
-        rule = parse_repeat("every monday and thursday", hour=6, minute=30)
-
-        assert rule == RepeatRule("custom", 6, 30, frozenset({MONDAY, THURSDAY}))
-
-    @pytest.mark.parametrize("kwargs", [{}, {"hour": 7}, {"minute": 0}])
-    def test_the_time_is_required(self, kwargs):
-        # A caller that forgets the time must fail at the call, not arm a midnight alarm.
-        with pytest.raises(TypeError):
-            parse_repeat("every day", **kwargs)
-
-    def test_the_time_is_keyword_only(self):
-        with pytest.raises(TypeError):
-            parse_repeat("every day", 7, 0)  # type: ignore[misc]
-
-    def test_an_out_of_range_time_is_refused(self):
-        with pytest.raises(ValueError, match="hour"):
-            parse_repeat("every day", hour=24, minute=0)

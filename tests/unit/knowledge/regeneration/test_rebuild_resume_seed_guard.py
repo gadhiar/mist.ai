@@ -39,6 +39,7 @@ from tests.mocks.neo4j import FakeNeo4jConnection
 from tests.unit.knowledge.regeneration.test_rebuild_journal_isolation import (
     RecordingCurationPipeline,
 )
+from tests.unit.knowledge.regeneration.test_rebuild_skill_fold import FakeSkillFold, SkillGraph
 from tests.unit.knowledge.seed.seed_guard_rows import seed_guard_router
 
 STAGING_URI = "bolt://mist-neo4j-staging:7687"
@@ -162,6 +163,8 @@ def _regenerator(
         temporal_resolver=TemporalResolver(),
         normalizer=EntityNormalizer(embedding_generator=None, executor=None),
         validator=ExtractionValidator(),
+        staging_skill_fold=FakeSkillFold(),
+        staging_executor=SkillGraph(),
     )
     return regenerator, recorder
 

@@ -20,7 +20,12 @@ from pathlib import Path
 from typing import Any
 
 from backend.errors import MistError
-from backend.event_store.models import ConversationSession, ConversationTurnEvent, SessionSpan
+from backend.event_store.models import (
+    CapabilityAction,
+    ConversationSession,
+    ConversationTurnEvent,
+    SessionSpan,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -553,6 +558,77 @@ class EventStore:
         conn = self._get_connection()
         cursor = conn.execute(query, params)
         return [self._decode_turn_row(dict(row)) for row in cursor.fetchall()]
+
+    def list_capability_actions(
+        self,
+        ontology_version: str | None,
+        origins: tuple[str, ...] | None,
+    ) -> list[CapabilityAction]:
+        """The capability actions of the turns a rebuild would replay, in replay order.
+
+        MIST's skills are a fold over these (`capability_skills.fold_skills`),
+        run live by the curation scheduler and again by a rebuild. Selecting
+        through `get_all_turns_for_reextraction` gives both the rebuild's
+        scope (ontology version, origins, the NULL-origin ruling) and its
+        order (timestamp, session, turn index), so the live fold and a rebuilt
+        one read the same actions in the same order from one log.
+
+        One action per record in the `actions` of each `kind == "capability"`
+        entry, in call order. An entry marked `effect_unknown` was still
+        running at commit and records none, so it gives none here either. A
+        malformed record (not a mapping, or without a string `tool` and
+        `status`) is skipped: the row is append-only history, and one bad
+        record must not stop every later fold.
+
+        Args:
+            ontology_version: Only turns stamped with this version; None reads
+                every version.
+            origins: Only turns whose session has one of these origins; None
+                reads every origin. The fold passes `("real",)`.
+
+        Returns:
+            The actions, ordered by their turn's timestamp, session id and
+            turn index, then by call order within the turn.
+
+        Raises:
+            ValueError: If `origins` is an empty tuple.
+        """
+        actions: list[CapabilityAction] = []
+        for turn in self.get_all_turns_for_reextraction(
+            ontology_version=ontology_version, origins=origins
+        ):
+            tool_calls = turn.get("tool_calls")
+            if not isinstance(tool_calls, list):
+                continue
+            for entry in tool_calls:
+                if (
+                    not isinstance(entry, Mapping)
+                    or entry.get("kind") != "capability"
+                    or entry.get("effect_unknown")
+                ):
+                    continue
+                records = entry.get("actions")
+                if not isinstance(records, list):
+                    continue
+                for record in records:
+                    if not isinstance(record, Mapping):
+                        continue
+                    tool = record.get("tool")
+                    status = record.get("status")
+                    if not isinstance(tool, str) or not isinstance(status, str):
+                        continue
+                    capability = record.get("capability")
+                    actions.append(
+                        CapabilityAction(
+                            timestamp=str(turn["timestamp"]),
+                            session_id=str(turn["session_id"]),
+                            turn_index=int(turn["turn_index"]),
+                            tool=tool,
+                            capability=capability if isinstance(capability, str) else "",
+                            status=status,
+                        )
+                    )
+        return actions
 
     def list_sessions_with_turns(self) -> list[str]:
         """Session ids having at least one recorded turn, oldest first.

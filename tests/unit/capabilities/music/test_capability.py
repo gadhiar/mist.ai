@@ -15,9 +15,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from backend.capabilities.config import load_capabilities_config
-from backend.capabilities.contracts import FastIntent, InvocationContext, ToolOutcome
-from backend.capabilities.decoder import DECODE_INSTRUCTIONS
+from backend.capabilities.contracts import InvocationContext, ToolOutcome
 from backend.capabilities.music.capability import (
     CONTROL,
     NOW_PLAYING,
@@ -38,12 +36,12 @@ from backend.capabilities.music.token_store import (
     SpotifyToken,
     SpotifyTokenStore,
 )
+from backend.capabilities.policy import PolicyTable
 from backend.capabilities.replies import is_brief_sentence
-from backend.capabilities.router import RouterConfig, ToolRouter, count_catalog_tokens
-from backend.capabilities.schema import to_args_schema, to_catalog_line
+from backend.capabilities.schema import to_function_schema
 from backend.capabilities.secrets import Secret, SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
-from tests.unit.capabilities.fakes import DEFAULT_START, FakeClock
+from tests.unit.capabilities.fakes import DEFAULT_START, FakeClock, undescribed_parameters
 
 COUNTER = ApproximateTokenCounter()
 CLIENT_ID = "fake-client-id-0001"
@@ -216,10 +214,6 @@ async def _invoke(capability: MusicCapability, tool: str, **args: object) -> Too
     return await capability.invoke(tool, validated, _ctx())
 
 
-def _lines(capability: MusicCapability) -> list[str]:
-    return [to_catalog_line(spec, to_args_schema(spec)) for spec in capability.tools()]
-
-
 def _search_params(spotify: FakeSpotify) -> dict[str, str]:
     (request,) = (r for r in spotify.requests if r.url.path.endswith("/search"))
     return dict(request.url.params)
@@ -232,10 +226,31 @@ class TestTools:
     def test_four_tools_with_the_contract_risk_and_policy(self, tmp_path: Path) -> None:
         specs = {spec.name: spec for spec in _rig(tmp_path).capability.tools()}
         assert list(specs) == [PLAY, CONTROL, VOLUME, NOW_PLAYING]
-        assert (specs[PLAY].risk, specs[PLAY].default_policy) == ("physical", "confirm_inferred")
+        assert (specs[PLAY].risk, specs[PLAY].default_policy) == ("physical", "allow")
         assert (specs[CONTROL].risk, specs[CONTROL].default_policy) == ("reversible", "allow")
         assert (specs[VOLUME].risk, specs[VOLUME].default_policy) == ("reversible", "allow")
         assert (specs[NOW_PLAYING].risk, specs[NOW_PLAYING].default_policy) == ("read", "allow")
+
+    @pytest.mark.parametrize("source", ["model", "fastpath"])
+    def test_play_runs_without_confirmation_from_either_source(
+        self, tmp_path: Path, source: str
+    ) -> None:
+        capability = _rig(tmp_path).capability
+        spec = _spec(capability, PLAY)
+        ctx = InvocationContext(
+            session_id="s1",
+            turn_id="t1",
+            utterance="",
+            tool_call_id="c1",
+            source=source,  # type: ignore[arg-type]
+            now=DEFAULT_START,
+        )
+
+        decision = PolicyTable.from_specs(capability.tools(), None).decide(
+            spec, spec.args_model.model_validate({"query": "jazz"}), ctx, capability
+        )
+
+        assert decision == "allow"
 
     def test_every_tool_sets_a_short_ack_and_the_music_view(self, tmp_path: Path) -> None:
         for spec in _rig(tmp_path).capability.tools():
@@ -244,24 +259,74 @@ class TestTools:
 
     def test_arguments_schemas_follow_the_contract(self, tmp_path: Path) -> None:
         capability = _rig(tmp_path).capability
-        play = to_args_schema(_spec(capability, PLAY))
+        play = undescribed_parameters(_spec(capability, PLAY))
         assert play["properties"] == {
             "query": {"type": "string"},
             "kind": {"type": "string", "enum": ["album", "artist", "playlist", "track"]},
             "device": {"type": "string"},
         }
         assert "required" not in play or play["required"] == []
-        control = to_args_schema(_spec(capability, CONTROL))
+        control = undescribed_parameters(_spec(capability, CONTROL))
         assert control["properties"] == {
             "action": {"type": "string", "enum": ["next", "pause", "previous", "resume"]}
         }
         assert control["required"] == ["action"]
-        volume = to_args_schema(_spec(capability, VOLUME))
+        volume = undescribed_parameters(_spec(capability, VOLUME))
         assert volume["properties"] == {
             "level_pct": {"type": "integer", "minimum": 0, "maximum": 100},
             "change": {"type": "string", "enum": ["down", "up"]},
         }
-        assert to_args_schema(_spec(capability, NOW_PLAYING))["properties"] == {}
+        assert undescribed_parameters(_spec(capability, NOW_PLAYING))["properties"] == {}
+
+    @pytest.mark.parametrize(
+        ("tool", "expected"),
+        [
+            (
+                PLAY,
+                (
+                    "Play a song, album, artist or playlist on Spotify, found by a search. With no"
+                    " query it resumes what was paused. To pause, skip or go back, use"
+                    " music.control.",
+                    {
+                        "query": "What to play in the user's words, such as a title, an artist or"
+                        " a genre. Leave out to resume.",
+                        "kind": "What the query names; leave out to search every kind.",
+                        "device": "A Spotify device by name, only when the user names one. Leave"
+                        " out for the device in use.",
+                    },
+                ),
+            ),
+            (
+                CONTROL,
+                (
+                    "Pause, resume, skip to the next track or go back to the previous one. To play"
+                    " something by name, use music.play.",
+                    {"action": None},
+                ),
+            ),
+            (
+                VOLUME,
+                (
+                    "Set the Spotify volume to a level, or turn it up or down.",
+                    {
+                        "level_pct": "The volume in percent, when the user gives one.",
+                        "change": "Up or down by 10 points, when the user gives no level.",
+                    },
+                ),
+            ),
+            (NOW_PLAYING, ("Report what is playing on Spotify now, or that nothing is.", {})),
+        ],
+    )
+    def test_each_tool_and_parameter_description_is_pinned(
+        self, tmp_path: Path, tool: str, expected: tuple[str, dict[str, str | None]]
+    ) -> None:
+        function = to_function_schema(_spec(_rig(tmp_path).capability, tool))["function"]
+        properties = function["parameters"]["properties"]
+
+        assert (
+            function["description"],
+            {name: prop.get("description") for name, prop in properties.items()},
+        ) == expected
 
     @pytest.mark.parametrize(
         "args",
@@ -271,6 +336,15 @@ class TestTools:
         self, tmp_path: Path, args: dict[str, object]
     ) -> None:
         with pytest.raises(ValidationError):
+            _spec(_rig(tmp_path).capability, VOLUME).args_model.model_validate(args)
+
+    @pytest.mark.parametrize("args", [{}, {"level_pct": 40, "change": "up"}])
+    def test_a_volume_refusal_states_what_was_wrong(
+        self, tmp_path: Path, args: dict[str, object]
+    ) -> None:
+        with pytest.raises(
+            ValidationError, match="level_pct and change were both given, or neither was"
+        ):
             _spec(_rig(tmp_path).capability, VOLUME).args_model.model_validate(args)
 
     def test_unknown_arguments_are_refused(self, tmp_path: Path) -> None:
@@ -299,29 +373,9 @@ class TestTools:
     def test_no_is_explicit_hook_exists(self) -> None:
         assert not hasattr(MusicCapability, "is_explicit")
 
-    def test_match_intent_uses_the_music_grammar(self, tmp_path: Path) -> None:
-        capability = _rig(tmp_path).capability
-        assert capability.match_intent("pause") == FastIntent(
-            tool=CONTROL, args={"action": "pause"}
-        )
-        assert capability.match_intent("play some jazz and tell me about coltrane") is None
-
-    def test_catalog_fits_the_per_capability_budget_at_default_config(self, tmp_path: Path) -> None:
-        capability = _rig(tmp_path).capability
-        config = load_capabilities_config({})
-        router_config = RouterConfig(
-            token_budget=config.tool_token_budget,
-            reserved_tokens=COUNTER.count(DECODE_INSTRUCTIONS),
-        )
-        # Registration refuses a capability whose worst case exceeds the budget.
-        router = ToolRouter([capability], router_config, COUNTER, None)
-        worst = count_catalog_tokens(_lines(capability), COUNTER)
-        worst += capability.refine_allowance_tokens
-        assert worst <= router.per_capability_budget()
-
-    def test_arguments_schemas_are_byte_stable(self, tmp_path: Path) -> None:
-        first = [json.dumps(to_args_schema(s)) for s in _rig(tmp_path).capability.tools()]
-        second = [json.dumps(to_args_schema(s)) for s in _rig(tmp_path).capability.tools()]
+    def test_function_schemas_are_byte_stable(self, tmp_path: Path) -> None:
+        first = [json.dumps(to_function_schema(s)) for s in _rig(tmp_path).capability.tools()]
+        second = [json.dumps(to_function_schema(s)) for s in _rig(tmp_path).capability.tools()]
         assert first == second
 
 
@@ -497,6 +551,7 @@ async def test_no_active_device_without_a_configured_device_is_an_error(tmp_path
     rig = _rig(tmp_path, spotify, device_name=None)
     outcome = await _invoke(rig.capability, PLAY)
     assert (outcome.status, outcome.reason) == ("error", "no_active_device")
+    assert outcome.summary == "No Spotify device is active."
     assert spotify.player_calls() == [("PUT", "/me/player/play", {}, None)]
 
 
@@ -508,7 +563,7 @@ async def test_no_active_device_when_the_configured_device_is_missing_is_an_erro
     rig = _rig(tmp_path, spotify, device_name="Living Room")
     outcome = await _invoke(rig.capability, CONTROL, action="pause")
     assert (outcome.status, outcome.reason) == ("error", "no_active_device")
-    assert "Living Room" in outcome.summary
+    assert outcome.summary == "No Spotify device is active, and Living Room was not found."
     assert [c[:2] for c in spotify.player_calls()] == [
         ("PUT", "/me/player/pause"),
         ("GET", "/me/player/devices"),
@@ -672,15 +727,46 @@ async def test_premium_required_and_unreachable_are_unavailable_with_the_reason(
 
 
 @pytest.mark.asyncio
-async def test_not_authorized_is_unavailable_naming_the_authorize_cli(tmp_path: Path) -> None:
+async def test_not_authorized_is_unavailable_and_the_status_names_the_authorize_cli(
+    tmp_path: Path,
+) -> None:
     rig = _rig(tmp_path, token=False)
     outcome = await _invoke(rig.capability, NOW_PLAYING)
-    assert outcome.status == "unavailable"
-    assert outcome.reason is not None and outcome.reason.startswith("not_authorized")
-    assert AUTHORIZE_COMMAND in outcome.reason
+    # The tool result states what is wrong; the command that fixes it is for the user's status
+    # surface, never an instruction inside a tool result.
+    assert (outcome.status, outcome.summary, outcome.reason) == (
+        "unavailable",
+        "Spotify is not authorized yet.",
+        "not_authorized",
+    )
     status = rig.capability.status()
-    assert (status.state, status.reason) == ("unavailable", outcome.reason)
+    assert status.state == "unavailable"
+    assert status.reason is not None and status.reason.startswith("not_authorized")
+    assert AUTHORIZE_COMMAND in status.reason
     assert rig.spotify.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("step", "summary"),
+    [
+        (_error(403, "PREMIUM_REQUIRED"), "Spotify needs a Premium account for that."),
+        (httpx.ConnectError("synthetic"), "Spotify can't be reached right now."),
+        (
+            httpx.Response(429, headers={"Retry-After": "30"}),
+            "Spotify asked for a pause between requests.",
+        ),
+        (_error(500, "UNKNOWN"), "Spotify did not accept that."),
+    ],
+)
+async def test_each_failure_summary_states_what_happened(
+    tmp_path: Path, step: httpx.Response | BaseException, summary: str
+) -> None:
+    spotify = FakeSpotify()
+    spotify.force("/me/player/pause", step)
+    rig = _rig(tmp_path, spotify)
+    outcome = await _invoke(rig.capability, CONTROL, action="pause")
+    assert outcome.summary == summary
 
 
 @pytest.mark.asyncio

@@ -73,6 +73,8 @@ _SELECT_USAGE = (
     "SELECT at, capability, source, status, power_level, turn_ms FROM action_log WHERE at >= ?"
 )
 _SELECT_OLDEST = "SELECT at FROM action_log ORDER BY id LIMIT 1"
+# The tool counts read names and times only, prefiltered on the text of `at` as the usage read is.
+_SELECT_TOOL_TIMES = "SELECT tool, at FROM action_log WHERE at >= ?"
 # Rows are pre-filtered on the text of `at`, the time in the offset it was written with (UTC from
 # the host). Offsets reach +-14 h, so a stored date is at most one day from the local date; two
 # days of margin never excludes a row that buckets into the window, as in
@@ -255,6 +257,36 @@ class ActionLog:
             since=_parse_time(oldest) if oldest is not None else None,
             days=tuple(_day_usage(day, per_day[day]) for day in dates),
         )
+
+    async def tool_counts(self, since: datetime) -> dict[str, int]:
+        """Count the logged rows per tool name whose call time is at or after `since`.
+
+        The tool surface ranks tools by these counts once the catalog outgrows its resident
+        budget. Every row counts, whatever its source or status: a refused or failed call still
+        shows the model reached for that tool. As `usage` does, a failure raises, and a fresh
+        database answers empty.
+
+        Args:
+            since: The aware start of the window; rows are compared as instants, whatever
+                offset they were written with.
+
+        Raises:
+            CapabilityStoreError: The database cannot be opened, migrated or read.
+        """
+        floor = (since - timedelta(days=_PREFILTER_MARGIN_DAYS)).isoformat()
+        await self._migrate()
+        try:
+            rows = await self._db.run(
+                lambda conn: conn.execute(_SELECT_TOOL_TIMES, (floor,)).fetchall()
+            )
+        except sqlite3.Error as exc:
+            raise CapabilityStoreError(f"capability action log tool count failed: {exc}") from exc
+        counts: Counter[str] = Counter()
+        for tool, at in rows:
+            instant = _parse_time(at)
+            if instant is not None and instant >= since:
+                counts[str(tool)] += 1
+        return dict(counts)
 
     async def _migrate(self) -> None:
         """Create or upgrade the table once per instance.

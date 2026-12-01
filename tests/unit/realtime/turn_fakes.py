@@ -17,8 +17,7 @@ does not start with `test_`, so pytest does not collect it. Each test file impor
 - `RecordingIngress`: the controller's levers on ingress, recorded, and builders for the events
   ingress emits, numbered by epoch and `event_seq`.
 - `FakeResponder`: scripted turn streams; records requests, prefetches, commits and closes. A
-  `WaitGate` step waits on the scope's dispatch gate, as the handler does before a tool. Its
-  capability-only path records each call and returns the next scripted result, None without one.
+  `WaitGate` step waits on the scope's dispatch gate, as the handler does before a tool.
 - `FakeAlarm`: the controller's `alarm_ringing`, which a test rings and stops by hand.
 - `FakeHost`: a `ReconfigureHost` that records its answers.
 - `FakeWakeArbiter`: a `WakeArbitration` whose verdicts a test grants or denies by hand; a
@@ -37,7 +36,6 @@ import itertools
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 
-from backend.chat.conversation_handler import CapabilityOnlyTurn
 from backend.chat.stream_events import StreamEvent, Token, WSEvent
 from backend.chat.turn_scope import CommitResult, TurnDelivery, TurnRequest, TurnScope
 from backend.realtime.addressee import AddresseeGate
@@ -639,9 +637,6 @@ class FakeResponder:
         self.commit_times: list[int] = []
         self.log: list[str] = []
         self.closed: list[int] = []
-        self.capability_results: list[CapabilityOnlyTurn | None] = []
-        self.capability_calls: list[tuple[str, str]] = []
-        self.on_capability: Callable[[str], None] | None = None
 
     def add(self, *steps: ScriptStep) -> None:
         self.scripts.append(list(steps))
@@ -692,14 +687,6 @@ class FakeResponder:
 
     def prefetch(self, session_id: str, partial_text: str | None) -> None:
         self.prefetches.append((session_id, partial_text))
-
-    async def handle_capability_only(self, text: str, session_id: str) -> CapabilityOnlyTurn | None:
-        """Record the call, run `on_capability` (a capability's effect), return the next result."""
-        self.capability_calls.append((text, session_id))
-        self.log.append(f"capability:{text}")
-        if self.on_capability is not None:
-            self.on_capability(text)
-        return self.capability_results.pop(0) if self.capability_results else None
 
 
 class FakeAlarm:

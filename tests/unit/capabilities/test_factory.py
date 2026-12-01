@@ -31,13 +31,13 @@ from backend.capabilities.alarms.capability import RingingTracker
 from backend.capabilities.alarms.ringing import DesktopSink, RingRouter, RingSink
 from backend.capabilities.config import CapabilitiesConfig, load_capabilities_config
 from backend.capabilities.db import CapabilitiesDb
-from backend.capabilities.decoder import DECODE_INSTRUCTIONS
 from backend.capabilities.host import CapabilityHost, HostSettings
 from backend.capabilities.replies import NoAddress
 from backend.capabilities.secrets import EnvSecretSource, SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
 from backend.devices.ring_sink import DeviceRingSink
 from backend.factories import CapabilityBuild, build_capability_host
+from backend.llm.models import ToolCall
 from tests.unit.capabilities.fakes import FakeClock, FakePower, FakeTiers, RecordingEventSink
 from tests.unit.capabilities.mcp.fake_home_assistant import FakeHomeAssistant
 
@@ -164,6 +164,16 @@ async def _until(predicate: Callable[[], bool]) -> None:
     while not predicate():
         assert loop.time() < give_up_at, "condition not reached in time"
         await asyncio.sleep(0.001)
+
+
+def _timer() -> ToolCall:
+    return ToolCall(id="timer-call", name="timers.start", arguments={"minutes": 5})
+
+
+def _lamp_on() -> ToolCall:
+    return ToolCall(
+        id="lamp-call", name="lights.power", arguments={"target": "bedroom lamp", "on": True}
+    )
 
 
 def _recording(monkeypatch, name: str) -> list[tuple[tuple, dict, object]]:
@@ -471,10 +481,10 @@ class TestAlarmsWiring:
         await host.start()
         await host.wait_started()
 
-        handled = await host.pre_llm("s1", "t1", "set a timer for 5 minutes")
+        started = await host.call("s1", "t1", "set a timer for 5 minutes", _timer(), call_index=0)
         events = await host.snapshot_events()
 
-        assert handled is not None
+        assert [r.outcome.status for r in started.records] == ["ok"]
         assert [e["type"] for e in events] == ["capabilities_status", "alarm_state"]
         (timer,) = events[1]["alarms"]
         assert timer["kind"] == "timer"
@@ -538,12 +548,33 @@ class TestLights:
         await _until(lambda: _statuses(host)["lights"][0] == "available")
         await rig.clock.advance(1.0)
         await _until(lambda: bool(server.calls))
-        await host.pre_llm("s1", "t1", "turn on the bedroom lamp")
+        await host.call("s1", "t1", "turn on the bedroom lamp", _lamp_on(), call_index=0)
 
         assert urls[0] == (HA_URL, HA_TOKEN)
         assert server.calls
         assert {call.timeout_s for call in server.calls} == {4.5}
         assert "HassTurnOn" in {call.name for call in server.calls}
+
+    @pytest.mark.asyncio
+    async def test_lights_resolve_targets_from_the_wired_home_registry(self, enabled, build):
+        server = FakeHomeAssistant()
+
+        result, rig = build(
+            {"MIST_CAPABILITIES": "lights", "MIST_HA_MCP_URL": HA_URL},
+            secrets={"MIST_HA_TOKEN": HA_TOKEN},
+            transport_factory=lambda url, token: server.transport(),
+        )
+        host = result.host
+        await host.start()
+        await _until(lambda: _statuses(host)["lights"][0] == "available")
+        await rig.clock.advance(1.0)
+        await _until(lambda: any(call.name == "GetLiveContext" for call in server.calls))
+        await host.call("s1", "t1", "turn on the bedroom lamp", _lamp_on(), call_index=0)
+
+        # The registry's spelling, not the words said: the target resolved against the
+        # snapshot the factory's registry read.
+        turned_on = [dict(c.arguments) for c in server.calls if c.name == "HassTurnOn"]
+        assert turned_on == [{"name": "Bedroom Lamp", "domain": ["light"]}]
 
     @pytest.mark.asyncio
     async def test_a_connection_change_is_broadcast_without_the_poll(self, enabled, build):
@@ -675,25 +706,12 @@ class TestAssembly:
         assert kwargs["clock"] is rig.clock
         assert kwargs["token_store"].path == token_path
 
-    def test_the_router_reserves_the_decode_instructions(self, enabled, build, monkeypatch):
-        routers = _recording(monkeypatch, "ToolRouter")
-
-        build({"MIST_CAPABILITIES": "clock", "MIST_CAPABILITY_TOOL_TOKEN_BUDGET": "900"})
-
-        (args, _, _) = routers[0]
-        router_config = args[1]
-        assert router_config.reserved_tokens == COUNTER.count(DECODE_INSTRUCTIONS)
-        assert router_config.token_budget == 900
-
-    def test_the_host_gets_the_fast_path_decode_timeout_wake_words_and_ports(
-        self, enabled, build, monkeypatch, tmp_path
-    ):
+    def test_the_host_gets_its_settings_and_ports(self, enabled, build, monkeypatch, tmp_path):
         hosts = _recording(monkeypatch, "CapabilityHost")
         env = {
             "MIST_CAPABILITIES": "clock",
-            "MIST_CAPABILITY_FAST_PATH": "false",
-            "MIST_CAPABILITY_DECODE_TIMEOUT_S": "3.5",
-            "MIST_CAPABILITY_WAKE_WORDS": "computer,hey computer",
+            "MIST_CAPABILITY_TOOL_TIMEOUT_S": "3.5",
+            "MIST_CAPABILITY_PROPOSAL_TTL_S": "45",
         }
 
         result, rig = build(env)
@@ -702,17 +720,30 @@ class TestAssembly:
         assert built is result.host
         settings = kwargs["settings"]
         assert settings == HostSettings.from_config(_config(tmp_path, env))
-        assert (settings.fast_path, settings.decode_timeout_s, settings.wake_words) == (
-            False,
-            3.5,
-            ("computer", "hey computer"),
-        )
+        assert (settings.tool_timeout_s, settings.proposal_ttl_s) == (3.5, 45.0)
+        assert "router" not in kwargs and "decoder" not in kwargs
         assert kwargs["power"] is rig.power
         assert kwargs["tiers"] is rig.tiers
         assert isinstance(kwargs["register"], NoAddress)
         assert kwargs["event_sink"] is rig.sink
         assert kwargs["secrets"] is rig.registry
         assert kwargs["alarm_control"] is None
+
+    def test_the_host_gets_the_resident_budget_and_the_embedder(
+        self, enabled, build, monkeypatch, tmp_path
+    ):
+        hosts = _recording(monkeypatch, "CapabilityHost")
+        env = {"MIST_CAPABILITIES": "clock", "MIST_CAPABILITY_RESIDENT_TOKEN_BUDGET": "3100"}
+
+        result, _ = build(env)
+
+        (_, kwargs, _) = hosts[0]
+        assert kwargs["settings"].resident_token_budget == 3100
+        assert kwargs["embedder"] is None
+        assert [schema["function"]["name"] for schema in result.host.tool_surface().schemas] == [
+            "clock.now",
+            "confirmation.decide",
+        ]
 
     def test_the_build_lists_the_hosts_capabilities_in_order(self, enabled, build, monkeypatch):
         hosts = _recording(monkeypatch, "CapabilityHost")
@@ -760,7 +791,8 @@ class TestClose:
         host = result.host
         await host.start()
         await host.wait_started()
-        assert await host.pre_llm("s1", "t1", "set a timer for 5 minutes") is not None
+        started = await host.call("s1", "t1", "set a timer for 5 minutes", _timer(), call_index=0)
+        assert [r.outcome.status for r in started.records] == ["ok"]
         (db,) = ClosingDb.instances
         http = apis[0][0][0]
         assert isinstance(http, httpx.AsyncClient)

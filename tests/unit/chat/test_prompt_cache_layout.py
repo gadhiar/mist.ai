@@ -3,8 +3,8 @@
 llama-server reuses its KV cache up to the first token that differs from the
 previous prompt. These tests pin the layout that makes that prefix long:
 nothing that varies per turn sits before the history, the history window
-moves its start only in steps, and the per-turn context (retrieval, the live
-advisory, the interruption note, a clock) goes into the final user message.
+moves its start only in steps, and the per-turn context (retrieval, the
+interruption note, a clock) goes into the final user message.
 The central test drives a session through 30 turns and checks that each
 prompt extends the previous one up to the previous turn's user message,
 except on the turns where the window steps.
@@ -41,7 +41,8 @@ MID_REPLY_NOTE = (
     "they heard."
 )
 BEFORE_REPLY_NOTE = "The user interrupted your previous turn before you said anything."
-# The live-data advisory part says what it is in its own first words; no label precedes it.
+# The first words of the live-data advisory part, which the capabilities merge removed: no
+# prompt carries it, since the model reads the capability tools from its tool list.
 ADVISORY_TEXT = "This query appears to request real-time information."
 
 
@@ -53,14 +54,14 @@ class _NoopExtractionPipeline:
 
 
 class _ScriptedRetriever:
-    """Returns a different retrieval block for every query, with an advisory on request."""
+    """Returns a different retrieval block for every query, marked live on request."""
 
-    def __init__(self, *, advisory_queries: set[str] | None = None) -> None:
-        self.advisory_queries = advisory_queries or set()
+    def __init__(self, *, live_queries: set[str] | None = None) -> None:
+        self.live_queries = live_queries or set()
         self.persona = MistContext(display_name="MIST", pronouns="she/her", self_concept="")
 
     async def retrieve(self, *, query: str, user_id: str, **_kwargs) -> RetrievalResult:
-        advisory = query in self.advisory_queries
+        live = query in self.live_queries
         return RetrievalResult(
             query=query,
             user_id=user_id,
@@ -72,9 +73,8 @@ class _ScriptedRetriever:
             vector_search_time_ms=0.0,
             graph_traversal_time_ms=0.0,
             config_used={},
-            intent="historical",
-            requires_mcp=advisory,
-            suggested_tools=("weather",) if advisory else (),
+            intent="live" if live else "historical",
+            requires_mcp=live,
         )
 
     async def retrieve_mist_context(self) -> MistContext:
@@ -156,9 +156,9 @@ def _question(turn: int) -> str:
 class TestThirtyTurnPrefixInvariant:
     @pytest.mark.asyncio
     async def test_each_prompt_extends_the_previous_except_on_window_steps(self):
-        advisory_turns = {4, 9, 13, 22}
+        live_turns = {4, 9, 13, 22}
         interrupted_turn = 17
-        retriever = _ScriptedRetriever(advisory_queries={_question(t) for t in advisory_turns})
+        retriever = _ScriptedRetriever(live_queries={_question(t) for t in live_turns})
         handler, provider = _handler(30, retriever=retriever)
 
         prompts: list[list[dict]] = []
@@ -183,14 +183,14 @@ class TestThirtyTurnPrefixInvariant:
                 broken.append(turn)
         assert broken == [11, 16, 21, 26]
 
-        # Retrieval differed every turn and stayed out of everything but the
-        # final user message.
+        # Retrieval differed every turn, live turns included, and stayed out of
+        # everything but the final user message. No turn carries a live-data
+        # advisory: the model reads the capability tools from its tool list.
         for turn, prompt in enumerate(prompts, start=1):
             assert _question(turn) in prompt[-1]["content"]
             assert f"note on {_question(turn)}" in prompt[-1]["content"]
             assert all("note on" not in m["content"] for m in prompt[:-1])
-            has_advisory = ADVISORY_TEXT in prompt[-1]["content"]
-            assert has_advisory is (turn in advisory_turns)
+            assert ADVISORY_TEXT not in prompt[-1]["content"]
 
         # The interruption note rode on the next turn only, and history holds
         # what was heard, not the full reply.
@@ -229,9 +229,8 @@ class TestDeltaPlacement:
             vector_search_time_ms=0.0,
             graph_traversal_time_ms=0.0,
             config_used={},
-            intent="historical",
+            intent="live",
             requires_mcp=True,
-            suggested_tools=("weather",),
         )
         return handler._build_messages(
             session,
@@ -256,8 +255,8 @@ class TestDeltaPlacement:
         assert content.endswith("what is the weather now")
         note_at = content.index(BEFORE_REPLY_NOTE)
         retrieval_at = content.index("RETRIEVAL_SENTINEL")
-        advisory_at = content.index(ADVISORY_TEXT)
-        assert note_at < retrieval_at < advisory_at < content.index("what is the weather now")
+        assert note_at < retrieval_at < content.index("what is the weather now")
+        assert ADVISORY_TEXT not in content
         assert all("RETRIEVAL_SENTINEL" not in m["content"] for m in messages[:-1])
         # One tag holds every part; the user's words follow it, unlabelled.
         assert content.startswith(f"{CONTEXT_OPEN}\n")
@@ -275,7 +274,7 @@ class TestDeltaPlacement:
         assert tail["role"] == "system"
         assert MID_REPLY_NOTE in tail["content"]
         assert "RETRIEVAL_SENTINEL" in tail["content"]
-        assert ADVISORY_TEXT in tail["content"]
+        assert ADVISORY_TEXT not in tail["content"]
         assert tail["content"].startswith(f"{CONTEXT_OPEN}\n")
         assert tail["content"].endswith(f"\n{CONTEXT_CLOSE}")
         assert "===" not in tail["content"]

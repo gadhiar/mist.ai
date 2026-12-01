@@ -1,9 +1,9 @@
 """T22: a session at the off level, gated on the model tier rather than on the level.
 
 Turns gate on `PowerGate.model_available()`, the `interaction` tier's provider, and the level is
-only shown. While the tier has no provider, a typed message goes to the capability-only path, an
-unhandled one gets the refusal envelope, and voice takes spoken commands only when the setting
-is on and STT and TTS are both loaded on the CPU. The real controller runs against fakes: the
+only shown. While the tier has no provider, every turn, typed or spoken, streams the refusal
+envelope alone, spoken on a `tts` turn, and voice stays open to speak it only when the setting is
+on and STT and TTS are both loaded on the CPU. The real controller runs against fakes: the
 responder that would reach the model fails if anything calls it.
 """
 
@@ -17,8 +17,7 @@ import pytest
 import pytest_asyncio
 
 from backend.capabilities.power import FixedPower, FixedTiers, PowerLevel, SingleModelTiers
-from backend.chat.conversation_handler import CapabilityOnlyTurn
-from backend.chat.stream_events import Complete, StreamEvent, Token, WSEvent
+from backend.chat.stream_events import StreamEvent, Token
 from backend.chat.turn_scope import CommitResult, TurnDelivery, TurnRequest, TurnScope
 from backend.gpu_yield import YIELDED_MESSAGE
 from backend.realtime.budget import BargeInConfig, VoiceSettings
@@ -95,19 +94,10 @@ class Level:
 
 
 class FailingResponder:
-    """The model path fails if called; its capability-only port answers from `capability`.
+    """The model path fails if called.
 
-    Any model call means a turn reached a provider that is not there. With no `capability`, the
-    port answers None, as a responder with no capability host attached does.
+    Any model call means a turn reached a provider that is not there.
     """
-
-    def __init__(self, capability: FakeCapabilityOnly | None = None) -> None:
-        self.capability = capability
-
-    async def handle_capability_only(self, text: str, session_id: str) -> CapabilityOnlyTurn | None:
-        if self.capability is None:
-            return None
-        return await self.capability(text, session_id)
 
     def open_turn(self, request: TurnRequest) -> TurnScope:
         raise AssertionError("open_turn reached the model path")
@@ -120,31 +110,6 @@ class FailingResponder:
 
     def prefetch(self, session_id: str, partial_text: str | None) -> None:
         raise AssertionError("prefetch reached the model path")
-
-
-class FakeCapabilityOnly:
-    """`handle_capability_only`: records each call and returns the scripted result."""
-
-    def __init__(self, result: CapabilityOnlyTurn | None) -> None:
-        self.result = result
-        self.calls: list[tuple[str, str]] = []
-
-    async def __call__(self, text: str, session_id: str) -> CapabilityOnlyTurn | None:
-        self.calls.append((text, session_id))
-        return self.result
-
-
-HANDLED = CapabilityOnlyTurn(
-    handled=True,
-    events=(
-        WSEvent(payload={"type": "tool_call_started", "tool_call_id": "c1", "name": "lights"}),
-        Token("Lights on."),
-        Complete(final_response="Lights on."),
-    ),
-)
-UNHANDLED = CapabilityOnlyTurn(
-    handled=False, events=(WSEvent(payload={"type": "action_resolved", "action_id": "a1"}),)
-)
 
 
 class PowerRig:
@@ -344,6 +309,14 @@ class TestPowerGate:
     def test_the_yield_refusal_names_the_missing_model_otherwise(self):
         assert gpu_yield_refusal(lambda: "normal")() == NO_MODEL_MESSAGE
 
+    def test_the_no_model_refusal_promises_no_commands(self):
+        assert NO_MODEL_MESSAGE == "MIST's language model is not available right now."
+
+    def test_the_yield_refusal_text_is_unchanged(self):
+        assert YIELDED_MESSAGE == (
+            "MIST has yielded the GPU to a game and will answer when gaming mode ends."
+        )
+
 
 # -- Typed turns -----------------------------------------------------------------------------------
 
@@ -358,7 +331,6 @@ class TestTypedTurns:
         await rig.send({"type": "text", "text": "what is a quasar"})
 
         assert [r.user_text for r in rig.responder.requests] == ["what is a quasar"]
-        assert rig.responder.capability_calls == []
         assert "stream_complete" in rig.names()
 
     async def test_at_full_with_no_provider_a_typed_question_gets_the_refusal(self):
@@ -374,30 +346,22 @@ class TestTypedTurns:
         ]
         assert rig.task is not None and not rig.task.done()
 
-    async def test_a_typed_message_goes_to_the_capability_only_path(self):
-        capability = FakeCapabilityOnly(HANDLED)
-        rig = await PowerRig(**no_model(), responder=FailingResponder(capability)).start()
+    @pytest.mark.parametrize("text", ["lights on", "set a timer for 10 minutes", "write a poem"])
+    async def test_every_typed_message_streams_the_refusal_alone_and_reaches_no_capability(
+        self, text
+    ):
+        responder = FailingResponder()
+        rig = await PowerRig(**no_model(), responder=responder).start()
 
-        await rig.send({"type": "text", "text": "lights on"})
+        await rig.send({"type": "text", "text": text})
 
-        assert capability.calls == [("lights on", "s1")]
         starts = rig.of("stream_start")
         assert [(s["channel"], s["origin"]) for s in starts] == [("text", "text")]
-        names = rig.names()
-        assert names.index("tool_call_started") < names.index("stream_complete")
-        assert rig.tokens() == ["Lights on."]
-        assert rig.errors() == []
-
-    async def test_an_unhandled_message_gets_its_drained_events_then_the_refusal(self):
-        capability = FakeCapabilityOnly(UNHANDLED)
-        rig = await PowerRig(**no_model(), responder=FailingResponder(capability)).start()
-
-        await rig.send({"type": "text", "text": "write me a poem"})
-
-        names = rig.names()
-        assert names.index("action_resolved") < names.index("error")
-        assert [e["message"] for e in rig.errors()] == [NO_MODEL_MESSAGE]
+        turn = [n for n in rig.names() if n in ("stream_start", "error", "stream_complete")]
+        assert turn == ["stream_start", "error", "stream_complete"]
+        assert [(e["kind"], e["message"]) for e in rig.errors()] == [("server", NO_MODEL_MESSAGE)]
         assert rig.tokens() == []
+        assert not [n for n in rig.names() if n.startswith(("tool_call", "action_"))]
 
     async def test_the_refusal_names_the_yield_while_gpu_yield_is_yielded(self):
         rig = await PowerRig(
@@ -467,30 +431,20 @@ class TestVoiceAtOff:
         answer = rig.voice_states("answer")[0]
         assert (answer["active"], answer["refused"]) == (False, "power_off")
 
-    async def test_a_final_transcript_goes_to_capability_only_and_is_spoken(self):
-        capability = FakeCapabilityOnly(HANDLED)
-        rig = await PowerRig(**no_model(), responder=FailingResponder(capability)).start()
+    @pytest.mark.parametrize("text", ["lights on", "set a timer for 10 minutes", "write a poem"])
+    async def test_every_utterance_gets_the_refusal_spoken_and_reaches_no_capability(self, text):
+        responder = FailingResponder()
+        rig = await PowerRig(**no_model(), responder=responder).start()
         await rig.send(voice_start())
 
-        await rig.utterance("lights on")
+        await rig.utterance(text)
 
-        assert capability.calls == [("lights on", "s1")]
         starts = rig.of("stream_start")
         assert [(s["channel"], s["origin"]) for s in starts] == [("tts", "voice")]
-        assert rig.tokens() == ["Lights on."]
-        assert any(name == "0x01" for name in rig.names())
-
-    async def test_an_unhandled_utterance_gets_the_envelope_and_its_text_is_spoken(self):
-        capability = FakeCapabilityOnly(UNHANDLED)
-        rig = await PowerRig(**no_model(), responder=FailingResponder(capability)).start()
-        await rig.send(voice_start())
-
-        await rig.utterance("write me a poem")
-
         assert [e["message"] for e in rig.errors()] == [NO_MODEL_MESSAGE]
         assert rig.tokens() == [NO_MODEL_MESSAGE]
-        assert rig.of("stream_start")[0]["channel"] == "tts"
         assert any(name == "0x01" for name in rig.names())
+        assert not [n for n in rig.names() if n.startswith(("tool_call", "action_"))]
 
     async def test_an_endpoint_candidate_opens_no_turn_while_the_tier_is_off(self):
         rig = await PowerRig(**no_model(), responder=FailingResponder()).start()
@@ -632,21 +586,7 @@ class TestServices:
 
         assert services.power_gate is None
         assert services.alarm_ringing() is False
-        assert not hasattr(services, "capability_only")  # the responder's port carries it
-
-
-class HeldCapability(FakeCapabilityOnly):
-    """The capability-only path whose first call waits, so its reply is still being formed."""
-
-    def __init__(self) -> None:
-        super().__init__(None)
-        self.first = asyncio.Event()
-
-    async def __call__(self, text: str, session_id: str) -> CapabilityOnlyTurn | None:
-        self.calls.append((text, session_id))
-        if len(self.calls) == 1:
-            await self.first.wait()
-        return None
+        assert not hasattr(services, "capability_only")
 
 
 async def say(rig: PowerRig, text: str) -> None:
@@ -658,7 +598,9 @@ async def say(rig: PowerRig, text: str) -> None:
 
 @pytest.mark.asyncio
 class TestAlarmStop:
-    async def test_stop_while_ringing_reaches_the_inner_port_with_the_tier_available(self, caplog):
+    async def test_stop_while_ringing_cuts_her_and_opens_a_turn_with_the_tier_available(
+        self, caplog
+    ):
         responder = FakeResponder([Token("Hello there. "), Pause()])
         rig = await PowerRig(
             power=FixedPower("full"),
@@ -673,18 +615,19 @@ class TestAlarmStop:
         with caplog.at_level(logging.ERROR, logger=TURN_LOGGER):
             await say(rig, "stop")
 
-        assert responder.capability_calls == [("stop", "s1")]
         assert [b["reason"] for b in rig.of("voice_decision:barge_in")] == ["keyword"]
-        assert "capability-only path failed" not in caplog.text
+        # The model gets the whole utterance, with the ringing item in its context.
+        opened = responder.requests[-1]
+        assert [r.user_text for r in responder.requests] == ["tell me a story", "stop"]
+        assert (opened.origin, opened.held) == ("voice", False)
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
         assert rig.task is not None and not rig.task.done()
 
-    async def test_stop_while_ringing_reaches_the_inner_port_with_the_tier_unavailable(
+    async def test_stop_while_ringing_with_the_tier_unavailable_opens_a_turn_that_is_refused(
         self, caplog
     ):
-        capability = HeldCapability()
-        rig = await PowerRig(
-            **no_model(), responder=FailingResponder(capability), alarm_ringing=lambda: True
-        ).start()
+        responder = FailingResponder()
+        rig = await PowerRig(**no_model(), responder=responder, alarm_ringing=lambda: True).start()
         await rig.send(voice_start())
         await say(rig, "lights on")
         assert rig.controller.phase in ("thinking", "speaking")
@@ -692,7 +635,10 @@ class TestAlarmStop:
         with caplog.at_level(logging.ERROR, logger=TURN_LOGGER):
             await say(rig, "stop")
 
-        assert capability.calls == [("lights on", "s1"), ("stop", "s1")]
         assert [b["reason"] for b in rig.of("voice_decision:barge_in")] == ["keyword"]
-        assert "capability-only path failed" not in caplog.text
+        starts = rig.of("stream_start")
+        assert [(s["channel"], s["origin"]) for s in starts] == [("tts", "voice")] * 2
+        assert [e["message"] for e in rig.errors()] == [NO_MODEL_MESSAGE] * 2
+        assert rig.tokens() == [NO_MODEL_MESSAGE] * 2
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
         assert rig.task is not None and not rig.task.done()

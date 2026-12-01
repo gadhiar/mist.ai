@@ -1,27 +1,31 @@
-"""Deterministic grammar schemas and catalog lines for capability tools.
+"""Deterministic function schemas and quoted name lists for capability tools.
 
-llama-server turns a JSON schema into a grammar, and the decode prompt and the tests both need
-the same bytes for the same tool on every run. Pydantic's own output carries titles, `$defs`
-references and `null` branches for optional fields, none of which the grammar needs, and its
-enum order follows the declaration, so an enum built from a set would vary by process as the
-chat tool definitions' enums do (`KNOWN_ISSUES.md`, tool-schema enum set-ordering). This module
-reduces the schema to a closed keyword set in a fixed key order with sorted enums, and refuses
-any constraint the grammar cannot express, so a tool author learns of it at registration rather
-than through a validation failure at turn time.
+llama-server turns a JSON schema into a grammar, and the main pass's tools array and the tests
+need the same bytes for the same tool on every run: a tools array that changes between turns
+also invalidates the cached prompt prefix. Pydantic's own output carries
+titles, `$defs` references and `null` branches for optional fields, none of which the grammar
+needs, and its enum order follows the declaration, so an enum built from a set would vary by
+process as the chat tool definitions' enums do (`KNOWN_ISSUES.md`, tool-schema enum
+set-ordering). This module reduces the schema to a closed keyword set in a fixed key order with
+sorted enums, and refuses any constraint the grammar cannot express, so a tool author learns of
+it at registration rather than through a validation failure at turn time.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+import unicodedata
+from collections.abc import Callable, Iterable, Mapping
 
 from backend.errors import CapabilityRegistrationError
 
 from .contracts import ToolSpec
 
 # Output key order. Every schema object is rebuilt in this order, whatever order its input had.
+# `description` is kept because the model reads it; the grammar has no use for it.
 _KEY_ORDER = (
     "type",
+    "description",
     "const",
     "enum",
     "minimum",
@@ -38,54 +42,75 @@ _ALLOWED_KEYS = frozenset(_KEY_ORDER)
 _DROPPED_KEYS = frozenset({"title", "description", "default", "examples"})
 _REF_PREFIX = "#/$defs/"
 
+_NAME_LIMIT = 64
+# Control characters (which include tab, CR, LF and NEL) and the Unicode line and paragraph
+# separators: any of them could start a new line of the prompt inside a description.
+_DROPPED_NAME_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})
 
-def to_args_schema(
+
+def to_function_schema(
     spec: ToolSpec,
     refine: Callable[[str, dict[str, object]], dict[str, object]] | None = None,
 ) -> dict[str, object]:
-    """Build the arguments schema the decode grammar uses for one tool.
+    """Build the native function-tool schema the main chat pass offers for one tool.
 
     An optional field becomes a non-required property of its base type with no `null` branch:
     the grammar then lets the model omit it, and Pydantic fills the default. Every object gets
-    `additionalProperties: false`, every enum is sorted, and nested models are inlined.
+    `additionalProperties: false`, every enum is sorted, and nested models are inlined. Each
+    property's `description` is kept, because the model reads it to fill the argument. A
+    model's docstring is developer text and is dropped, both at the root and on a nested model:
+    only a field's own description reaches the model.
 
     Args:
-        spec: The tool whose `args_model` is converted.
-        refine: Applied to the converted schema with the tool name, as
-            `Capability.refine_schema` is; its output is normalised again, so an enum it adds is
-            sorted and the result is byte-identical across calls.
+        spec: The tool; its name, description and `args_model` are used.
+        refine: Applied to the parameters with the tool name, as `Capability.refine_schema`
+            is; its output is normalised again, so a description or enum it adds lands in the
+            fixed key order and the result is byte-identical across calls and processes.
 
     Returns:
-        A new schema dict, safe for the caller to mutate.
+        `{"type": "function", "function": {"name", "description", "parameters"}}`, in that
+        key order, as a new dict safe for the caller to mutate.
 
     Raises:
         CapabilityRegistrationError: The model or the refinement uses a keyword outside the
             grammar's set (for example `minLength` or `pattern`), or the root is not an object.
     """
     raw = spec.args_model.model_json_schema()
-    defs = raw.get("$defs", {})
-    schema = _normalise_root(raw, defs, spec.name)
+    parameters = _normalise_root(raw, raw.get("$defs", {}), spec.name)
     if refine is not None:
-        schema = _normalise_root(refine(spec.name, schema), {}, spec.name)
-    return schema
+        parameters = _normalise_root(refine(spec.name, parameters), {}, spec.name)
+    return {
+        "type": "function",
+        "function": {
+            "name": spec.name,
+            "description": spec.description,
+            "parameters": parameters,
+        },
+    }
 
 
-def to_catalog_line(spec: ToolSpec, args_schema: Mapping[str, object]) -> str:
-    """Render one tool as a single catalog line for the decode prompt.
+def quote_names(names: Iterable[str]) -> str:
+    """Render names from outside MIST as a list a description can carry safely.
 
-    For example `lights.power(target?: bedroom|kitchen, on: true|false): turn lights on or off`.
-    Enum members are joined by `|` and optional arguments are marked `?`, so the model sees the
-    allowed values in the fewest tokens.
+    A light or endpoint name comes from Home Assistant or a device, not from MIST. Each name
+    loses its control characters and line breaks, is cut to 64 characters, and is JSON-encoded
+    as one string, so a quote inside it ("Kid's room", or a double quote) stays inside its own
+    string and cannot end the list or start a line of the prompt.
 
     Args:
-        spec: The tool; its name and description are used.
-        args_schema: The output of `to_args_schema`, refined or not.
+        names: In the order the caller wants them listed.
 
     Returns:
-        The line, with any whitespace run in the description collapsed to one space.
+        The encoded names joined with ", "; an empty string for no names.
     """
-    description = " ".join(spec.description.split())
-    return f"{spec.name}({_render_params(args_schema)}): {description}"
+    return ", ".join(json.dumps(_clean_name(name), ensure_ascii=False) for name in names)
+
+
+def _clean_name(name: str) -> str:
+    kept = "".join(
+        char for char in name if unicodedata.category(char) not in _DROPPED_NAME_CATEGORIES
+    )
+    return kept[:_NAME_LIMIT]
 
 
 # -- Normalisation --------------------------------------------------------------------------
@@ -95,11 +120,17 @@ def _normalise_root(node: object, defs: object, tool: str) -> dict[str, object]:
     schema = _normalise(node, defs, tool, "", ())
     if schema.get("type") != "object":
         raise CapabilityRegistrationError(f"{tool}: the arguments schema must be an object")
+    # The root's description is the arguments model's docstring; the function has its own.
+    schema.pop("description", None)
     return schema
 
 
 def _normalise(
-    node: object, defs: object, tool: str, path: str, ref_stack: tuple[str, ...]
+    node: object,
+    defs: object,
+    tool: str,
+    path: str,
+    ref_stack: tuple[str, ...],
 ) -> dict[str, object]:
     where = path or "/"
     if not isinstance(node, Mapping):
@@ -133,6 +164,12 @@ def _normalise(
         value = node[key]
         if key == "type":
             out["type"] = _normalise_type(value, tool, where)
+        elif key == "description":
+            if not isinstance(value, str):
+                raise CapabilityRegistrationError(
+                    f"{tool}: 'description' at '{where}' is not a string"
+                )
+            out["description"] = value
         elif key == "enum":
             out["enum"] = _sorted_enum(value, tool, where)
         elif key == "items":
@@ -170,11 +207,18 @@ def _resolve_ref(
     if not isinstance(target, Mapping):
         raise CapabilityRegistrationError(f"{tool}: unresolved reference {ref!r} at '{where}'")
     siblings = {k: v for k, v in node.items() if k != "$ref"}
-    return {**target, **siblings}, name
+    # A referenced model's or enum's description is its docstring, developer text; only the
+    # referencing field's own description, among the siblings, is meant for the model.
+    body = {k: v for k, v in target.items() if k != "description"}
+    return {**body, **siblings}, name
 
 
 def _normalise_object(
-    node: Mapping[str, object], defs: object, tool: str, path: str, ref_stack: tuple[str, ...]
+    node: Mapping[str, object],
+    defs: object,
+    tool: str,
+    path: str,
+    ref_stack: tuple[str, ...],
 ) -> dict[str, object]:
     where = path or "/"
     properties = node.get("properties", {})
@@ -226,66 +270,3 @@ def _sorted_enum(value: object, tool: str, where: str) -> list[object]:
             raise CapabilityRegistrationError(f"{tool}: enum member {member!r} at '{where}'")
     # Sorting by type name first keeps mixed-type enums comparable and still deterministic.
     return sorted(set(members), key=lambda member: (type(member).__name__, member))
-
-
-# -- Catalog rendering ----------------------------------------------------------------------
-
-
-def _render_params(schema: Mapping[str, object]) -> str:
-    properties = schema.get("properties", {})
-    required = schema.get("required", [])
-    if not isinstance(properties, Mapping) or not isinstance(required, list):
-        return ""
-    parts = []
-    for name, prop in properties.items():
-        marker = "" if name in required else "?"
-        rendered = _render_type(prop) if isinstance(prop, Mapping) else "any"
-        parts.append(f"{name}{marker}: {rendered}")
-    return ", ".join(parts)
-
-
-def _render_type(node: Mapping[str, object]) -> str:
-    if "const" in node:
-        return _render_scalar(node["const"])
-    enum = node.get("enum")
-    if isinstance(enum, list):
-        return "|".join(_render_scalar(member) for member in enum)
-    branches = node.get("anyOf")
-    if isinstance(branches, list):
-        return "|".join(_render_type(b) for b in branches if isinstance(b, Mapping))
-    kind = node.get("type")
-    if kind == "boolean":
-        return "true|false"
-    if kind == "integer":
-        return "int" + _render_range(node)
-    if kind == "number":
-        return "number" + _render_range(node)
-    if kind == "string":
-        return "str"
-    if kind == "array":
-        items = node.get("items")
-        inner = _render_type(items) if isinstance(items, Mapping) else "any"
-        limit = node.get("maxItems")
-        return f"list[{inner}]" + (f" max {limit}" if limit is not None else "")
-    if kind == "object":
-        return "{" + _render_params(node) + "}"
-    return str(kind)
-
-
-def _render_range(node: Mapping[str, object]) -> str:
-    low, high = node.get("minimum"), node.get("maximum")
-    if low is not None and high is not None:
-        return f" {low}-{high}"
-    if low is not None:
-        return f" >={low}"
-    if high is not None:
-        return f" <={high}"
-    return ""
-
-
-def _render_scalar(value: object) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, str):
-        return value
-    return json.dumps(value)

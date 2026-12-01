@@ -159,6 +159,8 @@ class TestTheSeederIsRequired:
                 temporal_resolver=object(),
                 normalizer=object(),
                 validator=object(),
+                staging_skill_fold=object(),
+                staging_executor=object(),
             )
 
 

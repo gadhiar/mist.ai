@@ -59,7 +59,7 @@ text after the keyword or closes with `dropped keyword`. T11e adds the addressee
 handling of arbitration verdicts and the follow-up window, then `outranks` and `WakeArbiter`, the
 one cross-session arbiter every voice session's controller shares. T52 adds D8: while an alarm
 rings, an alarm stop word early in an utterance cuts her with no arm delay, and the utterance's
-whole final transcript goes to the responder's capability-only path instead of to a next turn.
+end opens a normal turn with its whole final transcript, so the model stops the ringing item.
 """
 
 from __future__ import annotations
@@ -71,7 +71,7 @@ import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
+from typing import Literal, Protocol, TypeVar
 
 from pydantic import ValidationError
 
@@ -187,11 +187,6 @@ from .speech import (
     positive_quantile,
 )
 
-if TYPE_CHECKING:
-    # Only the type: importing the conversation handler at runtime would load the whole chat
-    # pipeline into every module that imports the controller.
-    from backend.chat.conversation_handler import CapabilityOnlyTurn
-
 logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
@@ -239,14 +234,6 @@ class TurnResponder(Protocol):
 
     def prefetch(self, session_id: str, partial_text: str | None) -> None:
         """Hint that a turn is forming; returns at once."""
-        ...
-
-    async def handle_capability_only(self, text: str, session_id: str) -> CapabilityOnlyTurn | None:
-        """Answer `text` from the capability host alone, never the model (D8).
-
-        A handled result is already committed; its events are the reply to stream. None means
-        no capability host is attached.
-        """
         ...
 
 
@@ -681,17 +668,6 @@ class _WindowLapsed:
     seq: int
 
 
-@dataclass(frozen=True, slots=True)
-class _CapabilityAnswered:
-    """The capability-only path's result for an alarm-stop utterance's end (D8).
-
-    `result` is None when no capability host is attached, or when the call failed.
-    """
-
-    event: UtteranceEnded
-    result: CapabilityOnlyTurn | None
-
-
 # -- State --------------------------------------------------------------------------------
 
 
@@ -702,8 +678,8 @@ class _Utterance:
     `keyword` is the keyword a transcript verdict interrupted a turn with: the barge-in
     published the utterance, and its turn text is then what follows that keyword (v2, v5).
     `alarm_stop` marks a keyword that stopped her while an alarm rang: its whole final transcript
-    then goes to the capability-only path, not to a turn (D8). `idle_ignored` notes the one
-    `barge_in_ignored idle` it got.
+    then opens a normal turn, not just the text after the keyword (D8). `idle_ignored` notes
+    the one `barge_in_ignored idle` it got.
 
     A `candidate` is unpublished and waits for a verdict: a name's (`_Wake`) or, in a
     follow-up window (`followup`), its first transcript's. Until then its latest partial is kept
@@ -776,9 +752,7 @@ class _Turn:
 
     A held turn (`held`) answers `utterance_id`, whose end is not yet confirmed; until its
     release every output it makes waits in `kept`, in the order it was made. `character` is the
-    reply's character stage, built with its pacer; None when the stage is off. `answered` holds
-    the events of a reply the capability-only path already made and committed (D8): the turn
-    streams them in place of the responder's stream, and its commit records nothing.
+    reply's character stage, built with its pacer; None when the stage is off.
     """
 
     turn_id: str
@@ -800,7 +774,6 @@ class _Turn:
     ledger: PlaybackLedger | None = None
     pacer: PlaybackPacer | None = None
     character: CharacterStage | None = None
-    answered: tuple[StreamEvent, ...] | None = None
     token: CancelToken = field(default_factory=CancelToken)
     segments: asyncio.Queue[tuple[int, TextSegment] | None] = field(default_factory=asyncio.Queue)
     tasks: list[asyncio.Task[None]] = field(default_factory=list)
@@ -954,16 +927,6 @@ _LEADING_SEPARATORS = re.compile(r"^[\s,.;:!?\-–—…]+")
 def _words(text: str) -> tuple[str, ...]:
     """The policy's normalized words of `text`: lower case, punctuation dropped."""
     return tuple(match.group().lower() for match in _WORD.finditer(text))
-
-
-async def _answered_stream(
-    scope: TurnScope, events: tuple[StreamEvent, ...]
-) -> AsyncIterator[StreamEvent]:
-    """Stream a reply the capability-only path already made, as a responder's stream would."""
-    for event in events:
-        if isinstance(event, Token):
-            scope.stream.emitted += event.text
-        yield event
 
 
 def _after_keyword(text: str, keyword: str) -> str:
@@ -1133,7 +1096,7 @@ class TurnController:
         turn_config: The teardown's tool grace.
         barge_in_config: Keywords and the alarm stop words (T11d).
         alarm_ringing: Whether an alarm rings now: while it does, an alarm stop word cuts her at
-            once and hands the whole utterance to the capability-only path (D8, T52).
+            once, and the utterance's end opens a turn with the whole utterance (D8, T52).
         power_level: The power level a turn's metrics report, read when it opens.
         thresholds: The wake verifier's threshold at a spotter cutoff, the one `gate` reads;
             None with no verifier, when every wake is rejected `not_addressed` before any duck
@@ -1225,7 +1188,6 @@ class TurnController:
         self._window_task: asyncio.Task[None] | None = None
         self._silent_closes = 0
         self._spoken_ledger: PlaybackLedger | None = None
-        self._answering: dict[str, asyncio.Task[None]] = {}
         self._memory_subscribed = False
         self._handlers: dict[type, Callable[[object], Awaitable[None]]] = {
             SpeechStarted: self._on_speech_started,
@@ -1256,7 +1218,6 @@ class TurnController:
             _SynthFailed: self._on_synth_failed,
             _AckPlayed: self._on_ack_played,
             _WindowLapsed: self._on_window_lapsed,
-            _CapabilityAnswered: self._on_capability_answered,
         }  # type: ignore[dict-item]
 
     # -- Public surface -------------------------------------------------------------------
@@ -1677,8 +1638,11 @@ class TurnController:
             if keyword is not None:
                 await self._alarm_cut(utterance, keyword, event.text, event.heard_at_ms)
         if utterance.alarm_stop:
-            self._commit_kept_for(event.utterance_id)  # its record precedes the capability path's
-            self._hand_to_capability(event)
+            # The whole utterance is the request: a kept turn is recorded alone, not merged in.
+            self._commit_kept_for(event.utterance_id)
+            if self._turn is not None:
+                await self._cut(self._turn, reason="new_input")
+            self._start_voice_turn(event)
             return
         text = event.text
         if utterance.keyword is not None:
@@ -1715,13 +1679,14 @@ class TurnController:
         with `dropped keyword`. An end whose text is not the text the turn answers is not
         released: the turn is cancelled without trace and a turn starts from the end.
 
-        While an alarm rings, an end that opens with an alarm stop word goes to the
-        capability-only path whole, after the cancel, so "stop" stops the alarm (D8).
+        While an alarm rings, an end that opens with an alarm stop word opens a normal turn with
+        the whole utterance after the cancel, so the model, which sees the ringing item, can stop
+        it (D8). A kept turn is recorded alone first, so the request is the utterance alone.
         """
         if self._policy is not None and self._alarm_stop(event.text) is not None:
             await self._cancel_held(turn)
-            self._commit_kept_for(event.utterance_id)  # its record precedes the capability path's
-            self._hand_to_capability(event)
+            self._commit_kept_for(event.utterance_id)
+            self._start_voice_turn(event)
             return
         if self._policy is not None:
             verdict = self._policy.on_utterance_end(_final_update(event), "held")
@@ -2135,21 +2100,15 @@ class TurnController:
 
         Only a model turn still `thinking` before any of its audio is queued: v1 supersedes a
         turn "before MIST has said anything". Once audio is queued (a `HandOff` ack included),
-        in `speaking` or `text`, the name barges in. So does it on a turn the capability-only
-        path answered, whose text that path has already recorded. The caller has excluded a held
-        or ending turn.
+        in `speaking` or `text`, the name barges in. The caller has excluded a held or ending
+        turn.
 
         Only a voice turn: a typed turn spoken on request (protocol 2.1.0) is in `thinking` too,
         but a supersede merges a turn into the speech that continues it, and the name's speech
         does not continue a typed message. So the name cuts it, and `_supersede` keeps its
         invariant that a typed turn is never kept.
         """
-        return (
-            turn.origin == "voice"
-            and self._phase == "thinking"
-            and not turn.frames_queued
-            and turn.answered is None
-        )
+        return turn.origin == "voice" and self._phase == "thinking" and not turn.frames_queued
 
     async def _supersede(self, turn: _Turn, utterance_id: str) -> None:
         """Send `supersede`, then cut the turn with reason `superseded` (A51).
@@ -2400,11 +2359,11 @@ class TurnController:
         self._ingress.set_engaged(engaged)
 
     def _busy(self) -> bool:
-        """A turn, a waiting name, an open utterance, or a capability-only answer still to come.
+        """A turn, a waiting name, or an open utterance.
 
-        The utterance counts when it is addressed or waiting; the answer is an alarm stop's (D8).
+        The utterance counts when it is addressed or waiting.
         """
-        if self._turn is not None or self._candidate is not None or self._answering:
+        if self._turn is not None or self._candidate is not None:
             return True
         return any(not u.closed and (u.published or u.candidate) for u in self._utterances.values())
 
@@ -2626,8 +2585,6 @@ class TurnController:
             return False
         if self._candidate is not None:
             return False  # an endpoint wake may still be waiting for its backlog
-        if self._answering:
-            return False  # a capability-only answer may still open a turn
         if any(not u.closed for u in self._utterances.values()):
             return False
         return self._ingress.idle_since() == self._handled_seq
@@ -2860,17 +2817,8 @@ class TurnController:
             )
         )
 
-    def _start_voice_turn(
-        self,
-        event: UtteranceEnded,
-        text: str | None = None,
-        *,
-        answered: tuple[StreamEvent, ...] | None = None,
-    ) -> None:
-        """Start the turn the end opens; `text`, when given, is its turn text (the remainder).
-
-        With `answered` the turn plays a reply the capability-only path already made (D8).
-        """
+    def _start_voice_turn(self, event: UtteranceEnded, text: str | None = None) -> None:
+        """Start the turn the end opens; `text`, when given, is its turn text (the remainder)."""
         turn_id = self._next_turn_id()
         turn_text = event.text if text is None else text
         self._send_end_of_utterance(turn_id, event, turn_text)
@@ -2884,7 +2832,6 @@ class TurnController:
             base_ms=base,
             marks=marks,
             from_utterance=event.utterance_id,
-            answered=answered,
         )
         self._take_wake_timings(event.utterance_id)
 
@@ -2898,7 +2845,6 @@ class TurnController:
         marks: dict[str, int],
         held_utterance: str | None = None,
         from_utterance: str | None = None,
-        answered: tuple[StreamEvent, ...] | None = None,
         playback: bool = False,
     ) -> None:
         """Open a turn; with `held_utterance` it starts held, answering that utterance.
@@ -2908,9 +2854,6 @@ class TurnController:
         space, then `text` (A51); `text` stays the turn's own, which the held end compares and
         the `transcription` carries. Opened unheld it resolves the kept turn; held, its release
         does. Any other turn would be recorded first, so the kept turn is recorded alone before.
-
-        With `answered` the responder opens nothing: the capability-only path opened, answered
-        and committed the turn already, so its scope is the controller's own.
 
         `playback` is a typed message's request for a spoken reply (protocol 2.1.0). When TTS is
         enabled but no synthesizer loaded, the turn answers in text and `degraded
@@ -2931,11 +2874,7 @@ class TurnController:
             interruption_note=self._note,
             held=held,
         )
-        if answered is None:
-            scope = self._responder.open_turn(request)
-        else:
-            scope = TurnScope(session_id=self._session_id, turn_index=-1, request=request)
-            scope.dispatch_gate.set()
+        scope = self._responder.open_turn(request)
         if not held and source is not None:
             self._resolve_kept(source)
         now = self._clock.now_ms()
@@ -2952,7 +2891,6 @@ class TurnController:
             text=text,
             held=held,
             utterance_id=held_utterance,
-            answered=answered,
         )
         turn.scene = _TurnScene(self._scene, turn)
         scope.context_built = lambda: turn.mark("context_built", self._clock.now_ms())
@@ -3026,11 +2964,7 @@ class TurnController:
 
     async def _produce(self, turn: _Turn) -> None:
         loop = asyncio.get_running_loop()
-        stream: AsyncIterator[StreamEvent]
-        if turn.answered is not None:
-            stream = _answered_stream(turn.scope, turn.answered)
-        else:
-            stream = self._responder.stream_turn(turn.scope)
+        stream: AsyncIterator[StreamEvent] = self._responder.stream_turn(turn.scope)
         async with contextlib.aclosing(stream):  # type: ignore[type-var]
             async for event in stream:
                 ack: asyncio.Future[None] = loop.create_future()
@@ -3557,9 +3491,9 @@ class TurnController:
     ) -> None:
         """Cut her for an alarm stop word, as a keyword `barge_in`, and mark the utterance.
 
-        Its end then goes whole to the capability-only path instead of starting a turn from
-        what follows the keyword. It is published even when no turn is left to cut, so that
-        end is still handed on.
+        Its end then opens a normal turn with the whole utterance, not with what follows the
+        keyword, so the model hears "stop" and, seeing the ringing item, can stop it. It is
+        published even when no turn is left to cut, so that end still opens its turn.
         """
         utterance.alarm_stop = True
         utterance.published = True
@@ -3573,59 +3507,6 @@ class TurnController:
             phase=self._phase,
         )
         await self._barge_in(verdict, utterance.utterance_id, heard_at_ms)
-
-    def _hand_to_capability(self, event: UtteranceEnded) -> None:
-        """Ask the capability-only path about the whole utterance, off the mailbox task.
-
-        The call acts on the world and may wait on the capability host, so the mailbox goes on
-        handling playback reports and speech meanwhile, and the result comes back as
-        `_CapabilityAnswered`. A failed call is logged and answered as None. A close does not
-        cancel the call: the user asked for the alarm to stop, so it is let finish.
-        """
-        task = asyncio.ensure_future(self._ask_capability(event))
-        task.set_name(f"{self._session_id}-capability-{event.utterance_id}")
-        self._answering[event.utterance_id] = task
-        task.add_done_callback(lambda done: self._capability_done(event, done))
-
-    async def _ask_capability(self, event: UtteranceEnded) -> None:
-        result = await self._responder.handle_capability_only(event.text, self._session_id)
-        self._mailbox.put_nowait(_CapabilityAnswered(event, result))
-
-    def _capability_done(self, event: UtteranceEnded, task: asyncio.Task[None]) -> None:
-        if task.cancelled():
-            return
-        error = task.exception()
-        if error is not None:
-            logger.error(
-                "session %s: the capability-only path failed with %s",
-                self._session_id,
-                type(error).__name__,
-            )
-            self._mailbox.put_nowait(_CapabilityAnswered(event, None))
-
-    async def _on_capability_answered(self, message: _CapabilityAnswered) -> None:
-        """Play a handled answer as a voice turn; close anything else as `dropped keyword`.
-
-        A handled result was committed by the capability-only path, so its turn of origin `voice`
-        (on `tts` by the channel rule) streams the result's events and records nothing. It
-        supersedes any turn opened meanwhile, as a new utterance's end would. Otherwise no turn
-        opens and nothing goes on as a next turn; the payloads an unhandled call drained, such as a superseded
-        proposal's `action_resolved`, still reach the client, because they are the host's.
-        """
-        event = message.event
-        self._answering.pop(event.utterance_id, None)
-        result = message.result
-        if result is None or not result.handled:
-            self._send_control(
-                VoiceDecisionDropped(turn_id=None, reason="keyword", detail=_ended_detail(event))
-            )
-            for item in result.events if result is not None else ():
-                if isinstance(item, WSEvent):
-                    self._send_control(item.payload)
-            return
-        if self._turn is not None:
-            await self._cut(self._turn, reason="new_input")
-        self._start_voice_turn(event, answered=result.events)
 
     async def _cut(
         self, turn: _Turn, *, reason: CancelReason, notify: bool = True, keep: bool = False
@@ -3803,11 +3684,7 @@ class TurnController:
             ),
             tool_effect_unknown=tool_effect_unknown,
         )
-        if turn.answered is not None:
-            # The capability-only path recorded the turn when it answered (its contract).
-            result = CommitResult(recorded=False, event_id=None, error=None)
-        else:
-            result = self._responder.commit_turn(turn.scope, delivery)
+        result = self._responder.commit_turn(turn.scope, delivery)
         turn.commit_result = result
         # Recording semantics: the next turn's request says how this one ended, never its text.
         if outcome in ("interrupted", "superseded"):

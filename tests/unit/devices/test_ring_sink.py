@@ -415,10 +415,20 @@ async def _until(predicate) -> None:
     raise AssertionError("condition not reached in time")
 
 
+def _stop_timer() -> ToolCall:
+    return ToolCall(id="c-stop", name="timers.stop", arguments={})
+
+
 async def _ring_a_timer_on_the_device(host, clock: FakeClock, device: DeviceClient) -> str:
     """Set a one-minute timer, let it fire, and return the id the device was rung with."""
-    handled = await host.pre_llm("s1", "t1", "set a timer for 1 minute")
-    assert handled is not None
+    started = await host.call(
+        "s1",
+        "t1",
+        "set a timer for 1 minute",
+        ToolCall(id="c-start", name="timers.start", arguments={"minutes": 1}),
+        call_index=0,
+    )
+    assert [r.outcome.status for r in started.records] == ["ok"]
     await clock.advance(61.0)
     await _until(lambda: bool(device.of_type("alarm_fired")))
     (fired,) = device.of_type("alarm_fired")
@@ -443,8 +453,12 @@ async def test_a_timer_rings_on_the_device_and_its_stop_ends_it_from_that_endpoi
     assert (result["action"], result["outcome"]) == ("stop", "ok")
     stops = [e for e in _events(db_path, occurrence_id) if e[0] == "stopped"]
     assert stops == [("stopped", "alarm_action", DEVICE)]
-    # The ring is over: a spoken stop now finds nothing ringing and is not taken.
-    assert await host.pre_llm("s1", "t2", "stop the timer") is None
+    # The ring is over: a spoken stop now finds nothing ringing and stops nothing.
+    late = await host.call("s1", "t2", "stop the timer", _stop_timer(), call_index=0)
+    assert [(r.outcome.status, r.outcome.summary) for r in late.records] == [
+        ("invalid_args", "No timer is ringing.")
+    ]
+    assert [e[0] for e in _events(db_path, occurrence_id)].count("stopped") == 1
 
 
 @pytest.mark.asyncio
@@ -454,9 +468,9 @@ async def test_the_spoken_stop_ends_a_ring_on_the_device_as_the_device_stop_does
     host, clock, db_path = device_host
     occurrence_id = await _ring_a_timer_on_the_device(host, clock, device)
 
-    spoken = await host.pre_llm("s1", "t2", "stop the timer")
+    spoken = await host.call("s1", "t2", "stop the timer", _stop_timer(), call_index=0)
 
-    assert spoken is not None and spoken.handled
+    assert [r.outcome.status for r in spoken.records] == ["ok"]
     assert [e[0] for e in _events(db_path, occurrence_id)].count("stopped") == 1
     device.send(
         {"type": "alarm_action", "alarm_id": occurrence_id, "action": "stop", "request_id": "s-2"}

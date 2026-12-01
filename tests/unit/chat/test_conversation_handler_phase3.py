@@ -92,7 +92,7 @@ class TestConventionsLoaderWiring:
         assert len(conventions_msgs) == 1
 
         # It must come immediately after the static system template (the only
-        # system message when persona/retrieval/advisory are all None).
+        # prefix system message when there is no persona block and no register prompt).
         conv_index = messages.index(conventions_msgs[0])
         assert conv_index == 1
         assert messages[0]["role"] == "system"

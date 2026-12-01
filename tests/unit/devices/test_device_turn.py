@@ -28,10 +28,8 @@ from backend.capabilities.alarms.notifier import alarm_fired_payload
 from backend.capabilities.alarms.records import AlarmRecords, ArmRequest, ReportOutcome
 from backend.capabilities.contracts import ToolOutcome
 from backend.capabilities.db import CapabilitiesDb
-from backend.capabilities.decoder import ActionDecoder
 from backend.capabilities.host import CapabilityHost, HostSettings
 from backend.capabilities.policy import PolicyTable
-from backend.capabilities.router import RouterConfig, ToolRouter
 from backend.capabilities.secrets import SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
 from backend.devices.limiter import AuthLimiter
@@ -142,12 +140,8 @@ def build_host(records: AlarmRecords) -> CapabilityHost:
     counter = ApproximateTokenCounter()
     return CapabilityHost(
         [alarms],
-        router=ToolRouter(
-            [alarms], RouterConfig(token_budget=1200, reserved_tokens=100), counter, None
-        ),
         counter=counter,
         policy=PolicyTable.from_specs(list(alarms.tools()), None),
-        decoder=ActionDecoder(),
         secrets=SecretRegistry(),
         action_log=ActionLog(CapabilitiesDb(":memory:")),
         event_sink=RecordingEventSink(),

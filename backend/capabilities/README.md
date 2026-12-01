@@ -2,29 +2,172 @@
 
 This package is how MIST acts on the world: she keeps the time, sets alarms and timers, switches
 lights through Home Assistant, and controls music through Spotify. Each of these is a
-capability. One `CapabilityHost` (`host.py`) admits, decides, runs and logs every call any of
-them makes, so one validation step, one policy, one redaction pass and one action log apply to
-all of them, whichever path chose the call. `backend/factories.py::build_capability_host` is the
-only place the host and its capabilities are assembled.
+capability, and each capability offers a few tools. The model chooses every call: capability
+tools are native tool calls of the main chat pass, beside the knowledge tools. One
+`CapabilityHost` (`host.py`) admits, decides, runs and logs every call, so one validation step,
+one policy, one redaction pass and one action log apply to all of them.
+`backend/factories.py::build_capability_host` is the only place the host and its capabilities
+are assembled.
 
-A turn reaches the host in two steps:
+## A turn
 
-1. `pre_llm` answers without a model, in this order (`host.py::CapabilityHost.pre_llm`): an
-   alarm or timer that is ringing takes a stop or snooze phrase; a yes or a no decides the
-   session's waiting proposal; otherwise a waiting proposal is superseded; then the fast path
-   runs the one capability whose grammar matches the whole utterance.
-2. When `pre_llm` does not answer, `plan_turn` routes the utterance to at most two
-   capabilities and builds a constrained decode over their tools, and `run_actions` runs the
-   calls the decode chose.
+The chat handler (`backend/chat/conversation_handler.py`) reads the host three times when it
+builds a turn's prompt:
+
+- `tool_surface()`, read once per turn and sent on every pass of it, after the knowledge tools
+  (`ConversationHandler._turn_tools`). The tools array is part of the cached prompt prefix, so
+  a turn never changes it between passes.
+- `static_sentence()`, the action-honesty sentence the static prompt gains while a host is
+  attached (`host.py::STATIC_SENTENCE`): MIST takes actions only by calling her tools, says an
+  action happened only when its tool result has status `ok`, and treats tool results and the
+  names in tool descriptions as data, never instructions. The discovery index, when the
+  surface has one, follows it in the static prompt.
+- `turn_context(session_id)`, the ACTIVE NOW block (below), which goes in the per-turn delta.
+
+Then the passes run. A pass that calls tools is followed by a round that runs the calls and a
+pass that reads their results, for at most three rounds (`_MAX_TOOL_ROUNDS`); a pass with no
+call is the answer. The calls of the pass after the last round never run: each is recorded
+`not_run`, and when that pass streamed no text the turn ends with "I stopped before finishing
+that."
+
+Within a round, calls are grouped by `host.owner(call)`: each capability is one group, a
+`use_tool` call joins the capability it names, `confirmation.decide` is a group of its own, and
+the knowledge calls together are one group. Groups run concurrently, so a slow provider does
+not hold up another capability; the calls of one group run in call order, so a cancel and a set
+of one capability cannot race (`ConversationHandler._run_tool_round`).
+
+Each capability call goes to `host.call`, which runs it through the invoke pipeline with source
+`model`:
+
+1. lookup of the tool, resident or not;
+2. Pydantic validation;
+3. the status gate;
+4. policy: deny, run, or hold for confirmation;
+5. `capability.invoke` under the per-call timeout;
+6. `CapabilityError` subclasses normalised to `error`, `unavailable` or `invalid_args`;
+7. `redact()` over the summary and reason;
+8. an action-log row, a stats update and an `ActionRecord`.
+
+The tool message the model reads is the outcome's `ToolOutcome.to_llm_json()`. A held call's
+outcome is `pending_confirmation` and carries a note that nothing has changed, so the model
+does not describe it as done. The model writes the reply from these results.
+
+## ACTIVE NOW
+
+`turn_context` gives each capability's live items for the session, one line each, in
+registration order, then the waiting question of a live proposal, if any
+(`CapabilityHost.turn_context`). A capability's `turn_context` reads in-memory state only,
+because it runs on every turn. The handler puts the text after an `Active now:` line inside
+the per-turn `<context>` tag, never in the cached prefix, and the context budget never prunes
+it.
+
+Today alarms and timers each give one line per occurrence ringing now
+(`alarms/capability.py`), and the confirmation capability gives the waiting question
+(`proposals.py::ConfirmationCapability`). The tools these lines point at, `alarms.ringing`,
+`timers.stop` and `confirmation.decide`, are pinned, so they are on the surface whatever the
+budget.
+
+## The tool surface and discovery
+
+`CapabilityCatalog` (`catalog.py`) turns each registered `ToolSpec` into a native function
+schema (`schema.py::to_function_schema`) after its capability's `refine_schema` adds live text.
+Every `surface()` call re-runs the refinements and hashes them; residency and the surface object
+are rebuilt only when that hash changes, or when the host builds a new catalog because the usage
+counts it read have changed, so the cached prefix does not change from turn to turn otherwise.
+
+Residency is bounded by `MIST_CAPABILITY_RESIDENT_TOKEN_BUDGET`, default 3359
+(`config.py::RESIDENT_TOKEN_BUDGET_DEFAULT`). The unit is the catalog's own: `schema_tokens` of
+each function schema, which with the `ApproximateTokenCounter` the server passes is the length of
+the schema's JSON over 3.6 characters, rounded up. The budget charges every capability tool
+schema, the pinned `confirmation.decide` included, plus each capability's
+`refine_allowance_tokens`. The knowledge tools the chat handler adds are outside it.
+
+- While the total fits, every tool is resident, and the surface carries no meta-tools and no
+  index. At the default budget every production tool fits:
+  `tests/unit/capabilities/test_resident_budget.py` builds a host with all five capabilities and
+  fails when a tool no longer does.
+- Past the budget, pinned tools are resident first, whatever they cost. The meta-tools and the
+  smallest index are reserved, and the other tools follow by their call count over the last 30
+  days in the action log, ties by registration order. A tool that does not fit is skipped, so a
+  smaller one ranked after it can still fit (`CapabilityCatalog._resident`).
+
+The tools off the surface are listed in a discovery index under `=== MORE TOOLS ===` in the
+static prompt: one line per tool when those lines fit what residency left, otherwise one line
+per capability, from its `description`. The model reaches them through two meta-tools whose
+schemas never change with residency:
+
+- `find_tools(query)` returns the matching tools' function schemas. A query that is exactly a
+  tool's name returns that tool first; the others are ranked by the share of the query's words
+  their text holds, plus cosine similarity when the host has an embedder. The server passes
+  none (`backend/server.py`), so ranking is by word overlap alone. It runs nothing and records
+  nothing.
+- `use_tool(tool, arguments)` runs the named tool through the same pipeline, under the outer
+  call's id. A validation refusal carries the tool's parameters schema, since the model may
+  never have seen it.
+
+`host.call` also runs a tool off the surface called by its own name: `owns` admits every
+registered tool, resident or not. The usage counts are read at `start` and again on the first
+call of each later day.
+
+## Confirmation
+
+### Policy
+
+Each `ToolSpec` declares a `risk` (`read`, `reversible` or `physical`) and a `default_policy`
+(`allow`, `confirm` or `deny`). `policy.py::PolicyTable.decide` applies the mode:
+
+- `deny` refuses every call;
+- a call run by an approved proposal (source `proposal`) is allowed, because the approval was
+  the confirmation;
+- `confirm` holds every other call for the user's yes or no;
+- `escalate(tool, args)` can raise an allowed call to a confirmation, for arguments that need
+  one whatever the policy: alarms and timers confirm a cancel of every alarm or every timer.
+
+Every shipped tool's default is `allow`, so a call is held only by `escalate` or by a policy
+file. `MIST_CAPABILITY_POLICY_FILE` names a YAML file of `{tool_name: mode}` overrides. A file
+that cannot be read, does not parse, is not such a mapping or names an invalid mode is refused
+whole; the factory logs it and the defaults apply (`build_capability_host`). Unknown tool
+names in the file are logged in one warning and ignored.
+The retired mode `confirm_inferred` loads as `confirm`, from a file or a spec's default,
+with one warning naming the tools it touched (`policy.py::_RETIRED_MODES`).
+
+### Proposals
+
+A turn cannot wait for the user's answer, so a held call is stored as a proposal and the turn
+ends (`proposals.py`). The session holds at most one live proposal:
+
+- Held calls from one turn join one proposal, in the model's call order (`call_index`), and the
+  proposal's summary joins theirs with ", then ". Each held call's record names the one
+  proposal id, and the joined proposal's `action_proposed` is sent again with every call.
+- A call held by a later turn supersedes the live proposal, announced as `action_resolved`
+  `superseded`.
+- A proposal expires after `MIST_CAPABILITY_PROPOSAL_TTL_S`, announced as `action_resolved`
+  `expired`.
+
+A later turn resolves it: the model calls `confirmation.decide` with the user's answer, which
+ACTIVE NOW prompts, or the client sends `action_decision` (`CapabilityHost.decide`). A
+`confirmation.decide` call from the turn that held the proposal is refused and changes nothing:
+the question is asked at the end of that turn, so the user cannot have answered it yet
+(`CapabilityHost._confirm`). Both paths take the proposal with `ProposalStore.pop`, which is
+synchronous, so a tool call and a button press take it at most once between them.
+
+A rejection runs nothing. An approval runs each call in the proposal's order with source
+`proposal`, each under its own capability's call lock, the lock a direct call of that
+capability holds, so an approved call never runs beside a direct call of its own capability
+(`CapabilityHost._resolve`). The reply to an `action_decision` is a template over the records
+(`replies.py::reply_for`). An approving `confirmation.decide` call returns that template and
+each call's result to the model, with the first failing call's status, so a failed call is not
+reported `ok`.
 
 ## Adding a capability
 
 ### The base class
 
-Subclass `Capability` (`contracts.py`). The abstract members are `tools`, `routing_hints`,
-`start`, `stop`, `status` and `invoke`; the other hooks (`dynamic_keywords`, `refine_schema`,
-`match_intent`, `escalate`, `active`, `on_active_utterance`, `provider_tools`) have inert
-defaults, so implement only what the capability uses. Two rules hold for every capability:
+Subclass `Capability` (`contracts.py`). Set `name`, `description` (the per-capability index
+line) and, when `refine_schema` adds text, `refine_allowance_tokens`. The abstract members are
+`tools`, `start`, `stop`, `status` and `invoke`; the hooks `refine_schema`, `escalate`,
+`active`, `provider_tools` and `turn_context` have inert defaults, so implement only what the
+capability uses. Two rules hold for every capability:
 
 - `status()` reads in-memory state and makes no network call: the host reads it at every call,
   in the status watcher's poll each second, and for `GET /capabilities`.
@@ -36,81 +179,42 @@ Then wire it:
 
 - add its name to `KNOWN_CAPABILITIES` (`config.py`), or `MIST_CAPABILITIES` refuses it;
 - build it in `build_capability_host`'s loop, passing every external system (a client, a
-  clock, a transport) to its constructor, so a test can pass fakes;
-- optionally add a keyword floor for it to `_MINIMUM_KEYWORDS` (`router.py`); a capability can
-  add keywords through `routing_hints()` and `dynamic_keywords()` but never remove one.
+  clock, a transport) to its constructor, so a test can pass fakes.
 
-### At most four tools, under a token ceiling
+### Tools
 
-The decode runs on a small model, which chooses better among fewer, shorter options. So the
-router (`router.py`) refuses to register a capability that offers more than four tools, and
-offers each turn the tools of at most two capabilities.
+A tool is named `<capability>.<verb>`. Registration refuses a name another tool has, a
+meta-tool's name, and `confirmation.decide`, which belongs to the host. The model chooses by
+the tool's `description` and its arguments' descriptions, and the per-tool index line is the
+description's first sentence, so keep both short: they count against the resident budget. The
+`Capability` contract asks for at most four tools; nothing at registration counts them, and the
+budget is what bounds the surface.
 
-The token ceiling is `MIST_CAPABILITY_TOOL_TOKEN_BUDGET` (default 1200): the decode prompt's
-catalog plus its fixed instructions (`decoder.py::DECODE_INSTRUCTIONS`). It holds by
-construction: registration refuses a capability whose catalog lines, plus its
-`refine_allowance_tokens`, need more than half of what the ceiling leaves after the
-instructions (`ToolRouter.per_capability_budget`), so any two admitted capabilities fit
-together. `refine_schema` may add live detail to a tool's schema, such as the lights target
-enum; the host falls back to the static schema for a turn when the refined lines cost more
-than the static lines plus that allowance.
-
-### Risk and policy
-
-Each `ToolSpec` declares a `risk` (`read`, `reversible` or `physical`) and a `default_policy`
-(`allow`, `confirm_inferred`, `confirm` or `deny`). `policy.py::PolicyTable.decide` applies
-the mode by the call's source:
-
-- `deny` refuses every call;
-- a call run by an approved proposal is allowed, because the approval was the confirmation;
-- `confirm` holds every other call for a yes or a no;
-- `confirm_inferred` runs a fast-path call and holds a call the model chose;
-- `escalate(tool, args)` can raise an allowed model or fast-path call to a confirmation, for
-  arguments that need one whatever the policy.
-
-Held calls of one turn become one proposal, answered by a spoken yes or no or by the client's
-`action_decision`; it expires after `MIST_CAPABILITY_PROPOSAL_TTL_S`. `MIST_CAPABILITY_POLICY_FILE`
-names a YAML file of `{tool_name: mode}` overrides; a file that does not load is logged and the
-defaults apply (`build_capability_host`).
+`to_function_schema` reduces the `args_model` schema to a closed keyword set in a fixed key
+order with sorted enums, and refuses at registration any constraint llama-server's grammar
+cannot express. `refine_schema` may add live detail, such as the light names in the lights
+target description; when the refined schemas cost more than the static ones plus
+`refine_allowance_tokens`, or fail the normaliser, the catalog serves the static ones and logs
+one warning per change.
 
 A spec's `ack` is a phrase of at most five words a voice turn may speak while a slow call runs,
-and its `view` names the screen view the outcome's `data` fills. Replies about outcomes are
-templates (`replies.py`), never model text, so a reply cannot say an action ran when it did not.
+and its `view` names the screen view the outcome's `data` fills (`tool_events.py`). `pinned`
+keeps a tool on the surface whatever the budget; pin a tool that the capability's own ACTIVE
+NOW line points the model at.
 
-### The fast-path grammar and its fixtures
+### Names from Home Assistant
 
-`match_intent(text)` matches a whole `intents.py::normalize_utterance` output against anchored
-rows and returns a `FastIntent` (a tool and unvalidated arguments) or None. The fast path runs
-a call only when exactly one capability matches; with none, or two or more, the utterance goes
-on to routing and the decode (`CapabilityHost._fast_path`). A grammar should match only
-explicit commands: each grammar module's docstring lists its rows and the slot rules that keep
-questions, compound requests and scheduled requests out (for example
-`lights/intents.py`, `music/intents.py`, `alarms/intents.py`).
-
-The fixtures are each grammar's parametrized lists of utterances that must match, with their
-expected intent, and utterances that must not, in `tests/unit/capabilities/<capability>/test_intents.py`
-(for example `MATCHING` and `NOT_MATCHING` in the lights and music tests). Add both kinds for
-every row. `tests/unit/capabilities/test_fast_path_arbitration.py` shows two capabilities
-matching one utterance ("turn off the music" with a light named "Music"), so neither runs.
-
-### The catalog line the decode shows
-
-The decode sees each offered tool as one line, rendered by `schema.py::to_catalog_line` from
-the tool's name, its arguments schema and its description:
-
-```
-lights.power(target?: bedroom|kitchen, on: true|false): turn lights on or off
-```
-
-Optional arguments are marked `?` and enum members are joined by `|`. Keep the description
-short: it is what the model chooses by, and it counts against the token ceiling.
+`HomeRegistry` (`home_registry.py`) keeps the last good snapshot of every entity Home Assistant
+exposes to Assist, read from its `GetLiveContext` tool, of any domain. Lights reads the `light`
+domain (`lights/catalog.py`) to resolve a call's target and to write the names into its tool
+descriptions. A failed or unreadable read keeps the last good snapshot, so a Home Assistant
+restart does not empty the names the model sees.
 
 ### Offline behaviour
 
 Every capability must degrade offline. While a capability is `unavailable` or `disabled`, the
 host's status gate answers each of its calls `unavailable` with the status reason, before policy
-and without calling it, and the templated reply names the reason ("Lights is unavailable:
-connection refused."). A capability whose provider fails during a call returns an
+and without calling it. A capability whose provider fails during a call returns an
 `unavailable` outcome rather than raising: lights catches the MCP connection's errors
 (`lights/capability.py::LightsCapability.invoke`), and music marks Spotify `unreachable`,
 `unavailable` for 60 s and then `degraded` so the next call can find out whether it is back
@@ -121,23 +225,51 @@ connection refused."). A capability whose provider fails during a call returns a
 
 Test a capability through its constructor with fakes, never against a live service:
 `tests/unit/capabilities/fakes.py` (`FakeClock`, `FakePower`, `FakeTiers`, `RecordingEventSink`,
-`ScriptedDecode`, `FakeCapability`), `tests/unit/capabilities/mcp/fake_home_assistant.py` for
-Home Assistant, and an `httpx.MockTransport` for an HTTP API. `FakeClock` moves time only when a
-test calls `advance`, so nothing waits on the wall clock. `tests/unit/conftest.py` sets
+`FakeCapability`), `tests/unit/capabilities/mcp/fake_home_assistant.py` for Home Assistant, and
+an `httpx.MockTransport` for an HTTP API. `FakeClock` moves time only when a test calls
+`advance`, so nothing waits on the wall clock. `tests/unit/conftest.py` sets
 `MIST_EVAL_ISOLATION=1` for every unit test, which stops `build_capability_host` from building
 a host; a test of the assembled host sets it to `0` (see `test_factory.py`'s `enabled` fixture).
 
-## Why a constrained decode, not native tool calls
+## What a capability turn leaves behind
 
-MIST's interactive model is a small local model. A small model chooses better among fewer,
-shorter options, and a short prompt prefills quickly (`decoder.py`). So a routed turn gets a
-separate decode prompt that shares nothing with the main chat prompt (no persona, retrieval or
-profile text): the fixed instructions, a few recent messages, the routed tools' catalog lines
-and the utterance. Its JSON schema becomes a grammar in llama-server, so tool names and enum
-slots are limited to what the turn offers. A decode chooses at most three calls in at most 256
-tokens, and a reply cut off at that bound is refused, never read in part. A call whose
-arguments fail validation gets one repair decode. A failed decode runs no action, and the
-turn goes on as it would without capabilities, with a notice.
+Each call the pipeline handles writes one row to the action log in `capabilities.db`
+(`action_log.py`), which the usage view and residency read; `find_tools` writes none, and
+`confirmation.decide` writes rows only for the calls an approval runs. The turn itself is
+recorded in the event store, and its row's `tool_calls` lists every call the turn made. A
+capability call's entry has `kind` `"capability"` and an `actions` list, one item per record,
+with the tool, the capability, the status and the redacted argument summary. An entry still running when the turn was committed
+has no `actions` and is marked `effect_unknown` (`ConversationHandler.commit_turn`).
+
+The turn's `answered_by` follows from those entries (`conversation_handler.py`,
+`_only_capability_calls`): `"capability"` when the turn made at least one tool call and every
+one was a capability call, `"model"` otherwise. The two cases reach extraction differently:
+
+- A turn whose every tool call is a capability call is skipped by extraction and by every
+  other memory writer (`backend/extraction_backlog/eligibility.py::policy_skip_reason`, skip
+  reason `capability_only`): it holds a command and its outcome, not knowledge.
+- A mixed turn, with capability calls and knowledge calls, reaches extraction with its actions
+  attached as context. The dispatcher builds `ExtractRequest.actions` from the stored row
+  (`backend/extraction_backlog/turn_actions.py`): at most 8 actions in call order, each
+  argument summary cut to 300 characters, no arguments for an `invalid_args` action, and no
+  knowledge call or `effect_unknown` entry. The extraction prompt renders them as a block that
+  says they record what MIST did and are not statements by the user
+  (`backend/knowledge/extraction/prompts.py::render_turn_actions`). The actions travel in
+  extraction contract 1.4.0, and the dispatcher waits rather than dispatch to an older service.
+  The in-process extraction path, used only when no dispatcher is attached, sends no actions
+  and skips every capability-only turn.
+
+The skill fold counts every capability action, capability-only turns included
+(`backend/knowledge/curation/capability_skills.py`). It reads
+`EventStore.list_capability_actions`, which lists the actions of every real-origin turn of the
+current ontology version without the extraction skip. It grows one `MistCapability` per tool
+domain, the tool name before the dot (`clock`, `alarms`, `timers`, `lights`, `music`); the
+meta-tools are not domains. A domain becomes a skill at 3 `ok` actions, as node
+`mist-skill-<domain>` linked from MIST's identity by `HAS_CAPABILITY`; its `example_count` is
+the `ok` count and its `proficiency` the Wilson 95% lower bound of ok over ok plus
+`invalid_args`. Other statuses are not counted. The curation job `capability_skills` runs it
+daily (`build_curation_scheduler` in `factories.py`), and every rebuild runs it again over the
+same log.
 
 ## Records, ringing and fallback
 
@@ -154,9 +286,10 @@ capture (`scripts/backup/stores.py::LIVE_STORE_FILENAMES`):
   60 s) is missed, reason `late`.
 - `RingRouter` (`alarms/ringing.py`) rings each occurrence on the endpoints its `ring_on` names
   (`all` for a new record; a record set again keeps the target it was last armed with,
-  `alarms/records.py`, `ArmRequest`). Today the one endpoint is `desktop`, every connection of the WebSocket,
-  present while a client is connected. When none of the named endpoints is present, the ring
-  goes to every present endpoint instead and a `fallback` event is recorded.
+  `alarms/records.py`, `ArmRequest`). The endpoints are `desktop`, every connection of the
+  WebSocket, present while a client is connected, and one per registered, unrevoked room device
+  (`backend/devices/ring_sink.py`). When none of the named endpoints is present, the ring goes
+  to every present endpoint instead and a `fallback` event is recorded.
 - A ring counts as heard only when an endpoint acknowledges playing it (an `alarm_report` of
   `rang`). One nobody acknowledged ends missed, reason `unheard`, after
   `MIST_ALARM_RING_TIMEOUT_S`.
@@ -171,23 +304,25 @@ from a guessed zone (`factories.py::_user_zone`, `build_capability_host`).
 ## Power levels
 
 The power level is `full`, `low` or `off` (`power.py`). Capabilities read it into every record,
-action-log row and `capabilities_status`, and decide nothing on it. Only the constrained decode
-needs a model: `plan_turn` builds no decode while `decode_available()` is False, which is when
-the `interaction` tier has no provider. Every `pre_llm` step runs at every level, off included,
-so the fast path, ringing alarms and proposal decisions keep working.
+action-log row and `capabilities_status`, and decide nothing on it. `decode_available()`, the
+`capabilities_status` field, reports whether the `interaction` model tier has a provider now.
 
-Until the tier router lands, two stopgaps serve: `GpuYieldPower` reads `full` while gaming mode
-is `normal` and `off` while it is `yielded` or `resume_failed`, so nothing sets `low` yet; and
-`SingleModelTiers` serves both tiers from today's one model, and none at `off`.
+`PowerState` and `TierProviders` are ports, and two stopgaps implement them today:
+`GpuYieldPower` reads `full` while gaming mode is `normal` and `off` while it is `yielded` or
+`resume_failed`, so nothing sets `low` yet; and `SingleModelTiers` serves both tiers from
+today's one model, and none at `off`.
 
-While the level is `off`, every realtime session applies the server's `PowerGate`
-(`backend/realtime/power.py`). A `voice_start` is refused with `power_off` unless spoken commands
-at `off` are allowed and both speech engines are on the CPU. A typed message goes to
-`ConversationHandler.handle_capability_only`, which runs only `pre_llm` and calls no model: a
-message it handles is answered as a normal text turn, and any other gets the events `pre_llm`
-drained for it, such as the `action_resolved` of a proposal the message superseded, and then the
-gate's refusal. The refusal is the yielded message while gaming mode is `yielded`, and names the
-missing model otherwise (`tests/unit/realtime/test_session_power.py`).
+Turns gate on the model tier, not on the level (`backend/realtime/power.py`). While the
+`interaction` tier has no provider, every turn, typed or spoken, gets the refusal and nothing
+else, and is not recorded: capability calls are the model's own tool calls, so without a model
+no command is taken (`PowerGatedResponder`). The refusal is the yielded message while gaming
+mode is `yielded`, and names the missing model otherwise. A `voice_start` is refused with
+`power_off` unless spoken commands at `off` are allowed and both speech engines are on the CPU;
+voice then stays open only to speak the refusal (`tests/unit/realtime/test_session_power.py`).
+
+What runs without a model: alarms and timers ring and time out on schedule, and the client's
+`alarm_action` (stop, snooze, dismiss) and `action_decision` reach the host outside any turn at
+every level (`backend/server.py::_handle_capability_message`).
 
 ## The usage view
 
@@ -206,6 +341,9 @@ body holds names, dates and numbers, never an argument, summary or secret:
 - `alarms`: per day, the counts of `fired`, `stopped`, `timed_out`, `snoozed`, `missed_late`,
   `missed_unheard`, `dismissed`, `reported` and `fallback`.
 
+The `fastpath` source counts rows written before the fast path was removed; no call is recorded
+with it now (`action_log.py::USAGE_SOURCES`, `CapabilityHost.stats`).
+
 With no host the body is `{"enabled": false, "reason": ...}`, and a capabilities database that
 cannot be read gets 503 with `{"error": "store_unavailable"}`.
 
@@ -223,12 +361,7 @@ unset. `.env.example` documents each with its default.
 | `MIST_CAPABILITY_POLICY_FILE` | unset | YAML policy overrides. |
 | `MIST_CAPABILITY_TOOL_TIMEOUT_S` | `8` | Bound on one tool call. |
 | `MIST_CAPABILITY_PROPOSAL_TTL_S` | `60` | How long a proposal waits; at most 600. |
-| `MIST_CAPABILITY_TOOL_TOKEN_BUDGET` | `1200` | The decode prompt's token ceiling. |
-| `MIST_CAPABILITY_FAST_PATH` | `true` | Run the fast path. |
-| `MIST_CAPABILITY_DECODE_TIMEOUT_S` | `10` | Bound on one decode. |
-| `MIST_CAPABILITY_WAKE_WORDS` | `mist,hey mist,ok mist,okay mist` | Leading words stripped before matching. |
-| `MIST_CAPABILITY_ROUTER_STICKY_TURNS` | `2` | Turns a capability stays routed. |
-| `MIST_CAPABILITY_ROUTER_EMBEDDING_THRESHOLD` | unset | Embedding stage threshold; no embedder is wired yet, so the stage stays off. |
+| `MIST_CAPABILITY_RESIDENT_TOKEN_BUDGET` | `3359` | Tokens of capability tool schemas the surface carries before tools go behind discovery; at least 1. |
 | `MIST_ALARM_RING_TIMEOUT_S` | `600` | How long a ring lasts; at most 3600. |
 | `MIST_ALARM_SNOOZE_MINUTES` | `9` | Snooze length, 1 to 60. |
 | `MIST_ALARM_MISSED_GRACE_S` | `900` | How late an alarm may still ring; never under 60 in effect. |
@@ -240,6 +373,12 @@ unset. `.env.example` documents each with its default.
 | `MIST_SPOTIFY_REDIRECT_URI` | `http://127.0.0.1:8888/callback` | The authorization redirect. |
 | `MIST_SPOTIFY_TOKEN_PATH` | `data/secrets/spotify_token.json` | The token file. |
 | `MIST_SPOTIFY_DEVICE` | unset | Where playback goes when no device is active. |
+
+Six variables configured the removed keyword router, decoder and fast path:
+`MIST_CAPABILITY_FAST_PATH`, `MIST_CAPABILITY_DECODE_TIMEOUT_S`, `MIST_CAPABILITY_WAKE_WORDS`,
+`MIST_CAPABILITY_ROUTER_STICKY_TURNS`, `MIST_CAPABILITY_ROUTER_EMBEDDING_THRESHOLD` and
+`MIST_CAPABILITY_TOOL_TOKEN_BUDGET`. They are ignored, whatever their value, and each one set
+is named in one warning per process (`config.py::_INERT_VARIABLES`).
 
 Secret values are registered for redaction and never returned by `GET /capabilities`.
 

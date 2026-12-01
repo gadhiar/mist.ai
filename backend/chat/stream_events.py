@@ -32,9 +32,9 @@ class StreamEvent:
 class Token(StreamEvent):
     """A token of the user-facing response.
 
-    `pass_num=1` for tokens streamed from the initial LLM call. `pass_num=2`
-    for tokens streamed from the post-tool-call final pass (only emitted when
-    the LLM invoked tools mid-turn).
+    `pass_num=1` for tokens streamed from the initial LLM call; `pass_num=N`
+    for the pass after tool round N-1, up to `_MAX_TOOL_ROUNDS` + 1 (emitted
+    only when the LLM invoked tools mid-turn).
 
     `is_error` marks the one Token the pipeline's error path emits ("I
     encountered an error: ..."). It is displayed and recorded like any other

@@ -133,14 +133,13 @@ backend/
 │   ├── host.py                  # CapabilityHost: admits, decides, runs and logs every call
 │   ├── contracts.py             # Capability base class, ToolSpec, outcomes, the turn port
 │   ├── config.py                # Capability environment variables, parsed once
-│   ├── router.py                # Per-turn routing under the token ceiling (at most 2 caps)
-│   ├── decoder.py               # Schema-constrained action decode for a small model
-│   ├── schema.py                # Grammar schemas and catalog lines for tools
-│   ├── intents.py               # Utterance normalisation for the fast-path grammars
+│   ├── catalog.py               # Tool surface under the resident budget; find_tools, use_tool
+│   ├── home_registry.py         # Home Assistant's exposed entities, from GetLiveContext
+│   ├── schema.py                # Native function schemas for tools, grammar-safe
 │   ├── policy.py                # Confirmation policy by tool and call source
-│   ├── proposals.py             # Cross-turn proposals and the yes-or-no matcher
-│   ├── replies.py               # Templated replies, notices and the actions block
-│   ├── power.py                 # Power level and model tiers (stopgaps until the router)
+│   ├── proposals.py             # Cross-turn proposals and the confirmation.decide tool
+│   ├── replies.py               # Templated replies over call outcomes
+│   ├── power.py                 # Power level and model tier ports, with their stopgaps
 │   ├── action_log.py            # One row per call; the per-day usage view
 │   ├── db.py                    # capabilities.db, shared by the capability stores
 │   ├── events.py                # WebSocket protocol 1.4.0 capability payloads
@@ -153,13 +152,11 @@ backend/
 │   │   ├── scheduler.py         # The one writer of occurrence transitions
 │   │   ├── ringing.py           # Endpoint-neutral ringing and fallback
 │   │   ├── notifier.py          # alarm_fired and alarm_state payloads
-│   │   ├── intents.py           # Alarm, timer and clock fast-path rows
 │   │   └── timeparse.py         # Spoken times and repeat rules
 │   ├── lights/                  # Lights over Home Assistant's MCP server
 │   │   ├── capability.py        # LightsCapability over a LightsProvider
 │   │   ├── home_assistant.py    # The Home Assistant provider
-│   │   ├── catalog.py           # Light names and areas from GetLiveContext
-│   │   └── intents.py           # Lights fast-path rows
+│   │   └── catalog.py           # Light targets: the light domain of the home registry
 │   ├── mcp/                     # MCP client: transport protocol, supervised connection
 │   │   ├── connection.py        # McpConnection: reconnects with backoff
 │   │   ├── transport.py         # The McpTransport protocol
@@ -169,8 +166,7 @@ backend/
 │       ├── spotify_api.py       # Web API client and token manager
 │       ├── token_store.py       # The Spotify token file
 │       ├── authorize.py         # One-time PKCE authorization CLI
-│       ├── pkce.py              # PKCE helpers
-│       └── intents.py           # Music fast-path rows
+│       └── pkce.py              # PKCE helpers
 │
 ├── chat/                        # Conversation handling
 │   ├── conversation_handler.py  # Pass-loop + persona + budget + post-filter
@@ -192,6 +188,11 @@ backend/
 │   ├── usage.py                 # Real-origin turns per local day (ADR-042 use metric)
 │   └── status_intervals.py      # Uptime ledger: /health status intervals per local day
 │
+├── extraction_backlog/          # Ordered extraction backlog over the event log; the dispatcher
+│   ├── dispatcher.py            # ExtractionDispatcher: one job in flight, in log order
+│   ├── eligibility.py           # Which logged turns the memory writers skip
+│   └── turn_actions.py          # A turn's capability actions for the extraction request
+│
 ├── llm/                         # LLM provider abstraction
 │   ├── provider.py              # Abstract StreamingLLMProvider
 │   ├── llama_server_provider.py # Primary (Gemma 4 E4B via llama.cpp)
@@ -210,6 +211,7 @@ backend/
 │   ├── curation/                # Dedup, ReconciliationEngine (reconciliation.py,
 │   │                            #   bitemporal C2; replaced conflict_resolver.py),
 │   │                            #   intervals.py, graph writer, regenerator, health
+│   │   └── capability_skills.py # MIST's skills folded from her capability actions
 │   ├── ingestion/               # Markdown ingestion for vector store
 │   ├── retrieval/               # Hybrid retrieval (graph + vector + vault RRF)
 │   ├── regeneration/            # Legacy no-curation replay (quarantined; R1 redesigns)

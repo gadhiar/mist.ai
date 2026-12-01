@@ -19,10 +19,8 @@ from backend.capabilities.action_log import (
 )
 from backend.capabilities.contracts import InvocationContext
 from backend.capabilities.db import CapabilitiesDb
-from backend.capabilities.decoder import ActionDecoder
 from backend.capabilities.host import CapabilityHost, HostSettings
 from backend.capabilities.policy import PolicyTable
-from backend.capabilities.router import RouterConfig, ToolRouter
 from backend.capabilities.secrets import SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
 from backend.errors import CapabilityStoreError
@@ -107,15 +105,10 @@ def _unwritable_path(tmp_path) -> str:
 
 def _host(action_log: ActionLog, capability: FakeCapability) -> CapabilityHost:
     counter = ApproximateTokenCounter()
-    router = ToolRouter(
-        [capability], RouterConfig(token_budget=1200, reserved_tokens=100), counter, None
-    )
     return CapabilityHost(
         [capability],
-        router=router,
         counter=counter,
         policy=PolicyTable.from_specs(capability.tools(), None),
-        decoder=ActionDecoder(),
         secrets=SecretRegistry(),
         action_log=action_log,
         event_sink=RecordingEventSink(),
@@ -593,3 +586,57 @@ class TestUsage:
 
         with pytest.raises(CapabilityStoreError, match="action log"):
             await log.usage(7, UTC, now=NOW)
+
+
+# -- Tool counts -----------------------------------------------------------------------------------
+
+
+class TestToolCounts:
+    @pytest.mark.asyncio
+    async def test_counts_each_tools_rows_at_or_after_since(self, tmp_path):
+        log = ActionLog(CapabilitiesDb(str(tmp_path / "capabilities.db")))
+        since = NOW - timedelta(days=30)
+        await _seed(
+            log,
+            {"tool": "lights.power", "at": since},
+            {"tool": "lights.power", "at": NOW},
+            {"tool": "lights.power", "at": since - timedelta(seconds=1)},
+            {"tool": "timers.start", "at": NOW - timedelta(days=2), "status": "invalid_args"},
+            {"tool": "timers.start", "at": NOW - timedelta(days=31)},
+        )
+
+        assert await log.tool_counts(since) == {"lights.power": 2, "timers.start": 1}
+
+    @pytest.mark.asyncio
+    async def test_a_row_written_in_another_offset_is_compared_as_an_instant(self, tmp_path):
+        log = ActionLog(CapabilitiesDb(str(tmp_path / "capabilities.db")))
+        since = NOW - timedelta(days=30)
+        east = timezone(timedelta(hours=14))
+        # The same instant as one second before `since`, whose text sorts after it.
+        before = (since - timedelta(seconds=1)).astimezone(east)
+        await _seed(log, {"tool": "lights.power", "at": before})
+
+        assert await log.tool_counts(since) == {}
+
+    @pytest.mark.asyncio
+    async def test_an_empty_log_counts_nothing(self, tmp_path):
+        log = ActionLog(CapabilitiesDb(str(tmp_path / "capabilities.db")))
+
+        assert await log.tool_counts(NOW - timedelta(days=30)) == {}
+
+    @pytest.mark.asyncio
+    async def test_an_unopenable_database_raises_a_store_error(self, tmp_path):
+        log = ActionLog(CapabilitiesDb(_unwritable_path(tmp_path)))
+
+        with pytest.raises(CapabilityStoreError):
+            await log.tool_counts(NOW)
+
+    @pytest.mark.asyncio
+    async def test_a_failing_read_raises_a_store_error(self, tmp_path):
+        db = CapabilitiesDb(str(tmp_path / "capabilities.db"))
+        log = ActionLog(db)
+        await log.record(_entry(0))
+        await db.run(lambda conn: conn.execute("DROP TABLE action_log"))
+
+        with pytest.raises(CapabilityStoreError, match="action log"):
+            await log.tool_counts(NOW)

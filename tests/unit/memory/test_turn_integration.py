@@ -1,7 +1,8 @@
 """The memory fetch on every turn: the handler's wiring, the request, the tag and the trace.
 
 `ConversationHandler.attach_memory_read_path` binds a fetcher and a serving resolver. With both
-attached and memory enabled, each turn starts the fetch as a task first in its `try`, sends the
+attached and memory enabled, each turn starts the fetch as a task in its `try`, after reading
+the tool surface its budget is planned against and before the first model pass, sends the
 block as the `memory` part inside the turn's one `<context>` tag, and runs no vault auto-inject.
 These tests drive whole turns through `open_turn` and `stream_turn` with a fake fetcher that
 follows `MemoryFetcher`'s `fetch_outcome` and `repack`, and `FakeStreamingLLMProvider`.
@@ -12,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,7 +22,8 @@ from typing import Any
 
 import pytest
 
-from backend.capabilities.contracts import PreTurnResolution
+from backend.capabilities.catalog import ToolSurface
+from backend.capabilities.contracts import ToolCallResult
 from backend.chat.context_tag import CONTEXT_CLOSE, CONTEXT_OPEN
 from backend.chat.conversation_handler import SPOKEN_REGISTER_TEXT, ConversationHandler
 from backend.chat.mist_context import MistContext
@@ -36,7 +39,7 @@ from backend.chat.turn_scope import TurnDelivery, TurnRequest, TurnScope
 from backend.knowledge.config import ContextBudgetConfig
 from backend.knowledge.models import RetrievalResult
 from backend.knowledge.storage.graph_store import GraphStore
-from backend.llm.models import UsageMetadata
+from backend.llm.models import ToolCall, UsageMetadata
 from backend.memory.block import MemoryBlockBuilder
 from backend.memory.config import MemoryConfig
 from backend.memory.fetcher import FetchOutcome
@@ -206,26 +209,54 @@ class _NoopExtraction:
         return ValidationResult(valid=True, entities=[], relationships=[])
 
 
-class _Port:
-    """A `CapabilityTurnPort` whose `pre_llm` answers every turn with `reply`, or none."""
+_PORT_TOOL = "timers.start"
+_PORT_INDEX = "=== MORE TOOLS ===\nmusic.play: Play music on a speaker."
+_PORT_ACTIVE = "Timer: 9 minutes left."
 
-    def __init__(self, reply: str | None = None) -> None:
-        self.reply = reply
-        self.pre_llm_calls: list[str] = []
+
+class _Port:
+    """A `CapabilityTurnPort` serving one capability tool, `timers.start`, as a native call.
+
+    Its surface carries the tool's schema and an index, and `turn_context` returns
+    `_PORT_ACTIVE`, so a turn's prompt holds everything a host adds to it. `call` records the
+    turn id of each call and answers ok.
+    """
+
+    def __init__(self) -> None:
         self.turn_ids: list[str] = []
 
-    async def pre_llm(
-        self, session_id: str, turn_id: str, utterance: str, *, received_at: float | None = None
-    ) -> PreTurnResolution | None:
-        self.pre_llm_calls.append(utterance)
+    def tool_surface(self) -> ToolSurface:
+        schema = {
+            "type": "function",
+            "function": {
+                "name": _PORT_TOOL,
+                "description": "Start a timer.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+        return ToolSurface(schemas=(schema,), index=_PORT_INDEX, fingerprint="fp-timers")
+
+    def turn_context(self, session_id: str) -> str | None:
+        return _PORT_ACTIVE
+
+    def owns(self, tool_name: str) -> bool:
+        return tool_name == _PORT_TOOL
+
+    def owner(self, call: ToolCall, session_id: str) -> str | None:
+        return "alarms" if call.name == _PORT_TOOL else None
+
+    async def call(
+        self,
+        session_id: str,
+        turn_id: str,
+        utterance: str,
+        call: ToolCall,
+        *,
+        call_index: int,
+        received_at: float | None = None,
+    ) -> ToolCallResult:
         self.turn_ids.append(turn_id)
-        # A real port awaits its router; the fetch task runs meanwhile.
-        await asyncio.sleep(0)
-        if self.reply is None:
-            return None
-        return PreTurnResolution(
-            handled=True, reply=self.reply, remainder=None, records=(), events=()
-        )
+        return ToolCallResult(content='{"status":"ok"}', records=(), events=())
 
     def static_sentence(self) -> str:
         return "Actions run only through the action system."
@@ -233,29 +264,14 @@ class _Port:
     def redact(self, text: str) -> str:
         return text
 
-    def record_turn(self, session_id: str, used: Any) -> None:
-        return None
-
     def drain_events(self, session_id: str) -> list[dict[str, object]]:
         return []
 
 
-class _YesThenModel(_Port):
-    """A port that answers a leading "yes" and leaves the rest of the words to the model."""
-
-    async def pre_llm(
-        self, session_id: str, turn_id: str, utterance: str, *, received_at: float | None = None
-    ) -> PreTurnResolution | None:
-        await super().pre_llm(session_id, turn_id, utterance, received_at=received_at)
-        if len(self.pre_llm_calls) > 1:
-            return None
-        return PreTurnResolution(
-            handled=True,
-            reply="Done.",
-            remainder=utterance.removeprefix("yes and "),
-            records=(),
-            events=(),
-        )
+def _tool_call_pass() -> ScriptedPass:
+    """A pass that asks for the port's tool and says nothing."""
+    call = ToolCall(id="call-1", name=_PORT_TOOL, arguments={"minutes": 10})
+    return ScriptedPass(tool_calls=[call], finish_reason="tool_calls")
 
 
 class _HydrationClock:
@@ -280,7 +296,9 @@ def _handler(
     placement: str = "user_prefix",
     now_fn: Any = None,
     vault_root: Path | None = None,
+    script: list[ScriptedPass] | None = None,
 ) -> tuple[ConversationHandler, FakeStreamingLLMProvider, _Retriever]:
+    """A handler whose model answers `passes` turns with text, or plays `script` when given."""
     if vault_root is not None:
         config = build_test_config(
             vault_root=str(vault_root), vault_enabled=True, vault_user_id="user"
@@ -292,7 +310,9 @@ def _handler(
     config.context_budget = ContextBudgetConfig(context_window=32768, delta_placement=placement)
     config.memory = replace(MemoryConfig(), enabled=memory_enabled)
     provider = FakeStreamingLLMProvider(
-        [
+        script
+        if script is not None
+        else [
             ScriptedPass(chunks=[f"Reply {n} is here."], usage=UsageMetadata(prompt_tokens=900 + n))
             for n in range(1, passes + 1)
         ]
@@ -381,6 +401,11 @@ async def _wait_for(event: asyncio.Event) -> None:
     await asyncio.wait_for(event.wait(), timeout=5)
 
 
+async def _until(condition: Callable[[], bool]) -> None:
+    while not condition():
+        await asyncio.sleep(0)
+
+
 # --- Wiring ---------------------------------------------------------------------------------
 
 
@@ -409,9 +434,17 @@ class TestWiring:
 
 class TestFetchTask:
     @pytest.mark.asyncio
-    async def test_the_fetch_starts_before_the_dispatch_gate_and_the_capability_step(self) -> None:
-        fetcher = FakeFetcher()
-        handler, provider, _ = _handler(fetcher=fetcher)
+    async def test_the_fetch_starts_before_the_first_pass_and_every_pass_carries_the_block(
+        self,
+    ) -> None:
+        # A held turn: pass 1 asks for a capability tool, which waits at the dispatch gate;
+        # pass 2 reads its result. The fetch starts before pass 1, and the memory part
+        # stays in the final user message of both passes.
+        fetcher = FakeFetcher(hold=True)
+        handler, provider, _ = _handler(
+            fetcher=fetcher,
+            script=[_tool_call_pass(), ScriptedPass(chunks=["Timer set."])],
+        )
         port = _Port()
         handler.attach_capability_host(port)  # type: ignore[arg-type]
         scope = _open(handler, held=True)
@@ -420,12 +453,19 @@ class TestFetchTask:
         await _wait_for(fetcher.started)
 
         assert len(fetcher.requests) == 1
-        assert port.pre_llm_calls == []
         assert provider.calls == []
+        fetcher.release.set()
+        await asyncio.wait_for(_until(lambda: len(provider.calls) == 1), timeout=5)
+        await asyncio.sleep(0.01)
+        assert port.turn_ids == [], "the held call ran before the dispatch gate opened"
         scope.dispatch_gate.set()
         events = await asyncio.wait_for(task, timeout=5)
         assert isinstance(events[-1], Complete)
-        assert port.pre_llm_calls == ["where does the user work these days"]
+        assert len(port.turn_ids) == 1
+        assert len(provider.calls) == 2
+        for request in provider.calls:
+            final = next(m["content"] for m in reversed(request.messages) if m["role"] == "user")
+            assert final.index(CONTEXT_OPEN) < final.index(_BLOCK) < final.index(CONTEXT_CLOSE)
 
     @pytest.mark.asyncio
     async def test_the_fetch_is_awaited_before_the_prompt_is_built(self) -> None:
@@ -544,7 +584,7 @@ class TestRequest:
         if "host" in setup:
             port = _Port()
             handler.attach_capability_host(port)  # type: ignore[arg-type]
-            markers.append(port.static_sentence())
+            markers.extend([port.static_sentence(), _PORT_INDEX, _PORT_ACTIVE])
         if "register_prompt" in setup:
             handler._register_prompt = "Speak plainly and briefly."
             markers.append("Speak plainly and briefly.")
@@ -813,41 +853,6 @@ class TestPowerOff:
         assert (memory["ran"], memory["skip_reason"], memory["level"]) == (False, "off", "off")
 
 
-class TestCapabilityAnswered:
-    @pytest.mark.asyncio
-    async def test_an_answered_turn_cancels_the_fetch_and_records_the_skip(self) -> None:
-        fetcher = FakeFetcher(hold=True)
-        handler, provider, _ = _handler(fetcher=fetcher)
-        handler.attach_capability_host(_Port("Timer set for ten minutes."))  # type: ignore[arg-type]
-        scope = _open(handler, "set a timer for ten minutes")
-
-        events = await asyncio.wait_for(_drain(handler, scope), timeout=5)
-
-        assert fetcher.cancelled
-        assert provider.calls == []
-        tokens = [event.text for event in events if isinstance(event, Token)]
-        assert "".join(tokens) == "Timer set for ten minutes."
-        assert scope.trace is not None
-        memory = scope.trace.build()["memory"]
-        assert (memory["ran"], memory["skip_reason"]) == (False, "capability_answered")
-        assert (memory["level"], memory["tier"]) == ("full", "top")
-        # One empty event follows the template's reply, saying why the turn carried nothing.
-        [event] = _memory_events(events)
-        last_token = max(i for i, e in enumerate(events) if isinstance(e, Token))
-        assert last_token < events.index(event) < len(events) - 1
-        assert isinstance(events[-1], Complete)
-        assert event == MemoryContextEvent(
-            turn_id=event.turn_id,
-            level="full",
-            tier="top",
-            budget_tokens=0,
-            tokens=0,
-            degraded_reason="capability_answered",
-            items=(),
-            standing=(),
-        )
-
-
 # --- The client event -----------------------------------------------------------------------
 
 
@@ -865,8 +870,12 @@ _SELF_MODEL = StandingSource(kind="self_model", ref="mist-identity")
 class TestMemoryContextEvent:
     @pytest.mark.asyncio
     async def test_one_event_carries_the_fetch_before_the_first_token(self) -> None:
+        # A tool-call turn, so the port sees the turn id the event must carry.
         fetcher = FakeFetcher()
-        handler, _, _ = _handler(fetcher=fetcher)
+        handler, _, _ = _handler(
+            fetcher=fetcher,
+            script=[_tool_call_pass(), ScriptedPass(chunks=["Timer set."])],
+        )
         port = _Port()
         handler.attach_capability_host(port)  # type: ignore[arg-type]
 
@@ -967,24 +976,6 @@ class TestMemoryContextEvent:
         assert (event.level, event.tier, event.budget_tokens) == ("off", "top", 0)
         assert (event.items, event.tokens, event.degraded_reason) == ((), 0, None)
         assert event.standing == (_SELF_MODEL,)
-
-    @pytest.mark.asyncio
-    async def test_after_a_yes_with_a_remainder_the_event_precedes_the_models_tokens(
-        self,
-    ) -> None:
-        handler, _, _ = _handler(fetcher=FakeFetcher())
-        port = _YesThenModel()
-        handler.attach_capability_host(port)  # type: ignore[arg-type]
-
-        _, events = await _turn(handler, "yes and where does the user work")
-
-        # The template's reply to the "yes" streams first; the model's tokens follow the event.
-        [event] = _memory_events(events)
-        at = events.index(event)
-        before = "".join(e.text for e in events[:at] if isinstance(e, Token))
-        after = "".join(e.text for e in events[at:] if isinstance(e, Token))
-        assert (before, after.strip()) == ("Done.", "Reply 1 is here.")
-        assert len(event.items) == 1
 
     @pytest.mark.asyncio
     async def test_each_turn_yields_its_own_event(self) -> None:

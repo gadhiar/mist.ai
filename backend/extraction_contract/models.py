@@ -26,7 +26,10 @@ from pydantic import BaseModel, Field
 # ResultStamps.serving_identity, InfoResponse.serving_identity with its
 # components and error, ServiceStatus.serving_identity and
 # CutoverStatus.target_serving_identity, all optional.
-CONTRACT_VERSION = "1.3.0"
+# 1.4.0: additive -- ExtractRequest.actions, a turn's capability actions as
+# Stage 2 context, default empty. A 1.3.0 service ignores the field, so the
+# dispatcher waits on a service below 1.4.0 rather than send actions it drops.
+CONTRACT_VERSION = "1.4.0"
 CONTRACT_MAJOR = 1
 
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
@@ -104,8 +107,35 @@ class DerivationInput(BaseModel):
     assistant_response: str = ""
 
 
+class TurnAction(BaseModel):
+    """One capability action MIST took on the turn, at the user's request (contract 1.4.0).
+
+    Built from the turn row by `backend.extraction_backlog.turn_actions`. It
+    records what MIST did or tried, never something the user said, so the
+    engine frames it as Stage 2 context and extracts nothing from it alone.
+
+    Attributes:
+        tool: The tool that ran, e.g. "alarms.set".
+        arguments: The tool's redacted `args_summary`, at most about 300
+            characters; "" for an `invalid_args` action, whose recorded
+            arguments can be the model's raw text.
+        status: The `OutcomeStatus` value the action recorded. A call past the
+            turn's tool round limit records no action, so "not_run", which only
+            its tool result carries, never reaches this field.
+    """
+
+    tool: str
+    arguments: str
+    status: str
+
+
 class ExtractRequest(BaseModel):
-    """Request body for the extraction service's extract endpoint."""
+    """Request body for the extraction service's extract endpoint.
+
+    Attributes:
+        actions: The turn's capability actions, in call order (contract
+            1.4.0). Empty renders every request exactly as 1.3.0 did.
+    """
 
     contract_version: str
     job_id: str
@@ -119,6 +149,7 @@ class ExtractRequest(BaseModel):
     conversation_history: list[HistoryMessage]
     expect: ExpectStamps
     derivation: DerivationInput | None = None
+    actions: list[TurnAction] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

@@ -44,6 +44,7 @@ from backend.knowledge.extraction_cache import OUTCOME_EXTRACTED, OUTCOME_SKIPPE
 from backend.knowledge.regeneration.log_regenerator import LogRegenerator
 from backend.knowledge.regeneration.rebuild_journal import NullRebuildJournal
 from tests.mocks.seeder import FakeStagingSeeder
+from tests.unit.knowledge.regeneration.test_rebuild_skill_fold import FakeSkillFold, SkillGraph
 
 # Must match REBUILD_ARGS["epoch"] in test_replay_runs_stages.py exactly: the turn
 # seeded below is filtered by `epoch["ontology_version"]` and looked up in the
@@ -242,6 +243,12 @@ def regenerator_factory():
             a single Technology entity when cached_outcome is OUTCOME_EXTRACTED.
         relationships: overrides the cached (raw Stage-2) relationships list.
             Defaults to `[]`.
+        event_store / extraction_cache / journal: replace the one-turn world's
+            stores and the `NullRebuildJournal`, for a test that needs a log of
+            its own (test_rebuild_skill_fold.py's capability log).
+        skill_fold / staging_executor: the capability skill fold and the graph
+            it runs on. Default to `FakeSkillFold` (sharing `order_sink`) and an
+            empty `SkillGraph`.
     """
 
     def _build(
@@ -258,6 +265,11 @@ def regenerator_factory():
         seed_nodes: int = 21,
         embedding_gate_passed: bool = True,
         embedding_examined: int = 21,
+        event_store: EventStore | None = None,
+        extraction_cache: ExtractionCache | None = None,
+        journal: Any = None,
+        skill_fold: Any = None,
+        staging_executor: Any = None,
     ) -> LogRegenerator:
         if stage_sink is not None:
             confidence_scorer: Any = _RecordingConfidenceScorer(stage_sink)
@@ -270,16 +282,20 @@ def regenerator_factory():
             normalizer = EntityNormalizer(embedding_generator=llm, executor=llm)
             validator = ExtractionValidator()
 
-        return LogRegenerator(
-            event_store=_build_event_store(utterance=utterance),
-            extraction_cache=_build_cache(
+        if event_store is None:
+            event_store = _build_event_store(utterance=utterance)
+        if extraction_cache is None:
+            extraction_cache = _build_cache(
                 outcome=cached_outcome,
                 skip_reason=skip_reason,
                 entities=entities,
                 relationships=relationships,
-            ),
+            )
+        return LogRegenerator(
+            event_store=event_store,
+            extraction_cache=extraction_cache,
             staging_curation_pipeline=_ContentRecordingCurationPipeline(order_sink=order_sink),
-            journal=NullRebuildJournal(),
+            journal=journal if journal is not None else NullRebuildJournal(),
             staging_seeder=FakeStagingSeeder(
                 order_sink=order_sink,
                 stamps=seed_stamps,
@@ -291,6 +307,12 @@ def regenerator_factory():
             temporal_resolver=temporal_resolver,
             normalizer=normalizer,
             validator=validator,
+            # Most tests here drive the replay and take a fold that records its
+            # run; test_rebuild_skill_fold.py passes the real one or a raising one.
+            staging_skill_fold=(
+                skill_fold if skill_fold is not None else FakeSkillFold(order_sink=order_sink)
+            ),
+            staging_executor=staging_executor if staging_executor is not None else SkillGraph(),
         )
 
     return _build

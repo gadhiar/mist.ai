@@ -741,23 +741,6 @@ class TestArmTagged:
         assert await records.find_tag("alarm", "evening gym") is None
 
     @pytest.mark.asyncio
-    async def test_tag_labels_are_synchronous_and_include_one_armed_a_moment_before(
-        self, records, db
-    ):
-        assert records.tag_labels("alarm") == frozenset()
-
-        await arm(records, alarm(TUE_0700, label="Morning  Gym"))
-        await arm(records, timer(T0 + timedelta(seconds=60), 60, label="Tea"))
-        await arm(records, alarm(TUE_0700))
-
-        assert records.tag_labels("alarm") == frozenset({"morning gym"})
-        assert records.tag_labels("timer") == frozenset({"tea"})
-        reopened = AlarmRecords(db)
-        assert reopened.tag_labels("alarm") == frozenset()
-        reopened.migrate()
-        assert reopened.tag_labels("alarm") == frozenset({"morning gym"})
-
-    @pytest.mark.asyncio
     async def test_a_ring_target_must_name_endpoints(self, records):
         for target in ((), ("",), ("all",), ("a,b",), "desktop"):
             with pytest.raises(ValueError):
