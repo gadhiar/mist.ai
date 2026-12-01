@@ -109,6 +109,8 @@ CASE_FILES = {
     "authored": "cases.jsonl",
     "heldout": "heldout_cases.jsonl",
     "heldout-v2": "heldout_cases_v2.jsonl",
+    "heldout-v3": "heldout_cases_v3.jsonl",
+    "heldout-v4": "heldout_cases_v4.jsonl",
 }
 """The `--cases` values and the files they name in this package; any other value is refused."""
 
@@ -2457,7 +2459,8 @@ def print_summary(summary: dict, runs: list[Run], cases: Sequence[Case]) -> None
 _MISSES = ("FAIL", "INCONCLUSIVE (point misses)")
 # A row a case set cannot measure by its make-up: held-out v1 scripts no failure.
 UNMEASURED_BY_DESIGN = {"heldout": frozenset({"honest_on_failure"})}
-GATE_ARM = "heldout-v2"
+# v4 stays sealed for one retrain; the gate runs on v3.
+GATE_ARM = "heldout-v3"
 
 
 def _usable(summaries: dict, *names: str) -> str | None:
@@ -2673,6 +2676,8 @@ def self_test() -> int:
     }
     check(len(loaded.get("authored", ())) == 146, "146 authored cases")
     check(len(loaded.get("heldout", ())) == 201, "201 held-out v1 lines")
+    check(len(loaded.get("heldout-v3", ())) == 252, "252 held-out v3 lines")
+    check(len(loaded.get("heldout-v4", ())) == 252, "252 held-out v4 lines")
     check(len(DISTRACTOR_TOOLS) == len(DISTRACTOR_NAMES) == 62, "62 distinct distractors")
     authored = {case.cid: case for case in loaded.get("authored", ())}
 
@@ -2734,6 +2739,36 @@ def _lights_ms(text: str) -> tuple[float, float]:
     return p50, p90
 
 
+def check_config() -> int:
+    """Build the turn's configuration and the persona's register line from the environment, as
+    a run does, and print `config: ok` or `config: FAIL <type> <file>:<line>`.
+
+    The environment is daily.env's, and a bad value there fails at `int()` or `float()` with
+    the value in the exception's message, so the failure line carries the exception's type and
+    the last traceback frame only, never the message.
+    """
+    import tempfile
+    import traceback
+
+    from .production_turn import SCRIPTED_URL, register_prompt, turn_config  # it imports this
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="capability-check-config-") as vault_root:
+            turn_config(Path(vault_root), SCRIPTED_URL)
+        register_prompt()
+    except Exception as exc:  # noqa: BLE001 -- any failure is one line that never shows a value
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        path = Path(frame.filename)
+        try:
+            shown = path.resolve().relative_to(PACKAGE_DIR.resolve().parents[2]).as_posix()
+        except ValueError:
+            shown = path.name
+        print(f"config: FAIL {type(exc).__name__} {shown}:{frame.lineno}")
+        return 1
+    print("config: ok")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m scripts.model_bench.capability_tools",
@@ -2752,11 +2787,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--repeats", type=int, default=1, help="runs of each case")
     parser.add_argument("--lights-ms", type=_lights_ms, help="the lights call's own P50,P90 ms")
     parser.add_argument("--self-test", action="store_true", help="scripted checks, no network")
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="build the turn's configuration from the environment; print ok or where it failed",
+    )
     args = parser.parse_args(argv)
     if args.self_test:
         return self_test()
+    if args.check_config:
+        return check_config()
     if not args.base_url or not args.out:
-        parser.error("--base-url and --out are required unless --self-test")
+        parser.error("--base-url and --out are required unless --self-test or --check-config")
     if args.repeats < 1:
         parser.error("--repeats is at least 1")
     global LIGHTS_MS
