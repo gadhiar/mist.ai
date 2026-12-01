@@ -134,7 +134,7 @@ class FakePersona:
         self.profile = profile
 
     @classmethod
-    def load(cls, root: Path, profile: str) -> FakePersona:
+    def load(cls, root: Path, profile: str, style: str = "production") -> FakePersona:
         return cls(profile)
 
     def prompt_line(self) -> str:

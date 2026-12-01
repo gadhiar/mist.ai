@@ -109,6 +109,25 @@ class TestFallbackTurns:
         assert FALLBACK_SYSTEM_PROMPT.startswith("You are M.I.S.T, a helpful voice assistant")
         assert FALLBACK_SYSTEM_PROMPT.endswith("thorough when needed.")
 
+    async def test_the_fallback_prompt_is_pinned_byte_for_byte(self):
+        expected = """You are M.I.S.T, a helpful voice assistant and friend to your creator.
+
+Response Guidelines:
+- For simple questions or greetings: 1-3 sentences (brief and direct)
+- For requests asking for multiple items, stories, examples, or detailed explanations: provide complete, thorough responses
+- When user says "give me N things/stories/examples", provide all N items fully
+- When user asks "explain" or "tell me about", give comprehensive answers
+- Use a warm, friendly tone suitable for spoken conversation
+- Always prioritize correctness, accuracy, and thoroughness
+- Don't artificially truncate content the user explicitly requested
+
+Match your response depth to what the user is asking for - be concise when appropriate, thorough when needed."""  # noqa: E501
+
+        assert FALLBACK_SYSTEM_PROMPT.splitlines()[0] == (
+            "You are M.I.S.T, a helpful voice assistant and friend to your creator."
+        )
+        assert expected == FALLBACK_SYSTEM_PROMPT
+
 
 class TestOpenAndCommit:
     async def test_opening_and_committing_neither_count_nor_warn(self, caplog):

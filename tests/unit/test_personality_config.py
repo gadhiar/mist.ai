@@ -1,5 +1,6 @@
-"""Tests for personality config loading and system prompt templating."""
+"""Tests for the repository's personality config and the prompt lines it renders."""
 
+import re
 from pathlib import Path
 
 import yaml
@@ -18,43 +19,6 @@ def _load_personality(profile_name: str) -> dict:
         return yaml.safe_load(f) or {}
 
 
-def _build_voice_system_prompt(personality: dict) -> str:
-    """Build voice system prompt from personality config."""
-    if not personality:
-        return (
-            "You are M.I.S.T, a helpful voice assistant. "
-            "Keep responses concise and conversational."
-        )
-
-    name = personality.get("name", "M.I.S.T")
-    style = personality.get("speaking_style", "").strip()
-    openers = personality.get("characteristic_openers", [])
-    mannerisms = personality.get("mannerisms", [])
-    address_form = personality.get("address_form")
-
-    parts = [f"You are {name}, a personal AI assistant."]
-
-    if address_form:
-        parts.append(f"\nAddress the user as {address_form}.")
-
-    if style:
-        parts.append(f"\nSpeaking style: {style}")
-
-    if openers:
-        opener_list = "\n".join(f"- {o}" for o in openers)
-        parts.append(
-            "\nWhen responding, begin with a brief acknowledgment or "
-            "opening phrase before your main answer. Examples of "
-            f"characteristic openers you use:\n{opener_list}"
-        )
-
-    if mannerisms:
-        mannerism_list = "\n".join(f"- {m}" for m in mannerisms)
-        parts.append(f"\nAdditional guidelines:\n{mannerism_list}")
-
-    return "\n".join(parts)
-
-
 class TestPersonalityConfig:
     """Test personality config loading and prompt generation."""
 
@@ -65,10 +29,15 @@ class TestPersonalityConfig:
     def test_mist_has_required_fields(self):
         config = _load_personality("mist")
         assert config.get("name") == "M.I.S.T"
-        assert "characteristic_openers" in config
-        assert "speaking_style" in config
-        assert "mannerisms" in config
-        assert len(config["characteristic_openers"]) >= 3
+        assert isinstance(config["character"], str)
+        assert config["character"].strip()
+        assert isinstance(config["voice_guide"], list)
+        assert len(config["voice_guide"]) == 8
+        assert all(isinstance(line, str) and line.strip() for line in config["voice_guide"])
+
+    def test_mist_drops_the_keys_no_code_reads(self):
+        config = _load_personality("mist")
+        assert set(config) == {"name", "address_form", "character", "voice_guide"}
 
     def test_mist_addresses_the_user_as_boss(self):
         config = _load_personality("mist")
@@ -78,26 +47,25 @@ class TestPersonalityConfig:
         line = PersonaRegister.load(VOICE_PROFILES_DIR, "mist").prompt_line()
         assert line.count("boss") == 1
 
-    def test_mist_openers_are_short(self):
-        """Openers must be short enough for fast first TTS."""
+    def test_mist_guide_names_the_address_form_on_one_line(self):
         config = _load_personality("mist")
-        for opener in config["characteristic_openers"]:
-            assert len(opener) <= 40, (
-                f"Opener too long for first-utterance priming: "
-                f"'{opener}' ({len(opener)} chars, max 40)"
-            )
+        holding = [line for line in config["voice_guide"] if "{address_form}" in line]
+        assert len(holding) == 1
 
-    def test_mist_prompt_generation(self):
+    def test_no_guide_entry_or_character_holds_three_capitals_in_a_row(self):
+        """Capitals for emphasis read as shouting to the model; the guide uses none."""
         config = _load_personality("mist")
-        prompt = _build_voice_system_prompt(config)
-        assert "M.I.S.T" in prompt
-        assert "opening phrase" in prompt
+        for text in [config["character"], *config["voice_guide"]]:
+            assert not re.search(r"[A-Z]{3,}", text), text
+
+    def test_mist_voice_guide_prompt_line_holds_the_character_and_every_line(self):
+        config = _load_personality("mist")
+        line = PersonaRegister.load(VOICE_PROFILES_DIR, "mist", style="voice_guide").prompt_line()
+        assert line.startswith(config["character"] + "\n\nHow you talk:\n")
+        assert line.count("\n- ") == len(config["voice_guide"])
+        assert line.count("boss") == 1
+        assert "{address_form}" not in line
 
     def test_mist_is_the_only_personality(self):
         profiles = sorted(p.name for p in VOICE_PROFILES_DIR.iterdir() if p.is_dir())
         assert profiles == ["mist"]
-
-    def test_empty_personality_fallback(self):
-        prompt = _build_voice_system_prompt({})
-        assert "M.I.S.T" in prompt
-        assert "concise" in prompt

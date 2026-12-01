@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from backend.chat.session_synthesizer import SessionSynthesis
     from backend.knowledge.models import DocumentChunk, VectorSearchResult
     from backend.llm.models import LLMRequest, LLMResponse
+    from backend.vault.sidecar_index import SessionNoteRow
 
 
 class GraphConnection(Protocol):
@@ -155,6 +156,10 @@ class SidecarIndexProtocol(Protocol):
 
     async def path_texts_readonly(self, paths: Collection[str]) -> dict[str, str]:
         """Each held path's chunks joined in chunk order, on that read-only connection."""
+        ...
+
+    async def session_notes_readonly(self, stems: Collection[str]) -> list[SessionNoteRow]:
+        """Completed session notes whose file name is one of `stems`, on that connection."""
         ...
 
     def chunk_count(self) -> int: ...

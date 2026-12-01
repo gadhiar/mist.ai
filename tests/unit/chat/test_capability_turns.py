@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from types import SimpleNamespace
@@ -29,11 +30,13 @@ from backend.capabilities.contracts import (
     ToolOutcome,
 )
 from backend.chat.context_budget import ContextBudgetPlanner, TurnDeltaPart
+from backend.chat.context_tag import CONTEXT_CLOSE, CONTEXT_OPEN, wrap_context
 from backend.chat.conversation_handler import (
     KNOWLEDGE_TOOL_SCHEMAS,
     ConversationHandler,
     _capability_tool_events,
     _render_turn_delta,
+    active_part,
 )
 from backend.chat.stream_events import Complete, StreamEvent, Token, WSEvent
 from backend.chat.turn_scope import TurnRequest, TurnScope
@@ -536,7 +539,7 @@ ACTIVE = "Timer: 9 minutes left.\nMIST asked: turn off the porch lights."
 
 
 class TestActiveNow:
-    """The host's `turn_context` is the `active` delta block, `=== ACTIVE NOW ===`."""
+    """The host's `turn_context` is the `active` delta part, behind `Active now:` in the tag."""
 
     @pytest.mark.asyncio
     async def test_the_block_is_in_the_final_user_message_of_every_pass(self):
@@ -553,7 +556,12 @@ class TestActiveNow:
             for r in provider.calls
         ]
         assert len(finals) == 2
-        assert all(f"=== ACTIVE NOW ===\n{ACTIVE}" in final for final in finals)
+        for final in finals:
+            assert (
+                final.index(CONTEXT_OPEN)
+                < final.index(f"\nActive now:\n{ACTIVE}\n")
+                < final.index(CONTEXT_CLOSE)
+            )
         assert host.context_reads == ["s1"]
 
     @pytest.mark.asyncio
@@ -564,14 +572,14 @@ class TestActiveNow:
         await collect(handler, "hi")
 
         assert host.context_reads == ["s1"]
-        assert all("ACTIVE NOW" not in str(m["content"]) for m in provider.calls[0].messages)
+        assert all("Active now:" not in str(m["content"]) for m in provider.calls[0].messages)
 
     def test_it_follows_memory_and_precedes_the_spoken_register(self):
         from backend.chat.conversation_handler import _DELTA_ORDER
 
         parts = [
             TurnDeltaPart(kind="register", text="Be brief.", prunable=False),
-            TurnDeltaPart(kind="active", text=ACTIVE, prunable=False),
+            active_part(ACTIVE),
             TurnDeltaPart(kind="retrieval", text="A note.", prunable=True),
             TurnDeltaPart(kind="clock", text="It is 09:30.", prunable=False),
             TurnDeltaPart(kind="memory", text="A memory.", prunable=True),
@@ -581,13 +589,13 @@ class TestActiveNow:
 
         _messages, delta_text = _render_turn_delta(parts, "hello", "user_prefix")
 
-        assert delta_text == (
-            "=== CURRENT TIME ===\nIt is 09:30.\n\n"
-            "=== INTERRUPTION ===\nCut off.\n\n"
-            "=== RETRIEVED CONTEXT ===\nA note.\n\n"
-            "=== MEMORY ===\nA memory.\n\n"
-            f"=== ACTIVE NOW ===\n{ACTIVE}\n\n"
-            "=== SPOKEN REPLY ===\nBe brief."
+        assert delta_text == wrap_context(
+            "It is 09:30.\n\n"
+            "Cut off.\n\n"
+            "A note.\n\n"
+            "A memory.\n\n"
+            f"Active now:\n{ACTIVE}\n\n"
+            "Be brief."
         )
 
     @pytest.mark.asyncio
@@ -597,15 +605,16 @@ class TestActiveNow:
         handler, provider, _store = make_handler(
             [ScriptedPass(chunks=["Hi."])], host=host, planner=True
         )
+        handler.config.date_line = False  # the active part alone is this test's input
 
         await collect(handler, "hi")
 
         planner = handler._budget_planner
         assert isinstance(planner, SpyPlanner)
         assert planner.delta_parts == [
-            [TurnDeltaPart(kind="active", text=long_active, prunable=False)]
+            [TurnDeltaPart(kind="active", text=f"Active now:\n{long_active}", prunable=False)]
         ]
-        assert f"=== ACTIVE NOW ===\n{long_active}" in provider.calls[0].messages[-1]["content"]
+        assert f"Active now:\n{long_active}" in provider.calls[0].messages[-1]["content"]
 
     def test_an_active_part_takes_its_whole_size_from_the_retrieval_budget(self):
         planner = ContextBudgetPlanner(build_test_config().context_budget)
@@ -1218,17 +1227,27 @@ class TestDecideProposal:
         assert history(handler) == [
             ("user", "turn off the bedroom lights"),
             ("assistant", "Should I turn them off?"),
-            ("user", "(Approved on screen.)"),
+            ("user", wrap_context("Approved on screen.")),
             ("assistant", "Bedroom lights off."),
             ("user", "thanks"),
             ("assistant", "Sure."),
         ]
         sent = [(m["role"], m["content"]) for m in provider.calls[1].messages][-3:]
-        assert sent == [
-            ("user", "(Approved on screen.)"),
+        assert sent[:2] == [
+            ("user", wrap_context("Approved on screen.")),
             ("assistant", "Bedroom lights off."),
-            ("user", "thanks"),
         ]
+        # The words go unchanged after a tag that holds only the date line.
+        role, content = sent[2]
+        assert role == "user"
+        tag, separator, words = content.rpartition("\n\n")
+        assert (separator, words) == ("\n\n", "thanks")
+        assert tag.startswith(f"{CONTEXT_OPEN}\n")
+        assert tag.endswith(f"\n{CONTEXT_CLOSE}")
+        assert re.fullmatch(
+            r"Today is [A-Z][a-z]+day, \d{1,2} [A-Z][a-z]+ \d{4}\.",
+            tag[len(CONTEXT_OPEN) + 1 : -len(CONTEXT_CLOSE) - 1],
+        )
 
     @pytest.mark.asyncio
     async def test_unresolved_decision_sends_nothing_and_queues_nothing(self):

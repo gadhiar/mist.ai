@@ -13,10 +13,12 @@ from pathlib import Path
 
 import pytest
 
+from backend.chat.context_tag import CONTEXT_OPEN
 from backend.chat.conversation_handler import (
     _STATIC_IDENTITY_HEADER,
     _STATIC_SYSTEM_TEMPLATE_BODY,
     KNOWLEDGE_TOOL_SCHEMAS,
+    clock_part,
 )
 from scripts.model_bench.capability_tools import harness as h
 
@@ -279,7 +281,9 @@ def test_the_seeded_states_show_in_active_now() -> None:
         send, bodies, _left = h.scripted(["Okay."])
         asyncio.run(h.run_case(send, authored[cid], arm="test", discovery=False))
         user = bodies[0]["messages"][-1]["content"]
-        assert h.ACTIVE_LABEL in user and words in user.casefold()
+        assert user.startswith(f"{CONTEXT_OPEN}\n")
+        assert clock_part(h.PROBE_NOW.date()).text in user
+        assert "\nActive now:\n" in user and words in user.casefold()
 
 
 def test_a_failing_case_makes_every_validated_call_unavailable() -> None:

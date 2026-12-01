@@ -99,14 +99,15 @@ from backend.capabilities.music.spotify_api import (
 from backend.capabilities.policy import PolicyTable
 from backend.capabilities.proposals import CONFIRM_TOOL
 from backend.capabilities.secrets import SecretRegistry
-from backend.chat.context_budget import ApproximateTokenCounter
+from backend.chat.context_budget import ApproximateTokenCounter, TurnDeltaPart
 from backend.chat.conversation_handler import (
-    _DELTA_LABELS,
     _STATIC_IDENTITY_HEADER,
     _STATIC_SYSTEM_TEMPLATE_BODY,
-    _USER_MESSAGE_LABEL,
     KNOWLEDGE_TOOL_SCHEMAS,
     SPOKEN_REGISTER_TEXT,
+    _render_turn_delta,
+    active_part,
+    clock_part,
 )
 from backend.errors import TimeParseError
 from backend.llm.models import ToolCall
@@ -182,7 +183,6 @@ RENAMED_TOOLS = {"actions.answer": CONFIRM_TOOL}  # H1's files name the tool by 
 KNOWLEDGE_NAMES = frozenset(t["function"]["name"] for t in KNOWLEDGE_TOOL_SCHEMAS)
 META_NAMES = frozenset({FIND_TOOLS, USE_TOOL})
 KNOWLEDGE_REPLY = "No stored facts match that."
-ACTIVE_LABEL = "=== ACTIVE NOW ==="
 COUNTER = ApproximateTokenCounter()
 FAILED = ToolOutcome(
     status="unavailable",
@@ -1730,15 +1730,15 @@ def request_tools(host: CapabilityHost) -> list[dict]:
 
 
 def user_message(text: str, voice: bool, active: str | None) -> str:
-    """The turn's delta blocks (ACTIVE NOW, then the spoken register), then the user's words."""
-    blocks: list[str] = []
+    """The turn's context tag (the date line, the active state, the spoken register), then the
+    user's words, rendered by the handler's own delta code so the two send the same text.
+    """
+    parts = [clock_part(PROBE_NOW.date())]
     if active:
-        blocks.append(f"{ACTIVE_LABEL}\n{active}")
+        parts.append(active_part(active))
     if voice:
-        blocks.append(f"{_DELTA_LABELS['register']}\n{SPOKEN_REGISTER_TEXT}")
-    if not blocks:
-        return text
-    return "\n\n".join(blocks) + f"\n\n{_USER_MESSAGE_LABEL}\n{text}"
+        parts.append(TurnDeltaPart(kind="register", text=SPOKEN_REGISTER_TEXT, prunable=False))
+    return _render_turn_delta(parts, text, "user_prefix")[0][0]["content"]
 
 
 def request_body(

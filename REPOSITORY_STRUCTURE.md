@@ -59,6 +59,8 @@ Python backend repository. Frontend is in a separate repo at `./mist-frontend/` 
   - `extraction_retrieval_score.py` - Scores a retrieval run file at k = 5
   - `extraction_retrieval.py` - Builds the retrieval eval graph from the dev turns and runs the queries
   - `entity_alignment.py` - Pairs gold and produced entity ids by id form, for relations scored over aligned ids
+  - `memory_answer_run.py` - Seeds a disposable eval graph with the recall fixture and its noise, then asks the answer probes through the real conversation handler with the memory read path on and off
+  - `memory_latency_run.py` - Times the memory fetch alone over copies of a backend's memory index, vault sidecar and event store, and writes per-stage percentiles and degraded shares, never a query, item or path
   - `ceiling/` - Extraction ceiling runs: an answerer in the model's seat of the unchanged service (see `data/ceiling/README.md`)
     - `store.py` - Append-only, hash-chained answer store and its state-file check
     - `relay.py` - Serves stored answers to the service as llama-server would; logs pending requests
@@ -67,6 +69,15 @@ Python backend repository. Frontend is in a separate repo at `./mist-frontend/` 
     - `make_probes.py` - Writes the utterance-only probes file from gold
     - `score_runs.py` - Scores raw runs with a pinned checkout's scorer and classifier: exact and aligned figures, paired lines, the worksheet and pending pairs
     - `adjudicated.py` - Checks an adjudicated worksheet, prints the corrected figures, and checks the aligner's credits against the adjudicated classes
+  - `naturalness/` - The naturalness eval: the authored set, forced-reply markers, blinded judge worksheets and their scorers (see its `README.md`)
+    - `conversations.json` - The authored conversations, their references and the judge rubric (`naturalness-v1`)
+    - `runner.py` - Plays the set through the real conversation handler over copies of the vault and sidecar
+    - `markers.py` - The forced-reply markers each reply is checked for
+    - `worksheet.py`, `pairs.py`, `owner_sheet.py` - Blinded judge worksheets, forced-choice pair sheets and the owner sheet, each with a separate key
+    - `score.py`, `score_pairs.py` - Sign tests, agreement and verdicts over the judged lines
+    - `recall.py` - The recall sub-eval: blinded recall sheets and the scorer of used, missed and wrong, by content, fact and recency question
+    - `memory.py` - The runner's memory arms: builds the memory read path over copies of the fact index and the event store (`--memory-index`, `--event-store`, `--memory`, `--profile`, `--memory-budget`, `--memory-select-k`, `--memory-deadline-ms`)
+    - `readonly_graph.py` - The Neo4j connection behind `--graph-readonly`: every session opens in read access mode, and a write raises
 - `daily/` - The daily instance's host tools
   - `instance.py` - Host CLI for a daily instance root (init, release-build, up, status, gaming mode, night extraction, backups, restore drill, promote)
   - `volume_safety.py` - Refuses `down -v`, `rm -v` and `volume rm` before any `instance.py` command runs
@@ -164,6 +175,8 @@ backend/
 │   ├── mist_context.py          # Identity / persona renderer
 │   ├── slop_detector.py         # AI-slop pattern filter
 │   ├── context_budget.py        # Cluster 6 ContextBudgetPlanner
+│   ├── context_tag.py           # The `<context>` block that marks injected turn context, and the escape that stops wrapped text closing or opening one
+│   ├── filler_gate.py           # Stock-opener and closing-offer sentence patterns for the filler backstop at the stream gate
 │   ├── retrieval_trace.py       # Per-turn trace of every retrieval candidate and its fate
 │   └── turn_scope.py            # Per-turn state and the value objects of the stream-and-commit turn API
 │
@@ -215,6 +228,8 @@ backend/
 ├── memory/                      # Memory read path: per-turn recall into a budgeted block
 │   ├── config.py                # MemoryConfig (MIST_MEMORY_*), nested as KnowledgeConfig.memory
 │   ├── models.py                # Request/result/item types, fact_key, ServingProfile, MemoryStage (trace memory key)
+│   ├── rerank_loader.py         # Builds the reranker the config names; releases it when the GPU is yielded and loads it again, on a thread of its own, when it resumes
+│   ├── serving.py               # Each turn's ServingProfile from the process's power level, read at every call
 │   └── fact_render.py           # One sentence per fact, with valid-time qualifiers
 │
 ├── realtime/                    # Realtime voice path, one session per WebSocket connection;
@@ -253,6 +268,7 @@ backend/
     ├── conventions.py           # MIST.md auto-load primitive (ADR-014)
     ├── sidecar_index.py         # sqlite-vec + FTS5 over markdown chunks
     ├── filewatcher.py           # watchdog daemon thread, 500ms debounce
+    ├── session_paths.py         # A session note's slug and path from its session id, first utterance and day, shared by the live handler, startup catch-up and the memory session window
     └── (writers, models, etc.)
 ```
 

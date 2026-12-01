@@ -12,6 +12,7 @@ import logging.handlers
 import os
 import sqlite3
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Coroutine
@@ -94,17 +95,26 @@ from backend.devices.listener import (  # isort:skip
 from backend.devices.registry import DeviceRegistry, DeviceRegistryError  # isort:skip
 from backend.devices.ring_sink import DeviceRingSink, registry_ring_sinks  # isort:skip
 from backend.devices.server import DeviceListener, ListenerState  # isort:skip
-from backend.errors import CapabilityConfigError, MistError  # isort:skip
+from backend.errors import (  # isort:skip
+    CapabilityConfigError,
+    MemoryConfigError,
+    MemoryIndexError,
+    MemoryRerankError,
+    MistError,
+)
 from backend.event_store.status_intervals import (  # isort:skip
     degraded_beneath,
     record_status_tick,
 )
 from backend.factories import (  # isort:skip
     CapabilityBuild,
+    MemoryReadPath,
     build_capability_host,
     build_curation_scheduler,
     build_extraction_dispatcher,
+    build_graph_executor,
     build_llm_provider,
+    build_memory_read_path,
     build_mist_runtime,
     build_phase3_components,
     build_sidecar_index,
@@ -137,9 +147,11 @@ from backend.knowledge.eval_isolation import (  # isort:skip
     is_hydration_isolation_active,
 )
 from backend.log_handler import LogLine, WebSocketLogHandler  # isort:skip
+from backend.memory.serving import serving_resolver  # isort:skip
 from backend.origins import allowed_origins, origin_allowed  # isort:skip
 from backend.realtime.budget import load_voice_settings  # isort:skip
 from backend.realtime.capability_sink import CapabilitySink  # isort:skip
+from backend.realtime.degraded import DirectResponder  # isort:skip
 from backend.realtime.power import (  # isort:skip
     PowerGate,
     PowerWatcher,
@@ -159,9 +171,10 @@ if TYPE_CHECKING:
     from backend.capabilities.host import CapabilityHost
     from backend.chat.conversation_handler import ConversationHandler
     from backend.extraction_backlog.dispatcher import ExtractionDispatcher
-    from backend.interfaces import EventStoreProvider
+    from backend.interfaces import EventStoreProvider, SidecarIndexProtocol
     from backend.knowledge.extraction.tool_usage_tracker import ToolUsageTracker
     from backend.llm import StreamingLLMProvider
+    from backend.memory.block import BlockPlacement
     from backend.realtime.budget import VoiceSettings
     from backend.realtime.protocol import PowerLevel
     from backend.realtime.runtime import MistRuntime
@@ -325,6 +338,16 @@ EXTRACTION_HEALTH_CLIENT_TIMEOUT_S = 2.0
 # Gaming mode (`backend/gpu_yield.py`). None when `MIST_OPS_DIR` is unset: the
 # backend is then never yielded.
 _gpu_yield: GpuYield | None = None
+# The memory read path (ADR-043's fetch), published once built and started;
+# None before then, after shutdown takes it, or when memory is off.
+_memory_read_path: MemoryReadPath | None = None
+# What the GPU callbacks last asked for: False after a yield, True after a
+# resume, and at boot `not _gpu_yield.is_yielded()` (True with no watcher).
+# `GpuYield`'s own state stays `yielded` until `on_resume` returns, so it cannot
+# tell a publish that a resume is under way; this flag can, because publishing
+# and both callbacks read and write it under `_gpu_engines_lock`.
+_gpu_engines_wanted: bool = True
+_gpu_engines_lock = threading.Lock()
 
 # Capabilities (`backend/capabilities/`). `lifespan` builds them before the
 # runtime. `_capability_build` holds the host, or the reason there is
@@ -531,19 +554,57 @@ def _gpu_is_yielded() -> bool:
 
 
 def _release_gpu_engines() -> None:
-    """`GpuYield.on_yield`: drop the runtime's CUDA speech engines.
+    """`GpuYield.on_yield`: drop the runtime's CUDA speech engines, then the memory reranker.
 
-    Reads `runtime` when called, because the runtime is built after the
-    `GpuYield`: its boot reads whether the marker is present.
+    Reads `runtime` and `_memory_read_path` when called, because both are
+    built after the `GpuYield`: its boot reads whether the marker is present.
+    The reranker's release waits at most for one forward pass.
     """
+    global _gpu_engines_wanted
     if runtime is not None:
         runtime.release_gpu_engines()
+    with _gpu_engines_lock:
+        _gpu_engines_wanted = False
+        if _memory_read_path is not None:
+            _memory_read_path.loader.release()
 
 
 def _reload_gpu_engines() -> None:
-    """`GpuYield.on_resume`: bring the runtime's speech engines back; never raises."""
+    """`GpuYield.on_resume`: bring the speech engines back, then ask for the reranker.
+
+    Returns once the speech engines are back, so turns resume then: the
+    reranker loads on its loader's own thread, and turns keep the fused pool
+    order until it is loaded. The loader catches a failed load, which never
+    reaches `GpuYield` (it would end its poll: it catches only `RuntimeError`
+    and `OSError`).
+    """
+    global _gpu_engines_wanted
     if runtime is not None:
         runtime.reload_gpu_engines()
+    with _gpu_engines_lock:
+        _gpu_engines_wanted = True
+        if _memory_read_path is not None:
+            _memory_read_path.loader.request_load()
+
+
+def _publish_memory_read_path(read_path: MemoryReadPath | None) -> MemoryReadPath | None:
+    """Publish `read_path` for the GPU callbacks, or take the published one with None.
+
+    Runs off the loop (`asyncio.to_thread`), since it waits for the lock a
+    GPU callback may hold. Under `_gpu_engines_lock` it swaps the global and,
+    when a read path is published while the GPU is wanted, asks its loader to
+    load the reranker; so a resume that runs while it publishes is seen by one
+    or the other, whichever takes the lock second.
+
+    Returns:
+        The read path published before, which the caller closes; None if none.
+    """
+    global _memory_read_path
+    with _gpu_engines_lock:
+        previous, _memory_read_path = _memory_read_path, read_path
+        if read_path is not None and _gpu_engines_wanted:
+            read_path.loader.request_load()
+    return previous
 
 
 def _build_gpu_yield(ops_dir: str | None, *, poll_s: float) -> GpuYield | None:
@@ -911,6 +972,114 @@ async def _start_extraction_dispatcher(runtime, knowledge_config: KnowledgeConfi
     await dispatcher.start()
     handler.attach_extraction_dispatcher(dispatcher)
     return dispatcher
+
+
+async def _start_memory_read_path(
+    runtime,
+    knowledge_config: KnowledgeConfig,
+    *,
+    level: "Callable[[], PowerLevel]",
+    vault_sidecar: "SidecarIndexProtocol | None",
+    dispatcher: "ExtractionDispatcher | None",
+) -> MemoryReadPath | None:
+    """Build, publish and start the memory read path over the live handler's own stores.
+
+    Reaches the live ConversationHandler on the runtime, as
+    `_start_extraction_dispatcher` does, and builds the read path off the loop
+    from that handler's graph store connection, embedder, event store, token
+    counter, delta placement, profile, note paths and session origin. The
+    reranker is always built unloaded: publishing asks for the load only while
+    the GPU is wanted, so a backend that boots yielded loads it at the first
+    resume. With a dispatcher, every applied turn marks the index dirty; with
+    none, the refresher runs on its timer.
+
+    Last, the fetcher is attached to the handler with a serving resolver over
+    `level`, so each turn from then on fetches memory at the power level of the
+    moment; a read path that is not built leaves the handler without one, and
+    turns stay on the legacy path.
+
+    Returns:
+        The started read path, or None when memory is off, the runtime answers
+        without memory (`DirectResponder`), the handler has no event store or
+        graph store, or the index or the reranker cannot be built (one ERROR);
+        turns then stay on the legacy path.
+
+    Raises:
+        MemoryConfigError: A memory setting the read path cannot run with, or a
+            delta placement the block builder does not know; startup stops, as
+            for a bad `MIST_MEMORY_*` value.
+    """
+    if not knowledge_config.memory.enabled:
+        logger.warning("Memory read path not built: MIST_MEMORY_ENABLED is false")
+        return None
+    handler = getattr(runtime, "conversation_handler", None)
+    if isinstance(getattr(runtime, "responder", None), DirectResponder) or handler is None:
+        logger.warning(
+            "Memory read path not built: turns are answered without memory (DirectResponder)"
+        )
+        return None
+    if handler.event_store is None or handler.graph_store is None:
+        logger.warning(
+            "Memory read path not built: the ConversationHandler has no event store or graph store"
+        )
+        return None
+    # `ContextBudgetConfig` checks the placement but holds it as a `str`; the block builder
+    # takes the `Literal`, so the value is narrowed here, before anything is built.
+    placements: dict[str, BlockPlacement] = {
+        "user_prefix": "user_prefix",
+        "system_tail": "system_tail",
+    }
+    delta_placement = handler._context_budget_config.delta_placement
+    if delta_placement not in placements:
+        raise MemoryConfigError(
+            f"the memory block's placement must be one of {tuple(placements)} "
+            f"(MIST_CTX_BUDGET_DELTA_PLACEMENT), got {delta_placement!r}"
+        )
+    graph_store = handler.graph_store
+    profile = handler._resolve_user_profile_path()
+    try:
+        read_path = await asyncio.to_thread(
+            functools.partial(
+                build_memory_read_path,
+                knowledge_config,
+                graph_executor=build_graph_executor(knowledge_config, graph_store.connection),
+                embedding_generator=graph_store.embedding_generator,
+                event_store=handler.event_store,
+                vault_sidecar=vault_sidecar,
+                counter=handler._prompt_counter,
+                placement=placements[delta_placement],
+                profile_path=None if profile is None else str(profile),
+                note_path_for=handler.derive_session_note_path,
+                session_origin=handler._session_origin,
+                refresh_periodic=dispatcher is None,
+                load_reranker=False,
+            )
+        )
+    except (MemoryIndexError, MemoryRerankError) as e:
+        logger.error(
+            "Memory read path not built (%s): %s; turns stay on the legacy path",
+            type(e).__name__,
+            e,
+        )
+        return None
+    await asyncio.to_thread(_publish_memory_read_path, read_path)
+    if read_path.runtime is not None:
+        memory_runtime = read_path.runtime
+        await memory_runtime.start()
+        if dispatcher is not None:
+
+            async def _mark_index_dirty(_report: object) -> None:
+                memory_runtime.mark_dirty()
+
+            dispatcher.add_apply_listener(_mark_index_dirty)
+    # Attached last, once the index refreshes, so no turn fetches from a read path that
+    # is still starting.
+    handler.attach_memory_read_path(read_path.fetcher, serving_resolver(level))
+    logger.info(
+        "Memory read path started (index refreshed %s)",
+        "on its timer" if dispatcher is None else "after each applied turn",
+    )
+    return read_path
 
 
 def _on_broadcaster_done(task: "asyncio.Task") -> None:
@@ -1479,7 +1648,7 @@ async def lifespan(app: FastAPI):
     global curation_scheduler, log_handler, extraction_dispatcher, session_registry
     global vault_writer, vault_sidecar, vault_filewatcher, vault_invalidation_bus
     global _broadcaster_state, _health_registry, _health_probe_executor
-    global _extraction_health_client, _gpu_yield
+    global _extraction_health_client, _gpu_yield, _gpu_engines_wanted
     global _capability_build, _capability_config, _capability_power, _capability_sink
     global _device_listener, _device_app, _device_listener_state
 
@@ -1558,6 +1727,10 @@ async def lifespan(app: FastAPI):
     # after the runtime is built, so a marker that came or went during the
     # load is acted on by the first poll.
     _gpu_yield = _build_gpu_yield(os.environ.get("MIST_OPS_DIR"), poll_s=gpu_yield_poll_s())
+    # Read once here, from the marker the watcher read at construction; the GPU
+    # callbacks keep it current from the first poll on.
+    with _gpu_engines_lock:
+        _gpu_engines_wanted = _gpu_yield is None or not _gpu_yield.is_yielded()
 
     # Capabilities: built and started before the runtime and before the model
     # load, so an alarm due at boot rings without waiting for the models. The
@@ -1568,7 +1741,9 @@ async def lifespan(app: FastAPI):
     capability_tiers = _capability_tiers(_capability_power)
     power_gate = _build_power_gate(_capability_power, capability_tiers, _gpu_yield)
     voice_settings = load_voice_settings(os.environ)
-    persona = PersonaRegister.load(VOICE_PROFILES_ROOT, voice_settings.profile)
+    persona = PersonaRegister.load(
+        VOICE_PROFILES_ROOT, voice_settings.profile, style=knowledge_config.persona_style
+    )
     _capability_sink = CapabilitySink()
 
     # Room devices' configuration and registry, read before the capability
@@ -1795,6 +1970,16 @@ async def lifespan(app: FastAPI):
         lambda: _start_extraction_dispatcher(built, knowledge_config)
     )
 
+    # The memory read path, after the dispatcher so every applied turn marks
+    # its index dirty. A bad memory setting stops startup here.
+    await _start_memory_read_path(
+        built,
+        knowledge_config,
+        level=_capability_power.level,
+        vault_sidecar=vault_sidecar,
+        dispatcher=extraction_dispatcher,
+    )
+
     # ADR-017 additive `extraction_status`: periodic push, with or without a
     # dispatcher (none -> `disabled` plus `unrecorded_turns`). Transitions are
     # pushed by the state listener `_start_extraction_dispatcher` registered.
@@ -1898,6 +2083,16 @@ async def lifespan(app: FastAPI):
             await extraction_dispatcher.stop()
         except (MistError, sqlite3.Error, OSError) as e:
             logger.warning("Extraction dispatcher stop error (non-fatal): %s", e)
+
+    # After the dispatcher stops, so no applied turn marks the index dirty any
+    # more. Taken under the lock first, so a GPU callback from here on finds no
+    # read path; the gaming-mode poll is cancelled only later.
+    closing_read_path = await asyncio.to_thread(_publish_memory_read_path, None)
+    if closing_read_path is not None:
+        try:
+            await closing_read_path.aclose()
+        except (MistError, sqlite3.Error, RuntimeError, OSError) as e:
+            logger.warning("Memory read path close error (non-fatal): %s", e)
 
     if vault_writer is not None:
         try:
@@ -2735,7 +2930,9 @@ async def _serve_session(
         endpoint=endpoint,
         endpoint_kind=endpoint_kind,
     )
-    logger.info("Client connected: %s (total: %d)", endpoint, registry.count())
+    logger.info(
+        "Client connected: %s session=%s (total: %d)", endpoint, session_id, registry.count()
+    )
     try:
         session.send_control(
             SessionStartedMessage(

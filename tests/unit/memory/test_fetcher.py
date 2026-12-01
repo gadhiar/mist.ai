@@ -10,19 +10,24 @@ the fetcher's clock, which the fetcher must discard.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import logging
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from backend.errors import EmbeddingError, MemoryIndexError, MemoryRerankError
+from backend.chat.context_budget import TurnDeltaPart
+from backend.chat.conversation_handler import _render_turn_delta
+from backend.errors import EmbeddingError, MemoryIndexError, MemoryRerankError, MistError
+from backend.event_store.models import SessionSpan
 from backend.knowledge.models import graph_ref, vault_ref
 from backend.memory.block import CLOSE_MARKER, HEADER, PARTIAL_LINE, MemoryBlockBuilder
 from backend.memory.config import MemoryConfig
@@ -42,18 +47,32 @@ from backend.memory.fetcher import (
 from backend.memory.index_db import open_index, open_reader
 from backend.memory.models import (
     Candidate,
+    EpisodeSource,
     FactRow,
+    FetchTimings,
     MemoryCandidate,
+    MemoryItem,
     MemoryRequest,
     MemoryResult,
+    MemoryStage,
     NeedTrace,
     NoteSource,
     ServingProfile,
+    TimeWindow,
     fact_key,
 )
 from backend.memory.need_gate import NeedDecision, context_text
+from backend.memory.ranking import ScoredCandidate
 from backend.memory.rerank import NullReranker
-from backend.memory.sources import ENTITY_POOL, FTS_POOL
+from backend.memory.sources import (
+    ENTITY_POOL,
+    FTS_POOL,
+    NOTE_WINDOW_POOL,
+    SessionWindow,
+    VaultCandidates,
+    note_item_id,
+)
+from backend.vault.sidecar_index import SessionNoteRow
 from tests.fakes.memory_fakes import FakeClock, FakeEmbedder, FakeReranker, FakeTokenCounter
 
 _MODEL = "all-MiniLM-L6-v2"
@@ -345,6 +364,7 @@ def _fetcher(
     need_gate: object | None = None,
     need_mode: str = "on",
     need_context: bool = True,
+    session_window: object | None = None,
 ) -> MemoryFetcher:
     config = config or _config()
     return MemoryFetcher(
@@ -364,6 +384,7 @@ def _fetcher(
         need_gate=need_gate,  # type: ignore[arg-type]
         need_mode=need_mode,  # type: ignore[arg-type]
         need_context=need_context,
+        session_window=session_window,  # type: ignore[arg-type]
     )
 
 
@@ -2425,6 +2446,758 @@ async def test_a_shared_embedder_is_never_called_from_two_threads_at_once(
     assert sorted(name.split("_")[0] for name in threads) == ["memory-gate", "memory-model"]
     assert peak[0] == 1
     assert result.stage.need == _trace("open", 0.9, context=True, context_p=0.9)
+
+
+# -- the session window -----------------------------------------------------------------------
+
+_YESTERDAY = "what did we plan yesterday about the survey office"
+_SESSION_PATH = "/vault/sessions/2026-10-21-garden.md"
+_SPAN_START = datetime(2026, 10, 21, 20, 0, tzinfo=UTC)
+_SPAN_END = datetime(2026, 10, 21, 20, 40, tzinfo=UTC)
+
+
+def _window_note(*, rank: int = 1) -> Candidate:
+    return Candidate(
+        kind="note",
+        item_id=note_item_id(_SESSION_PATH, None),
+        text="Garden planning. Order soil before the weekend.",
+        when=_SPAN_END,
+        source=NoteSource(path=_SESSION_PATH, heading=None, authored_by="mist"),
+        ranks={NOTE_WINDOW_POOL: rank},
+        span_start=_SPAN_START,
+        span_end=_SPAN_END,
+    )
+
+
+class StaticWindow:
+    """A session window giving fixed candidates; `bounded` replaces the window it is given."""
+
+    def __init__(
+        self,
+        candidates: list[Candidate],
+        *,
+        bounded: TimeWindow | None = None,
+        wait_s: float = 0.0,
+    ) -> None:
+        self.candidates = candidates
+        self.bounded = bounded
+        self.wait_s = wait_s
+        self.calls: list[TimeWindow] = []
+
+    async def gather(
+        self, window: TimeWindow, *, now: datetime, session_id: str, deadline: float
+    ) -> tuple[TimeWindow | None, list[Candidate]]:
+        self.calls.append(window)
+        if self.wait_s:
+            await asyncio.sleep(self.wait_s)
+        return (self.bounded or window), list(self.candidates)
+
+
+class OrderedLog:
+    """An event store whose one session is the garden conversation; reads go on `order`."""
+
+    def __init__(self, order: list[str]) -> None:
+        self.order = order
+        self.span = SessionSpan(
+            session_id="garden",
+            started=_SPAN_START,
+            ended=_SPAN_END,
+            first_utterance="let us plan the garden beds",
+            first_day="2026-10-21",
+        )
+
+    def session_spans(
+        self,
+        start: datetime,
+        end: datetime,
+        *,
+        origins: tuple[str, ...],
+        exclude_session_id: str | None,
+        limit: int,
+    ) -> list[SessionSpan]:
+        self.order.append("session_spans")
+        return [self.span]
+
+    def previous_session(
+        self, before: datetime, *, origins: tuple[str, ...], exclude_session_id: str | None
+    ) -> SessionSpan | None:
+        self.order.append("previous_session")
+        return self.span
+
+
+class QueuedSidecar:
+    """A sidecar with one read thread, as `VaultSidecarIndex` has, on which every read takes
+    30 ms; each read is recorded on `order` when the thread starts it.
+    """
+
+    def __init__(self, order: list[str]) -> None:
+        self.order = order
+        self.worker = ThreadPoolExecutor(1, thread_name_prefix="vault-sidecar-read")
+
+    async def _read(self, name: str, result: object) -> object:
+        def work() -> object:
+            self.order.append(name)
+            time.sleep(0.03)
+            return result
+
+        return await asyncio.get_running_loop().run_in_executor(self.worker, work)
+
+    async def session_notes_readonly(self, stems: Iterable[str]) -> list[SessionNoteRow]:
+        rows = [
+            SessionNoteRow(
+                path=_SESSION_PATH,
+                stem=stem,
+                title="Garden planning",
+                context_text="Order soil before the weekend.",
+                authored_by="mist",
+            )
+            for stem in stems
+            if stem == "2026-10-21-garden"
+        ]
+        return await self._read("session_notes_readonly", rows)  # type: ignore[return-value]
+
+    async def query_hybrid_readonly(
+        self, embedding: Sequence[float], text: str, *, k: int, match: str
+    ) -> list[dict[str, object]]:
+        return await self._read("query_hybrid_readonly", [])  # type: ignore[return-value]
+
+    async def path_texts_readonly(self, paths: Iterable[str]) -> dict[str, str]:
+        return await self._read("path_texts_readonly", {})  # type: ignore[return-value]
+
+
+class SteadyEmbedder(FakeEmbedder):
+    """The fake embedder at a model's pace: a few milliseconds per query, not microseconds."""
+
+    def generate_embedding(self, text: str) -> list[float]:
+        time.sleep(0.01)
+        return super().generate_embedding(text)
+
+
+@pytest.mark.asyncio
+async def test_the_window_is_read_first_and_its_note_served_first_within_the_deadline(
+    fact_index: FactIndex, index: HookedIndex
+) -> None:
+    fact_index.upsert([_fact("Survey Office North")])
+    order: list[str] = []
+    index.hooks["search_fts"] = lambda: order.append("search_fts")
+    index_pool = ThreadPoolExecutor(1, thread_name_prefix="memory-index")
+    model_pool = ThreadPoolExecutor(1, thread_name_prefix="memory-model")
+    gate_pool = ThreadPoolExecutor(1, thread_name_prefix="memory-gate")
+    sidecar = QueuedSidecar(order)
+    window = SessionWindow(
+        OrderedLog(order),
+        sidecar,  # type: ignore[arg-type]
+        note_path_for=lambda sid, words, day: f"/vault/sessions/{day}-{sid}.md",
+        origins=("real",),
+        executor=index_pool,
+    )
+    deadline_s = 1.0
+    try:
+        executors = FetcherExecutors(index=index_pool, model=model_pool, gate=gate_pool)
+        started = time.monotonic()
+        outcome = await _fetcher(
+            index,
+            executors,
+            clock=SystemClock(),
+            config=_config(deadline_ms=int(deadline_s * 1000)),
+            embedder=SteadyEmbedder(),
+            notes=VaultCandidates(sidecar, vault_root="/vault", tz=UTC),  # type: ignore[arg-type]
+            session_window=window,
+        ).fetch_outcome(_request(_YESTERDAY))
+        elapsed = time.monotonic() - started
+        result = outcome.result
+    finally:
+        for pool in (index_pool, model_pool, gate_pool, sidecar.worker):
+            pool.shutdown(wait=True)
+
+    # The event-store read queued ahead of the pools on the one index thread, and the
+    # window's sidecar read ahead of the note pool's on the sidecar's one read thread.
+    assert order.index("session_spans") < order.index("search_fts")
+    assert order.index("session_notes_readonly") < order.index("query_hybrid_readonly")
+    assert elapsed < deadline_s
+    assert not result.degraded
+    # The block packs in the fetch's order, and the in-window note leads it, ahead of a fact
+    # the reranker scores higher; the block then lays facts out before notes by section.
+    note_id = note_item_id(_SESSION_PATH, None)
+    assert [scored.candidate.item_id for scored in outcome.ranked] == [
+        note_id,
+        _key("Survey Office North"),
+    ]
+    assert outcome.ranked[0].window_applied
+    assert {item.item_id for item in result.items} == {note_id, _key("Survey Office North")}
+    assert result.block_text is not None and "Order soil before the weekend." in result.block_text
+
+
+@pytest.mark.asyncio
+async def test_the_windows_notes_are_kept_ahead_of_the_rerank_cut(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    rows = [_fact(f"Survey Office {n}") for n in range(4)]
+    fact_index.upsert(rows)
+    index.script(*rows)
+    note = _window_note(rank=3)
+
+    outcome = await _fetcher(
+        index,
+        executors,
+        config=_config(rerank_top_n=2, select_k=2),
+        session_window=StaticWindow([note]),
+    ).fetch_outcome(_request(_YESTERDAY))
+
+    assert note.item_id not in {fused.candidate.item_id for fused in outcome.fused[:2]}
+    shortlisted = [scored.candidate.item_id for scored in outcome.ranked]
+    assert len(shortlisted) == 2 and note.item_id in shortlisted
+
+
+@pytest.mark.asyncio
+async def test_a_path_the_note_pool_also_found_is_one_candidate_the_windows(
+    index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    pool_note = Candidate(
+        kind="note",
+        item_id=note_item_id(_SESSION_PATH, "Context for Next Session"),
+        text="Order soil before the weekend.",
+        when=None,
+        source=NoteSource(path=_SESSION_PATH, heading="Context for Next Session", authored_by=None),
+        ranks={"note_vector": 1, "note_fts": 2},
+    )
+
+    outcome = await _fetcher(
+        index,
+        executors,
+        notes=StaticNotes([pool_note]),
+        session_window=StaticWindow([_window_note(rank=1)]),
+    ).fetch_outcome(_request(_YESTERDAY))
+
+    [same_path] = [
+        fused.candidate
+        for fused in outcome.fused
+        if isinstance(fused.candidate.source, NoteSource)
+        and fused.candidate.source.path == _SESSION_PATH
+    ]
+    assert same_path.item_id == note_item_id(_SESSION_PATH, None)
+    assert dict(same_path.ranks) == {NOTE_WINDOW_POOL: 1, "note_vector": 1, "note_fts": 2}
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_last_time_orders_the_previous_sessions_note_first(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    row = _fact("Survey Office North")
+    fact_index.upsert([row])
+    index.script(row)
+    note = _window_note(rank=2)
+    bounded = TimeWindow(
+        start=_SPAN_START,
+        end=_SPAN_END + timedelta(microseconds=1),
+        phrase="last time",
+        previous_conversation=True,
+    )
+
+    outcome = await _fetcher(
+        index, executors, session_window=StaticWindow([note], bounded=bounded)
+    ).fetch_outcome(_request("what did we say last time about the survey office"))
+
+    assert outcome.fused[0].candidate.item_id == row.fact_key
+    first = outcome.ranked[0]
+    assert first.window_applied and first.candidate.item_id == note.item_id
+
+
+@pytest.mark.asyncio
+async def test_a_late_window_marks_the_fetch_deadline_and_the_facts_are_still_served(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    fact_index.upsert([_fact("Survey Office North")])
+
+    result = await _fetcher(
+        index,
+        executors,
+        config=_config(deadline_ms=50),
+        session_window=StaticWindow([_window_note()], wait_s=_WAIT_S),
+    ).fetch(_request(_YESTERDAY))
+
+    assert result.degraded_reason == "deadline"
+    assert [item.item_id for item in result.items] == [_key("Survey Office North")]
+
+
+class FailingWindow:
+    """A session window whose read raises `error`, as a fault past the window's own catch."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    async def gather(
+        self, window: TimeWindow, *, now: datetime, session_id: str, deadline: float
+    ) -> tuple[TimeWindow | None, list[Candidate]]:
+        raise self.error
+
+
+@pytest.mark.asyncio
+async def test_a_mist_error_from_the_window_skips_it_as_the_note_pool_is_skipped(
+    fact_index: FactIndex,
+    index: HookedIndex,
+    executors: FetcherExecutors,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fact_index.upsert([_fact("Survey Office North")])
+
+    with caplog.at_level(logging.WARNING, logger="backend.memory.fetcher"):
+        result = await _fetcher(
+            index, executors, session_window=FailingWindow(MistError("event store gone"))
+        ).fetch(_request(_YESTERDAY))
+
+    assert not result.degraded and result.stage.ran
+    assert [item.item_id for item in result.items] == [_key("Survey Office North")]
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
+        "memory session window skipped: MistError: event store gone"
+    ]
+
+
+@pytest.mark.parametrize("error", [TypeError("bad fake"), sqlite3.OperationalError("boom")])
+@pytest.mark.asyncio
+async def test_an_unexpected_window_failure_is_contained_as_a_pools_is(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors, error: Exception
+) -> None:
+    fact_index.upsert([_fact("Survey Office North")])
+
+    result = await _fetcher(index, executors, session_window=FailingWindow(error)).fetch(
+        _request(_YESTERDAY)
+    )
+
+    # As `test_an_unexpected_failure_is_contained_as_an_error_stage` for a fact pool.
+    assert result.stage.ran is False and result.stage.skip_reason == "error"
+    assert not result.degraded and result.items == ()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_without_a_dated_phrase_does_not_read_the_window(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    fact_index.upsert([_fact("Survey Office North")])
+    window = StaticWindow([_window_note()])
+
+    outcome = await _fetcher(index, executors, session_window=window).fetch_outcome(
+        _request("which survey office")
+    )
+
+    assert window.calls == []
+    assert all(NOTE_WINDOW_POOL not in fused.candidate.ranks for fused in outcome.fused)
+
+
+# -- repack -----------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_fetch_whose_stage_two_ran_keeps_what_its_block_was_built_from(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    fact_index.upsert([_fact(f"Survey Office {n}") for n in range(3)])
+    request = _request("which survey office")
+
+    outcome = await _fetcher(index, executors).fetch_outcome(request)
+
+    packing = outcome.packing
+    assert packing is not None
+    assert packing.request == request
+    assert packing.window is None and packing.max_items is None
+    assert {
+        item.candidate.item_id for item in packing.items if isinstance(item, ScoredCandidate)
+    } == {scored.candidate.item_id for scored in outcome.selected}
+
+
+@pytest.mark.parametrize("case", ["off", "zero-budget", "index-rebuilding", "blank-query"])
+@pytest.mark.asyncio
+async def test_a_fetch_without_a_stage_two_keeps_no_packing(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors, case: str
+) -> None:
+    fact_index.upsert([_fact("Tidewater Survey")])
+    state = "index_rebuilding" if case == "index-rebuilding" else None
+    request = {
+        "off": _request("tidewater survey", serving=ServingProfile("off", "top")),
+        "zero-budget": _request("tidewater survey", budget=0),
+        "index-rebuilding": _request("tidewater survey"),
+        "blank-query": _request("   "),
+    }[case]
+
+    outcome = await _fetcher(index, executors, index_state=lambda: state).fetch_outcome(request)
+
+    if case == "blank-query":
+        # A blank query still runs stage 2, over no pools: what it packed is kept.
+        assert outcome.packing is not None and outcome.result.block_text is None
+    else:
+        assert outcome.packing is None
+
+
+@pytest.mark.asyncio
+async def test_repack_rebuilds_the_block_at_a_lower_budget_without_a_search(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    rows = [_fact(f"Survey Office {n}") for n in range(4)]
+    fact_index.upsert(rows)
+    index.script(*rows)
+    embedder = FakeEmbedder()
+    reranker = FakeReranker()
+    fetcher = _fetcher(index, executors, embedder=embedder, reranker=reranker)
+    outcome = await fetcher.fetch_outcome(_request("which survey office"))
+    assert len(outcome.result.items) == 4
+    searches, embeddings, reranks = list(index.calls), list(embedder.calls), list(reranker.calls)
+    # Room for the block without its last item line, so the last item no longer fits.
+    lines = outcome.result.block_text.splitlines()  # type: ignore[union-attr]
+    budget = FakeTokenCounter().count("\n".join(lines[:-2] + lines[-1:]))
+
+    repacked = fetcher.repack(outcome, budget)
+
+    assert (index.calls, embedder.calls, reranker.calls) == (searches, embeddings, reranks)
+    assert repacked.budget_tokens == repacked.stage.budget_tokens == budget
+    assert 0 < len(repacked.items) < len(outcome.result.items)
+    assert repacked.tokens <= budget
+    assert repacked.block_text is not None
+    assert repacked.tokens == FakeTokenCounter().count(repacked.block_text)
+    dispositions = [c.disposition for c in repacked.stage.candidates]
+    assert dispositions.count("injected") == len(repacked.items)
+    assert "dropped_budget" in dispositions
+    # The stage keeps the fetch's own record: its timings and how it used a prefetch.
+    assert repacked.timings == outcome.result.timings
+    assert repacked.stage.prefetch_reuse == outcome.result.stage.prefetch_reuse
+    assert [item.item_id for item in repacked.items] == [
+        item.item_id for item in outcome.result.items[: len(repacked.items)]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_repack_never_raises_the_budget_the_request_set(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    rows = [_fact(f"Survey Office {n}") for n in range(4)]
+    fact_index.upsert(rows)
+    index.script(*rows)
+    fetcher = _fetcher(index, executors)
+    outcome = await fetcher.fetch_outcome(_request("which survey office", budget=40))
+
+    repacked = fetcher.repack(outcome, 5000)
+
+    assert repacked.budget_tokens == 40
+    assert repacked.block_text == outcome.result.block_text
+
+
+def test_repack_without_packing_returns_the_result_unchanged(
+    index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    outcome = FetchOutcome(result=_empty_result())
+
+    assert _fetcher(index, executors).repack(outcome, 10) is outcome.result
+
+
+@pytest.mark.asyncio
+async def test_a_dated_request_keeps_its_windows_wording_after_a_repack(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    row = _fact("Survey Office North")
+    fact_index.upsert([row])
+    index.script(row)
+    fetcher = _fetcher(index, executors, session_window=StaticWindow([_window_note(rank=1)]))
+    outcome = await fetcher.fetch_outcome(_request(_YESTERDAY))
+    assert outcome.packing is not None and outcome.packing.window is not None
+    assert outcome.result.block_text is not None
+    note_lines = [line for line in outcome.result.block_text.splitlines() if "Order soil" in line]
+    assert len(note_lines) == 1
+
+    repacked = fetcher.repack(outcome, outcome.result.tokens)
+
+    assert repacked.block_text == outcome.result.block_text
+    assert note_lines[0] in repacked.block_text
+
+
+@pytest.mark.asyncio
+async def test_a_band_turns_repack_keeps_its_cut(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    config = _band_input(fact_index, index, entries=2)
+    fetcher = _band_fetcher(index, executors, config)
+    outcome = await fetcher.fetch_outcome(_request(_BAND_QUERY))
+    assert outcome.packing is not None and outcome.packing.max_items == 1
+
+    repacked = fetcher.repack(outcome, outcome.result.budget_tokens)
+
+    assert repacked.block_text == outcome.result.block_text
+    assert repacked.block_text is not None and PARTIAL_LINE in repacked.block_text
+    assert repacked.stage.need == outcome.result.stage.need
+
+
+def _empty_result() -> MemoryResult:
+    stage = MemoryStage(
+        ran=False,
+        skip_reason="off",
+        level="off",
+        tier="top",
+        block_version=2,
+        budget_tokens=0,
+        tokens=0,
+        degraded_reason=None,
+        prefetch_reuse="none",
+        reranked=0,
+        suppressed=0,
+        narrative_suppressed=0,
+        timings=FetchTimings(),
+        candidates=(),
+    )
+    return MemoryResult(
+        items=(),
+        block_text=None,
+        tokens=0,
+        budget_tokens=0,
+        degraded=False,
+        degraded_reason=None,
+        timings=FetchTimings(),
+        reranked=0,
+        suppressed=0,
+        narrative_suppressed=0,
+        stage=stage,
+    )
+
+
+# -- each item's trace ref --------------------------------------------------------------------
+
+
+def _assert_linked(result: MemoryResult, item: MemoryItem, position: int) -> None:
+    """`item`'s trace ref names a stage row, injected at the item's own block position."""
+    row = _by_ref(result)[item.trace_ref]  # type: ignore[index]
+    assert (row.disposition, row.item) == ("injected", position)
+
+
+@pytest.mark.asyncio
+async def test_a_single_fact_item_carries_its_candidates_graph_ref(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    fact_index.upsert([_TIDEWATER])
+    index.script(_TIDEWATER)
+
+    result = await _fetcher(index, executors).fetch(_request("does the user work at tidewater"))
+
+    [item] = result.items
+    assert item.trace_ref == graph_ref("user", "WORKS_AT", "tidewater survey")
+    _assert_linked(result, item, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_list_item_carries_its_lead_members_ref(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    fact_index.upsert(_tools())
+    _scripted_tools(index, ["Vim", "Rust"])
+    fetcher = _fetcher(
+        index,
+        executors,
+        reranker=ScriptedReranker({"vim": 0.9, "rust": 0.9}),
+        config=_config(select_k=2),
+    )
+
+    outcome = await fetcher.fetch_outcome(_request("do I use vim and rust"))
+
+    [item] = outcome.result.items
+    [placed] = outcome.lists
+    # Four staged members share block position 1; the ref names the one that leads the list.
+    assert sum(c.item == 1 for c in outcome.result.stage.candidates) == 4
+    lead = min(placed.facts.scored, key=lambda s: (s.position, s.candidate.item_id))
+    rows = {row.fact_key: row for row in _tools()}
+    assert item.item_id == lead.candidate.item_id
+    assert item.trace_ref == _ref(rows[item.item_id])
+    _assert_linked(outcome.result, item, 1)
+
+
+@pytest.mark.asyncio
+async def test_facet_members_carry_their_own_refs_whether_or_not_the_pools_returned_them(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    outcome, rows = await _member_fetch(fact_index, index, executors, select_k=2)
+
+    result = outcome.result
+    names = {row.fact_key: name for name, row in rows.items()}
+    placed = [names[item.item_id] for item in result.items]
+    assert placed[0] == "heron" and sorted(placed[1:]) == ["kestrel", "wren"]
+    for item in result.items:
+        assert item.trace_ref == _ref(rows[names[item.item_id]])
+    by_ref = _by_ref(result)
+    # The facet's row takes block slot 1, Heron's: Heron's ref names Heron's own row at that
+    # slot, never the facet's, so a join on the slot alone would be ambiguous.
+    heron = result.items[0]
+    heron_ref = _ref(rows["heron"])
+    assert by_ref[f"facet:{_CLUBS}"].item == 1
+    assert heron.trace_ref == heron_ref and by_ref[heron_ref].ref == heron_ref
+    _assert_linked(result, heron, 1)
+    # Kestrel shares the facet's ranked position; its ref is its own row, not the facet's.
+    kestrel_at = placed.index("kestrel") + 1
+    kestrel = result.items[kestrel_at - 1]
+    _assert_linked(result, kestrel, kestrel_at)
+    # Wren came only from the facet's member lookup: no stage row, but a graph ref all the same.
+    wren = result.items[placed.index("wren")]
+    assert wren.trace_ref == _ref(rows["wren"]) and wren.trace_ref not in by_ref
+
+
+@pytest.mark.asyncio
+async def test_a_note_item_carries_its_vault_ref(
+    index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    note = Candidate(
+        kind="note",
+        item_id="projects/garden.md#Plan",
+        text="The garden plan has tomatoes along the south fence.",
+        when=None,
+        source=NoteSource(path="projects/garden.md", heading="Plan", authored_by="user"),
+        ranks={"note_vector": 1, "note_fts": 1},
+    )
+
+    result = await _fetcher(index, executors, notes=StaticNotes([note])).fetch(
+        _request("what is in the garden plan")
+    )
+
+    [item] = result.items
+    assert item.trace_ref == vault_ref("projects/garden.md", "Plan", note.text)
+    _assert_linked(result, item, 1)
+
+
+@pytest.mark.asyncio
+async def test_an_episode_item_carries_its_hashed_ref(
+    index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    episode = Candidate(
+        kind="episode",
+        item_id="ep-garden",
+        text="We planned the garden beds and the tomato rows.",
+        when=_NOW - timedelta(days=1),
+        source=EpisodeSource(
+            episode_id="ep-garden",
+            conversation_id="c0",
+            first_event_id="e1",
+            last_event_id="e9",
+            summary_state="summarized",
+        ),
+        ranks={"note_vector": 1},
+    )
+
+    result = await _fetcher(index, executors, notes=StaticNotes([episode])).fetch(
+        _request("what did we plan for the garden")
+    )
+
+    [item] = result.items
+    digest = hashlib.sha256(b"ep-garden").hexdigest()[:20]
+    assert item.trace_ref == f"episode:{digest}"
+    _assert_linked(result, item, 1)
+
+
+@pytest.mark.asyncio
+async def test_an_item_whose_lead_is_past_the_stage_cap_still_carries_its_ref(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    groups = {
+        letter: [
+            _fact(f"Tool{letter}{n:02d}", rel_type="USES", utterance=f"utt-{letter}")
+            for n in range(20)
+        ]
+        for letter in "ABC"
+    }
+    # C's member of the smallest fact key leads its list, and the pool ranks it last of all.
+    groups["C"].sort(key=lambda row: row.fact_key, reverse=True)
+    a, b, c = groups["A"], groups["B"], groups["C"]
+    rows = [*a, *b, *c]
+    fact_index.upsert(rows)
+    index.script(*a[:2], *b[:2], *c[:2], *a[2:], *b[2:], *c[2:])
+    fetcher = _fetcher(
+        index,
+        executors,
+        reranker=FailingReranker(),
+        pool_size=80,
+        config=_config(select_k=6, rerank_top_n=80, list_max_items=20, block_tokens=2000),
+    )
+
+    result = await fetcher.fetch(_request("which tools does the user use"))
+
+    # All 60 are injected, three lists of 20; the stage keeps the first 50 by rank.
+    assert result.stage.truncated == 10
+    by_key = {row.fact_key: row for row in rows}
+    assert [item.trace_ref for item in result.items] == [
+        _ref(by_key[item.item_id]) for item in result.items
+    ]
+    first, second, last = result.items
+    _assert_linked(result, first, 1)
+    _assert_linked(result, second, 2)
+    assert last.item_id == c[-1].fact_key
+    assert last.trace_ref == _ref(c[-1]) and last.trace_ref not in _by_ref(result)
+
+
+@pytest.mark.asyncio
+async def test_each_shadow_cut_and_a_repack_carry_the_served_items_refs(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    config = _band_input(fact_index, index, entries=2)
+    fetcher = _band_fetcher(index, executors, config, mode="shadow")
+    outcome = await fetcher.fetch_outcome(_request(_BAND_QUERY))
+
+    rows = {row.fact_key: row for row in [*_tools(), _TIDEWATER]}
+    served = outcome.result.items
+    refs = [item.trace_ref for item in served]
+    assert len(served) == 2 and refs == [_ref(rows[item.item_id]) for item in served]
+    assert set(outcome.cuts) == {1, 2}
+    for band_k, cut in outcome.cuts.items():
+        assert [item.trace_ref for item in cut.result.items] == refs[:band_k]
+        for position, item in enumerate(cut.result.items, start=1):
+            _assert_linked(cut.result, item, position)
+
+    # Room for the block without its last item line, so the repack drops Tidewater.
+    lines = outcome.result.block_text.splitlines()  # type: ignore[union-attr]
+    repacked = fetcher.repack(outcome, FakeTokenCounter().count("\n".join(lines[:-2] + lines[-1:])))
+
+    [item] = repacked.items
+    assert item.trace_ref == refs[0]
+    _assert_linked(repacked, item, 1)
+
+
+@pytest.mark.parametrize("case", ["blank-query", "empty-index", "zero-budget"])
+@pytest.mark.asyncio
+async def test_a_result_with_no_items_has_no_refs_to_carry(
+    index: HookedIndex, executors: FetcherExecutors, case: str
+) -> None:
+    request = {
+        "blank-query": _request("   "),
+        "empty-index": _request("which survey office"),
+        "zero-budget": _request("which survey office", budget=0),
+    }[case]
+
+    outcome = await _fetcher(index, executors).fetch_outcome(request)
+
+    assert outcome.result.items == () and outcome.result.block_text is None
+    assert (outcome.packing is None) == (case == "zero-budget")
+
+
+@pytest.mark.asyncio
+async def test_the_stamp_leaves_the_memory_parts_rendered_text_byte_identical(
+    fact_index: FactIndex, index: HookedIndex, executors: FetcherExecutors
+) -> None:
+    config = _band_input(fact_index, index, entries=2)
+    outcome = await _band_fetcher(index, executors, config, p=None).fetch_outcome(
+        _request(_BAND_QUERY)
+    )
+    packing = outcome.packing
+    assert packing is not None
+    # The same block, built again from the same input, without the fetcher's stamp.
+    block = MemoryBlockBuilder(
+        counter=FakeTokenCounter(), config=config, placement="system_tail"
+    ).build(packing.items, request=packing.request, window=packing.window, max_items=None)
+    result = outcome.result
+
+    assert len(result.items) == 2 and all(item.trace_ref is not None for item in result.items)
+    assert all(item.trace_ref is None for item in block.items)
+    assert block.items == tuple(replace(item, trace_ref=None) for item in result.items)
+    assert result.block_text is not None and block.text is not None
+    renders = [
+        _render_turn_delta(
+            [TurnDeltaPart(kind="memory", text=text, prunable=False)], "vim?", "user_prefix"
+        )
+        for text in (result.block_text, block.text)
+    ]
+    stamped, unstamped = ([message["content"].encode("utf-8") for message in m] for m, _ in renders)
+    assert stamped == unstamped
+    assert renders[0][1].encode("utf-8") == renders[1][1].encode("utf-8")
 
 
 # -- helpers ----------------------------------------------------------------------------------

@@ -9,14 +9,25 @@ register.
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import re
+from pathlib import Path
 from typing import Literal
 
 import pytest
 
 from backend.chat.context_budget import TurnDeltaPart
-from backend.chat.conversation_handler import SPOKEN_REGISTER_TEXT, ConversationHandler
+from backend.chat.context_tag import CONTEXT_CLOSE, CONTEXT_OPEN
+from backend.chat.conversation_handler import (
+    _GUIDELINES_SECTION,
+    _MEMORY_SECTION,
+    _STATIC_SYSTEM_TEMPLATE_BODY,
+    SPOKEN_REGISTER_TEXT,
+    ConversationHandler,
+)
 from backend.chat.mist_context import MistContext
+from backend.chat.persona_register import PersonaRegister
 from backend.chat.turn_scope import TurnDelivery, TurnRequest, TurnScope
 from backend.knowledge.config import ContextBudgetConfig
 from backend.knowledge.models import RetrievalResult
@@ -28,6 +39,19 @@ from tests.mocks.streaming_llm import FakeStreamingLLMProvider, ScriptedPass
 from tests.unit.conftest import make_test_conventions_loader
 
 REGISTER_LINE = "Keep a casual but respectful register."
+DATE_LINE = re.compile(r"Today is [A-Z][a-z]+day, \d{1,2} [A-Z][a-z]+ \d{4}\.")
+VOICE_PROFILES_ROOT = Path(__file__).resolve().parents[3] / "voice_profiles"
+
+
+def _assert_only_the_date_line_then(message: dict[str, str], words: str) -> None:
+    """The user's words, unchanged, after a tag holding the date line and nothing else."""
+    assert message["role"] == "user"
+    tag, separator, rest = message["content"].rpartition("\n\n")
+    assert separator == "\n\n"
+    assert rest == words
+    assert tag.startswith(f"{CONTEXT_OPEN}\n")
+    assert tag.endswith(f"\n{CONTEXT_CLOSE}")
+    assert DATE_LINE.fullmatch(tag[len(CONTEXT_OPEN) + 1 : -len(CONTEXT_CLOSE) - 1])
 
 
 class _NoopExtractionPipeline:
@@ -73,9 +97,9 @@ class _PlanSpy:
 
 
 def _handler(
-    passes: int = 2, *, register_prompt: str | None = None
+    passes: int = 2, *, register_prompt: str | None = None, persona_style: str = "production"
 ) -> tuple[ConversationHandler, FakeStreamingLLMProvider, _PlanSpy]:
-    config = build_test_config()
+    config = dataclasses.replace(build_test_config(), persona_style=persona_style)
     config.context_budget = ContextBudgetConfig(context_window=32768)
     provider = FakeStreamingLLMProvider(
         [ScriptedPass(chunks=[f"Reply {n} is here."]) for n in range(1, passes + 1)]
@@ -125,11 +149,36 @@ async def _run_turn(
     return scope
 
 
-def test_spoken_register_text_is_the_fixed_sentence():
+def test_spoken_register_text_is_the_measured_text():
+    """The H1 candidates `spoken_register.imperative`, verbatim."""
     assert SPOKEN_REGISTER_TEXT == (
-        "This reply is spoken. Answer in one to three short sentences, and offer more on "
-        "screen or on request."
+        "This reply is spoken aloud. Answer first, in one or two short sentences, three at most "
+        "unless asked for more, and stop once it's answered. No lists, markdown or symbols."
     )
+
+
+def _voice_turn_texts() -> dict[str, str]:
+    """Every fixed text a voice turn on `tts` can receive from this goal's prompt."""
+    texts = {
+        "spoken register": SPOKEN_REGISTER_TEXT,
+        "memory section": _MEMORY_SECTION,
+        "guidelines section": _GUIDELINES_SECTION,
+        "static template": _STATIC_SYSTEM_TEMPLATE_BODY,
+    }
+    for style in ("voice_guide", "production"):
+        persona = PersonaRegister.load(VOICE_PROFILES_ROOT, "mist", style=style)
+        texts[f"{style} register line"] = persona.prompt_line()
+    guide = PersonaRegister.load(VOICE_PROFILES_ROOT, "mist", style="voice_guide")
+    assert guide.voice_guide, "the mist profile has no voice guide to check"
+    for index, line in enumerate(guide.voice_guide):
+        texts[f"voice guide line {index + 1}"] = line
+    return texts
+
+
+def test_no_voice_turn_text_offers_the_screen():
+    """A spoken reply has no screen to point at: on a voice turn there may be none."""
+    offenders = [name for name, text in _voice_turn_texts().items() if "screen" in text.lower()]
+    assert offenders == []
 
 
 class TestRegisterPromptInThePrefix:
@@ -144,6 +193,19 @@ class TestRegisterPromptInThePrefix:
         assert messages[0] == {"role": "system", "content": persona}
         assert messages[1] == {"role": "system", "content": REGISTER_LINE}
         assert sum(REGISTER_LINE in m["content"] for m in messages) == 1
+
+    @pytest.mark.asyncio
+    async def test_the_voice_guide_style_sits_after_the_conversation_block(self):
+        guide = "You are a test persona.\n\nHow you talk:\n- Answer first."
+        handler, provider, _ = _handler(1, register_prompt=guide, persona_style="voice_guide")
+        await _run_turn(handler, "what is on today", spoken=False)
+        messages = provider.calls[0].messages
+        persona = MistContext(
+            display_name="MIST", pronouns="she/her", self_concept=""
+        ).as_conversation_block()
+        assert messages[0] == {"role": "system", "content": persona}
+        assert messages[1] == {"role": "system", "content": guide}
+        assert sum(guide in m["content"] for m in messages) == 1
 
     @pytest.mark.asyncio
     async def test_absent_when_not_given(self):
@@ -207,7 +269,7 @@ class TestSpokenRegisterInTheDelta:
         assert [p for p in kwargs["delta_parts"] if p.kind == "register"] == []
         messages = provider.calls[0].messages
         assert all(SPOKEN_REGISTER_TEXT not in m["content"] for m in messages)
-        assert messages[-1] == {"role": "user", "content": "what is on today"}
+        _assert_only_the_date_line_then(messages[-1], "what is on today")
 
     @pytest.mark.asyncio
     async def test_a_typed_turn_with_playback_on_tts_carries_none(self):
@@ -217,7 +279,7 @@ class TestSpokenRegisterInTheDelta:
         assert [p for p in kwargs["delta_parts"] if p.kind == "register"] == []
         messages = provider.calls[0].messages
         assert all(SPOKEN_REGISTER_TEXT not in m["content"] for m in messages)
-        assert messages[-1] == {"role": "user", "content": "what is on today"}
+        _assert_only_the_date_line_then(messages[-1], "what is on today")
 
     @pytest.mark.asyncio
     async def test_a_voice_turn_on_text_carries_none(self):
@@ -252,4 +314,4 @@ class TestSpokenAndTypedTurnsShareThePrefix:
         assert SPOKEN_REGISTER_TEXT in spoken_call.messages[-1]["content"]
         assert all(SPOKEN_REGISTER_TEXT not in m["content"] for m in typed_call.messages)
         assert typed_call.messages[prefix_len] == {"role": "user", "content": "what is on today"}
-        assert typed_call.messages[-1] == {"role": "user", "content": "and tomorrow"}
+        _assert_only_the_date_line_then(typed_call.messages[-1], "and tomorrow")

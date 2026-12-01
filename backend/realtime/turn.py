@@ -73,7 +73,17 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal, Protocol, TypeVar
 
-from backend.chat.stream_events import Complete, HandOff, StateHint, StreamEvent, Token, WSEvent
+from pydantic import ValidationError
+
+from backend.chat.stream_events import (
+    Complete,
+    HandOff,
+    MemoryContextEvent,
+    StateHint,
+    StreamEvent,
+    Token,
+    WSEvent,
+)
 from backend.chat.turn_scope import CommitResult, TurnDelivery, TurnRequest, TurnScope
 
 from .addressee import AddresseeGate
@@ -116,6 +126,9 @@ from .protocol import (
     EnginePlacement,
     Frame,
     LatencyBudget,
+    MemoryContextItem,
+    MemoryContextMessage,
+    MemoryStandingSource,
     MsgType,
     OverloadDetail,
     PlaybackDuckMessage,
@@ -819,24 +832,38 @@ class _KeptTurn:
 # -- Metrics ----------------------------------------------------------------------------
 
 
+def stage_durations(timings: Mapping[str, int]) -> dict[str, int]:
+    """Each budget stage's duration in ms, keyed by its stage name, in `STAGE_TIMESTAMPS` order.
+
+    A stage whose timestamp is present lasts from the nearest earlier stage timestamp present
+    (0 when there is none) to its own, floored at 0; an absent stage has no entry. The raw
+    earlier timestamp is subtracted, not the largest so far. The budget judgement, the
+    `[TURN-METRICS]` line and the latency bench all read this one rule.
+    """
+    durations: dict[str, int] = {}
+    previous = 0
+    for stage, key in STAGE_TIMESTAMPS:
+        if key in timings:
+            durations[stage] = max(timings[key] - previous, 0)
+            previous = timings[key]
+    return durations
+
+
 def judge_over_budget(
     timings: Mapping[str, int], budget: VoiceLatencyBudget, *, tool: bool
 ) -> list[str]:
     """The budget rows a turn's timings exceed (v2 Design changes, `turn_metrics.timings`).
 
-    Each stage is its timestamp less the nearest earlier stage timestamp present, floored at 0;
-    a stage whose timestamp is absent is not judged. `total_p50_ms` is judged against
+    Each stage is judged by its duration from `stage_durations`; a stage whose timestamp is
+    absent is not judged. `total_p50_ms` is judged against
     `first_played`, `tool_call_ms` only for a tool turn, and `barge_in_reaction_ms` only when a
     keyword cut the turn, which is when both of its timestamps are present.
     """
-    over: list[str] = []
-    previous = 0
-    for stage, key in STAGE_TIMESTAMPS:
-        if key not in timings:
-            continue
-        if max(timings[key] - previous, 0) > getattr(budget, stage):
-            over.append(stage)
-        previous = timings[key]
+    over = [
+        stage
+        for stage, duration in stage_durations(timings).items()
+        if duration > getattr(budget, stage)
+    ]
     if "first_played" in timings and timings["first_played"] > budget.total_p50_ms:
         over.append("total_p50_ms")
     if (
@@ -1161,6 +1188,7 @@ class TurnController:
         self._window_task: asyncio.Task[None] | None = None
         self._silent_closes = 0
         self._spoken_ledger: PlaybackLedger | None = None
+        self._memory_subscribed = False
         self._handlers: dict[type, Callable[[object], Awaitable[None]]] = {
             SpeechStarted: self._on_speech_started,
             SpeechResumed: self._on_speech_resumed,
@@ -1231,6 +1259,21 @@ class TurnController:
         if ledger is None:
             return ""
         return ledger.recent_tts_text(window_ms)
+
+    @property
+    def memory_subscribed(self) -> bool:
+        """Whether this connection asked for each turn's `memory_context` (protocol 2.2.0)."""
+        return self._memory_subscribed
+
+    def subscribe_memory(self, enabled: bool) -> None:
+        """The connection's `subscribe_memory`: send `memory_context` from now on, or stop.
+
+        A plain flag rather than a mailbox message: the session sets it as it dispatches the
+        message, before any later `text` it received is posted, and the mailbox task reads it
+        only when a turn yields its memory event, so a turn already streaming follows the
+        flag from its next event on.
+        """
+        self._memory_subscribed = enabled
 
     def start(self) -> None:
         """Start the mailbox task on the running loop; a second call does nothing."""
@@ -1707,7 +1750,7 @@ class TurnController:
         turn.token.set()
         turn.kept.clear()
         await self._cancel_tasks(turn)
-        self._finish(turn)
+        self._finish(turn, log_metrics=False)
 
     async def _on_utterance_dropped(self, event: UtteranceDropped) -> None:
         if not self._accept(event):
@@ -2850,6 +2893,7 @@ class TurnController:
             utterance_id=held_utterance,
         )
         turn.scene = _TurnScene(self._scene, turn)
+        scope.context_built = lambda: turn.mark("context_built", self._clock.now_ms())
         self._turn = turn
         self._send_turn_control(turn, StateCycleMessage(state="think", turn_id=turn_id))
         if channel == "tts":
@@ -3055,6 +3099,8 @@ class TurnController:
                 self._on_state_hint(turn, event)
             elif isinstance(event, WSEvent):
                 self._on_ws_event(turn, event)
+            elif isinstance(event, MemoryContextEvent):
+                self._on_memory_context(turn, event)
             elif isinstance(event, Complete):
                 self._send_complete(turn, event)
         finally:
@@ -3118,6 +3164,61 @@ class TurnController:
                 turn.turn_id,
             )
         turn.state = NEUTRAL_STATE
+
+    def _on_memory_context(self, turn: _Turn, event: MemoryContextEvent) -> None:
+        """Send the turn's `memory_context` on its own lane, to a subscribed connection only.
+
+        The handler yields the event before the model's first token, so it goes out in that
+        place; a capability template's tokens the handler yielded first stay ahead of it. On
+        the turn lane a purge drops it with the turn, and a held turn keeps it back with the
+        rest. The wire `turn_id` is the controller's, the id the client knows from
+        `stream_start`, not the handler's own.
+
+        The wire model is stricter than the event (an aware `when`, the kinds the protocol
+        names, counts not below 0). An event it refuses costs that turn its `memory_context`
+        and one WARNING without the items' text; raised here, it would stop the mailbox and
+        with it the connection.
+        """
+        if not self._memory_subscribed:
+            return
+        try:
+            message = self._memory_context_message(turn, event)
+        except ValidationError as error:
+            logger.warning(
+                "turn %s: memory_context skipped, the wire model refused it (items=%d, "
+                "errors=%d)",
+                turn.turn_id,
+                len(event.items),
+                error.error_count(),
+            )
+            return
+        self._send_turn(turn, message)
+
+    @staticmethod
+    def _memory_context_message(turn: _Turn, event: MemoryContextEvent) -> MemoryContextMessage:
+        return MemoryContextMessage(
+            turn_id=turn.turn_id,
+            level=event.level,  # type: ignore[arg-type]
+            tier=event.tier,  # type: ignore[arg-type]
+            budget_tokens=event.budget_tokens,
+            tokens=event.tokens,
+            degraded_reason=event.degraded_reason,
+            items=[
+                MemoryContextItem(
+                    ref=item.ref,
+                    kind=item.kind,
+                    id=item.item_id,
+                    trace_ref=item.trace_ref,
+                    text=item.text,
+                    when=item.when,
+                    score=item.score,
+                )
+                for item in event.items
+            ],
+            standing=[
+                MemoryStandingSource(kind=source.kind, ref=source.ref) for source in event.standing
+            ],
+        )
 
     def _on_ws_event(self, turn: _Turn, event: WSEvent) -> None:
         payload = event.payload
@@ -3592,9 +3693,15 @@ class TurnController:
             self._note = None
         return result
 
-    def _finish(self, turn: _Turn) -> None:
-        """The turn is over: back to `idle`, with the follow-up window open if configured."""
+    def _finish(self, turn: _Turn, *, log_metrics: bool = True) -> None:
+        """The turn is over: back to `idle`, with the follow-up window open if configured.
+
+        `log_metrics` False is a held turn cancelled without trace: it sent nothing, and its
+        `outcome` still reads `completed`, so it writes no `[TURN-METRICS]` line.
+        """
         self._log_states(turn)
+        if log_metrics:
+            self._log_metrics(turn)
         if self._turn is turn:
             self._turn = None
             self._phase = "idle"
@@ -3612,6 +3719,44 @@ class TurnController:
             self._synthesizer.engine_id,
         )
 
+    def _log_metrics(self, turn: _Turn) -> None:
+        """One INFO line per finished turn: ids, enums, its timings and stage durations in ms.
+
+        A room session withholds `turn_metrics` and a disconnect-cut turn sends none, so this
+        line is where those turns' timings are kept. After the raw `turn_metrics` timings come
+        each present stage's duration under its stage name (`context_build_ms=`, ...), from
+        `stage_durations`, the rule `over_budget` is judged by. It carries no user or reply text.
+        """
+        raw = self._timings(turn)
+        measured = [*raw.items(), *stage_durations(raw).items()]
+        timings = " ".join(f"{key}={value}" for key, value in measured)
+        logger.info(
+            "[TURN-METRICS] session=%s turn=%s origin=%s channel=%s kind=%s outcome=%s%s",
+            self._session_id,
+            turn.turn_id,
+            turn.origin,
+            turn.channel,
+            self._kind(turn),
+            turn.outcome,
+            f" {timings}" if timings else "",
+        )
+
+    @staticmethod
+    def _timings(turn: _Turn) -> dict[str, int]:
+        """The turn's `turn_metrics.timings`: each mark, in ms from the turn's base."""
+        timings = {key: value - turn.base_ms for key, value in turn.marks.items()}
+        ledger = turn.ledger
+        if "first_played" not in timings and ledger is not None and ledger.recorded_samples > 0:
+            timings["first_played"] = ledger.scheduled_play_ms(0) - turn.base_ms
+        if turn.handoff_ack_ms is not None:
+            timings["handoff_ack_ms"] = turn.handoff_ack_ms
+        timings.update(turn.wake_timings)
+        return timings
+
+    @staticmethod
+    def _kind(turn: _Turn) -> Literal["plain", "tool"]:
+        return "tool" if turn.tool or turn.scope.tool_dispatched else "plain"
+
     def _metrics(self, turn: _Turn) -> TurnMetricsMessage:
         """The turn's `turn_metrics`; a typed turn's timings are not judged against the budget.
 
@@ -3620,16 +3765,8 @@ class TurnController:
         `total_p50_ms` for its reasoning alone; its `over_budget` is empty and its timings are
         still reported.
         """
-        timings = {key: value - turn.base_ms for key, value in turn.marks.items()}
-        ledger = turn.ledger
-        if "first_played" not in timings and ledger is not None and ledger.recorded_samples > 0:
-            timings["first_played"] = ledger.scheduled_play_ms(0) - turn.base_ms
-        if turn.handoff_ack_ms is not None:
-            timings["handoff_ack_ms"] = turn.handoff_ack_ms
-        timings.update(turn.wake_timings)
-        kind: Literal["plain", "tool"] = (
-            "tool" if turn.tool or turn.scope.tool_dispatched else "plain"
-        )
+        timings = self._timings(turn)
+        kind = self._kind(turn)
         budget = turn.placement.budget
         result = turn.commit_result
         over_budget = (

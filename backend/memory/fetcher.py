@@ -98,6 +98,7 @@ from .models import (
     PrefetchReuse,
     ServingProfile,
     StageSkipReason,
+    TimeWindow,
 )
 from .need_gate import NeedDecision, NeedGate, context_text
 from .ranking import (
@@ -115,7 +116,9 @@ from .sources import (
     ENTITY_POOL,
     FILE_HEADING,
     FTS_POOL,
+    NOTE_WINDOW_POOL,
     VECTOR_POOL,
+    SessionWindow,
 )
 from .temporal import parse_window
 
@@ -329,6 +332,29 @@ class FetchCut:
 
 
 @dataclass(frozen=True, slots=True)
+class FetchPacking:
+    """What a stage-2 fetch built its block from, so `MemoryFetcher.repack` can build it again.
+
+    The turn learns the room the prompt has for the block only once it has planned the prompt,
+    after the fetch: a block the plan cannot fit is rebuilt here at the plan's budget, from the
+    same selection, with no second search.
+
+    Attributes:
+        items: The block's input: candidates alone and fact lists, in packing order.
+        request: The request the block was built for.
+        window: The time window the query named, which sets the block's wording, or None.
+        max_items: The band turn's cut, or None when the block was not cut.
+        served: Turns a rebuilt block into the result the turn is served.
+    """
+
+    items: tuple[ScoredCandidate | FactList, ...]
+    request: MemoryRequest
+    window: TimeWindow | None
+    max_items: int | None
+    served: _Served
+
+
+@dataclass(frozen=True, slots=True)
 class FetchOutcome:
     """A fetch's result and the fact lists its block placed.
 
@@ -360,6 +386,9 @@ class FetchOutcome:
             that drops nothing is the block itself. Empty otherwise: with no gate, in `on`
             mode, or with no block text. They are built after the fetch's timings are taken,
             so the timings leave them out.
+        packing: What the block was built from, when stage 2 built one; None otherwise. It
+            is left out of equality: two outcomes that serve the same block are equal
+            whatever their packing inputs.
     """
 
     result: MemoryResult
@@ -368,6 +397,7 @@ class FetchOutcome:
     ranked: tuple[ScoredCandidate, ...] = ()
     selected: tuple[ScoredCandidate, ...] = ()
     cuts: Mapping[int, FetchCut] = field(default_factory=dict)
+    packing: FetchPacking | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,11 +408,16 @@ class _Expansion:
         items: The block's input: candidates alone and fact lists.
         selected: `FetchOutcome.selected`.
         facets: Each selected facet's key, mapped to the fact keys of the members it brought.
+        facts: The version of each fact expansion placed, by fact key: a fact selected alone
+            has the one `versions` holds, if any; a sibling or facet member it brought, which
+            the pools may never have returned, has the one its lookup gave. An item's graph
+            ref is built from it.
     """
 
     items: list[ScoredCandidate | FactList]
     selected: tuple[ScoredCandidate, ...]
     facets: dict[tuple[str, str], tuple[str, ...]]
+    facts: Mapping[str, IndexedFact]
 
 
 @dataclass(frozen=True, slots=True)
@@ -417,10 +452,28 @@ class _Served:
     need: NeedTrace | None
 
     def result(self, block: MemoryBlock) -> MemoryResult:
-        """The result serving `block`, its stage tracing each candidate's disposition in it."""
+        """The result serving `block`, its stage tracing each candidate's disposition in it.
+
+        Each item carries the trace ref of its lead candidate, which the block's outcomes hold
+        under the item's kind and id; the block names a list by that member. The served block,
+        each shadow cut and each re-pack become results here, so each gets the ref, whether or
+        not a trace is recorded and whether or not the stage keeps the lead's row.
+        """
         placed: dict[tuple[str, str], tuple[CandidateDisposition, int | None]] = {}
+        leads: dict[tuple[str, str], Candidate] = {}
         for outcome in block.outcomes:
-            placed[_key(outcome.candidate.candidate)] = (outcome.disposition, outcome.item)
+            key = _key(outcome.candidate.candidate)
+            placed[key] = (outcome.disposition, outcome.item)
+            leads[key] = outcome.candidate.candidate
+        items = tuple(
+            replace(
+                item,
+                trace_ref=_trace_ref(
+                    leads[(item.kind, item.item_id)], self.expansion.facts.get(item.item_id)
+                )[0],
+            )
+            for item in block.items
+        )
         stage_candidates: list[MemoryCandidate] = []
         for scored in self.ranked:
             key = _key(scored.candidate)
@@ -476,7 +529,7 @@ class _Served:
             need=self.need,
         )
         return MemoryResult(
-            items=block.items,
+            items=items,
             block_text=block.text,
             tokens=block.tokens,
             budget_tokens=block.budget_tokens,
@@ -630,6 +683,10 @@ class MemoryFetcher:
         index_state: Returns the index's degraded reason, `index_db.degraded_reason` on a
             connection of its own (`runtime.IndexStateProbe`); checked on every fetch.
         notes: The vault note pool, or None when no sidecar is configured.
+        session_window: The session notes of the conversations a dated phrase names, or None
+            when there is no event store or sidecar to read them from. Its candidates are kept
+            ahead of the `rerank_top_n` cut, and a note path both it and `notes` return is one
+            candidate, the window's.
         suppression: The corrections' suppression set (Phase C), or None for none. Read only
             when `config.corrections_enabled`.
         profile_path: The always-injected user profile note, kept out of the note pool.
@@ -660,6 +717,7 @@ class MemoryFetcher:
         profile_path: str | None = None,
         pool_size: int = DEFAULT_FACT_POOL_SIZE,
         prefetch_deadline_ms: float = DEFAULT_PREFETCH_DEADLINE_MS,
+        session_window: SessionWindow | None = None,
     ) -> None:
         if pool_size <= 0:
             raise ValueError(f"pool_size must be positive, got {pool_size}")
@@ -685,6 +743,7 @@ class MemoryFetcher:
         self._clock = clock
         self._index_state = index_state
         self._notes = notes
+        self._session_window = session_window
         self._suppression = suppression
         self._profile_path = profile_path
         self._pool_size = pool_size
@@ -757,6 +816,38 @@ class MemoryFetcher:
             session.stage1 = None
             session.completed = None
             session.running = None  # left to finish; its generation keeps it from being stored
+
+    def repack(self, outcome: FetchOutcome, budget_tokens: int) -> MemoryResult:
+        """`outcome`'s block built again within `budget_tokens`, from the same selection.
+
+        The turn plans its prompt after the fetch, so the room the plan leaves the block can be
+        less than the budget the request set. The block keeps its items' order, its window's
+        wording and a band turn's cut; items that no longer fit are traced `dropped_budget`.
+        No index, embedder or reranker work runs. The budget only ever lowers: a value above
+        the request's own budget leaves it as it was.
+
+        Returns:
+            The rebuilt result, with the fetch's timings and prefetch use; `outcome.result`
+            itself when no stage 2 built a block to rebuild.
+        """
+        packing = outcome.packing
+        if packing is None:
+            return outcome.result
+        own = packing.request.budget_tokens
+        lowered = budget_tokens if own is None else min(own, budget_tokens)
+        request = replace(packing.request, budget_tokens=max(0, lowered))
+        block = self._builder.build(
+            packing.items, request=request, window=packing.window, max_items=packing.max_items
+        )
+        result = replace(packing.served, request=request).result(block)
+        # A prefetched outcome is served with this turn's timings; the rebuild keeps them.
+        original = outcome.result
+        stage = replace(
+            result.stage,
+            timings=original.stage.timings,
+            prefetch_reuse=original.stage.prefetch_reuse,
+        )
+        return replace(result, timings=original.timings, stage=stage)
 
     # -- the fetch ------------------------------------------------------------------------------
 
@@ -892,6 +983,30 @@ class MemoryFetcher:
         query = request.query_text
         embed_task: asyncio.Task[list[float]] | None = None
         need_task: asyncio.Task[NeedTrace] | None = None
+        window_task: asyncio.Task[tuple[TimeWindow | None, list[Candidate]]] | None = None
+        session_window = self._session_window
+        if window is not None and session_window is not None and query.strip():
+            parsed = window
+
+            async def gather_window() -> tuple[TimeWindow | None, list[Candidate]]:
+                # As the note pool: late marks `deadline` and a MistError skips the window. Any
+                # other error leaves `_pools` as a fact pool's does, and `fetch_outcome`
+                # contains it as `error`.
+                try:
+                    async with asyncio.timeout(self._remaining(deadline)):
+                        return await session_window.gather(
+                            parsed, now=now, session_id=request.session_id, deadline=deadline
+                        )
+                except TimeoutError as exc:
+                    raise _LateError from exc
+                except MistError as exc:
+                    logger.warning("memory session window skipped: %s: %s", type(exc).__name__, exc)
+                    return parsed, []
+
+            # First in the stage, so the event-store read queues first on the index executor
+            # and the sidecar read first on the sidecar's single read worker; the note pool's
+            # read waits for the query embedding.
+            window_task = asyncio.ensure_future(gather_window())
         if query.strip():
             # The fetch's own query embedding first, then the gate's work, so the gate's
             # vectors are submitted beside it at the start of the stage.
@@ -909,7 +1024,7 @@ class MemoryFetcher:
                     self._decide_need(request, embed_task, deadline, ledger, served=served)
                 )
         pools_task = asyncio.ensure_future(
-            self._pools(request, stage1, deadline, ledger, embed_task)
+            self._pools(request, stage1, deadline, ledger, embed_task, window_task)
         )
         need: NeedTrace | None = None
         try:
@@ -924,16 +1039,32 @@ class MemoryFetcher:
                     return self._closed(request, started, ledger, reuse, need)
             candidates, versions = await pools_task
         finally:
-            for task in (need_task, pools_task, embed_task):
+            for task in (need_task, pools_task, embed_task, window_task):
                 if task is not None and not task.done():
                     task.cancel()
-            if embed_task is not None and embed_task.done() and not embed_task.cancelled():
-                embed_task.exception()  # retrieved, so asyncio does not report it as never read
+            for task in (embed_task, window_task):
+                if task is not None and task.done() and not task.cancelled():
+                    task.exception()  # retrieved, so asyncio does not report it as never read
         ledger.stage2_s = self._clock.monotonic() - stage2_started
+        if (
+            window_task is not None
+            and window_task.done()
+            and not window_task.cancelled()
+            and window_task.exception() is None
+        ):
+            # "last time" comes back bounded by the previous session when it has a note.
+            window = window_task.result()[0]
 
         fused = fuse(candidates)
+        # The window's session notes are kept ahead of the cut, so a note found by one pool
+        # does not lose its place to facts several pools found; the rest fill what is left.
+        reserved = {_key(f.candidate) for f in fused if NOTE_WINDOW_POOL in f.candidate.ranks}
+        room = max(0, self._config.rerank_top_n - len(reserved))
+        head = [f for f in fused if _key(f.candidate) in reserved]
+        head.extend([f for f in fused if _key(f.candidate) not in reserved][:room])
+        head.sort(key=lambda f: f.pool_rank)
         shortlisted, dropped, members = await self._drop_before_rerank(
-            fused[: self._config.rerank_top_n], stage1.suppression, versions, now, deadline, ledger
+            head, stage1.suppression, versions, now, deadline, ledger
         )
         scores = await self._rerank(request.query_text, shortlisted, deadline, ledger)
         ranked = order_candidates(shortlisted, scores, now=now, window=window)
@@ -979,6 +1110,13 @@ class MemoryFetcher:
             ranked=tuple(ranked),
             selected=expansion.selected,
             cuts=cuts,
+            packing=FetchPacking(
+                items=tuple(expansion.items),
+                request=request,
+                window=window,
+                max_items=band_k,
+                served=served,
+            ),
         )
 
     async def _drop_before_rerank(
@@ -1115,8 +1253,14 @@ class MemoryFetcher:
         deadline: float,
         ledger: _Ledger,
         embed_task: asyncio.Task[list[float]] | None,
+        window_task: asyncio.Future[tuple[TimeWindow | None, list[Candidate]]] | None = None,
     ) -> tuple[list[Candidate], dict[str, IndexedFact]]:
         """Run the fact, facet and note pools concurrently and turn their hits into candidates.
+
+        `window_task` is the session window, which stage 2 starts before this and owns; its
+        candidates come first, and a note path both it and the note pool return is one
+        candidate, the window's, carrying the note pool's ranks as well. A window that misses
+        the deadline is left out and marks the fetch `deadline`.
 
         The facet FTS, vector and entity pools run only when `facets` is on; the facet entity
         pool is topped up with stage 1's facet anchors as the fact entity pool is with its
@@ -1235,7 +1379,7 @@ class MemoryFetcher:
             tasks[_FACET_ENTITY] = asyncio.ensure_future(facet_names())
             tasks[_FACET_VECTOR] = asyncio.ensure_future(facet_vector())
         try:
-            await asyncio.wait(tasks.values())
+            await asyncio.wait([*tasks.values(), *([window_task] if window_task else [])])
         finally:
             # A closed gate cancels the pools; those already finished are read here so asyncio
             # does not report their exceptions as never retrieved.
@@ -1255,6 +1399,15 @@ class MemoryFetcher:
             elif isinstance(exc, MemoryIndexError):
                 logger.warning("memory %s pool failed: %s", name, exc)
                 raise _IndexFailedError from exc
+            else:
+                raise exc
+        in_window: list[Candidate] = []
+        if window_task is not None:
+            exc = window_task.exception()
+            if exc is None:
+                in_window = window_task.result()[1]
+            elif isinstance(exc, _LateError):
+                ledger.reasons.add("deadline")
             else:
                 raise exc
 
@@ -1303,7 +1456,29 @@ class MemoryFetcher:
             candidates.extend(
                 _facet_candidate(facet, facet_ranks[key]) for key, facet in facets.items()
             )
-        candidates.extend(found.get("notes", []))
+        notes: list[Candidate] = list(found.get("notes", []))
+        if in_window:
+            window_ranks = {
+                c.source.path: dict(c.ranks) for c in in_window if isinstance(c.source, NoteSource)
+            }
+            kept: list[Candidate] = []
+            for note in notes:
+                path = note.source.path if isinstance(note.source, NoteSource) else None
+                ranks = window_ranks.get(path) if path is not None else None
+                if ranks is None:
+                    kept.append(note)
+                    continue
+                for pool, rank in note.ranks.items():
+                    ranks[pool] = min(rank, ranks.get(pool, rank))
+            notes = [
+                (
+                    replace(c, ranks=window_ranks[c.source.path])
+                    if isinstance(c.source, NoteSource)
+                    else c
+                )
+                for c in in_window
+            ] + kept
+        candidates.extend(notes)
         return candidates, versions
 
     async def _rerank(
@@ -1535,6 +1710,7 @@ class MemoryFetcher:
             items=items,
             selected=tuple(sorted(selected, key=_position_order)),
             facets=facet_members,
+            facts=facts,
         )
 
     # -- the need gate --------------------------------------------------------------------------
@@ -2238,21 +2414,14 @@ def _facet_candidate(facet: IndexedFacet, ranks: dict[str, int]) -> Candidate:
     )
 
 
-def _stage_candidate(
-    scored: ScoredCandidate,
-    rank: int,
-    disposition: CandidateDisposition,
-    item: int | None,
-    version: IndexedFact | None,
-) -> MemoryCandidate:
-    """The trace's record of one candidate: refs the tools would give it, never its text.
+def _trace_ref(candidate: Candidate, version: IndexedFact | None) -> tuple[str, str | None]:
+    """The candidate's trace ref and alt ref, the refs the tools would give the same memory.
 
-    `rank` is the candidate's position in the order, or for one dropped before the order, a
-    place after every ordered candidate. A facet's ref is `facet:<facet_key>`, with no
-    `alt_ref`.
+    The stage's row and the served item both take their ref from here, so an item's
+    `trace_ref` is the key of its row. A fact's graph ref needs its version's ids; without one
+    it is hashed from `item_id`, as an episode's or exchange's is, and is its own alt ref. A
+    facet's ref is `facet:<facet_key>`, with no alt ref.
     """
-    candidate = scored.candidate
-    source = _SOURCE_BY_KIND[candidate.kind]
     alt_ref: str | None = None
     if candidate.kind == "facet":
         ref = f"{FACET_REF_PREFIX}{candidate.item_id}"
@@ -2265,10 +2434,26 @@ def _stage_candidate(
     else:
         digest = hashlib.sha256(candidate.item_id.encode("utf-8")).hexdigest()[:20]
         ref = f"{candidate.kind}:{digest}"
-    if source == "graph" and alt_ref is None:
+    if _SOURCE_BY_KIND[candidate.kind] == "graph" and alt_ref is None:
         alt_ref = ref
+    return ref, alt_ref
+
+
+def _stage_candidate(
+    scored: ScoredCandidate,
+    rank: int,
+    disposition: CandidateDisposition,
+    item: int | None,
+    version: IndexedFact | None,
+) -> MemoryCandidate:
+    """The trace's record of one candidate: refs the tools would give it, never its text.
+
+    `rank` is the candidate's position in the order, or for one dropped before the order, a
+    place after every ordered candidate.
+    """
+    ref, alt_ref = _trace_ref(scored.candidate, version)
     return MemoryCandidate(
-        source=source,
+        source=_SOURCE_BY_KIND[scored.candidate.kind],
         ref=ref,
         alt_ref=alt_ref,
         rank=rank,

@@ -15,14 +15,23 @@ import dataclasses
 import logging
 import random
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 import numpy as np
 import pytest
 import pytest_asyncio
 
 from backend.chat.context_budget import PromptStats
-from backend.chat.stream_events import Complete, HandOff, StateHint, Token
+from backend.chat.stream_events import (
+    Complete,
+    HandOff,
+    MemoryContextEvent,
+    StandingSource,
+    StateHint,
+    Token,
+)
 from backend.chat.turn_scope import CommitResult
+from backend.memory.models import FactSource, MemoryItem
 from backend.realtime import turn as turn_module
 from backend.realtime.budget import (
     BUDGET_PRESETS,
@@ -36,7 +45,7 @@ from backend.realtime.character import CharacterStage
 from backend.realtime.errors import SpeechEngineError
 from backend.realtime.ingress import UtteranceEnded
 from backend.realtime.playback import LanePurge, PlaybackLedger, PlaybackListener
-from backend.realtime.protocol import Frame, MsgType
+from backend.realtime.protocol import Frame, MemoryContextMessage, MsgType
 from backend.realtime.scene import (
     AtSegment,
     AtStreamEnd,
@@ -755,6 +764,207 @@ async def test_prefetch_on_speech_start_each_partial_and_each_endpoint_candidate
     ]
 
 
+# -- memory_context (protocol 2.2.0) --------------------------------------------------------------
+
+_MEMORY_WHEN = datetime(2026, 11, 20, 14, 5, tzinfo=UTC)
+# The fetcher stamps an item with its lead candidate's ref; this is a graph ref's shape.
+_MEMORY_TRACE_REF = "graph:4f2a9c1e7b3d5a60c8e1"
+
+
+def memory_event(
+    *,
+    degraded_reason: str | None = None,
+    with_items: bool = True,
+    when: datetime | None = _MEMORY_WHEN,
+) -> MemoryContextEvent:
+    """The handler's event for one turn; its `turn_id` is the handler's, not the controller's."""
+    items = ()
+    standing = ()
+    if with_items:
+        items = (
+            MemoryItem(
+                ref="m1",
+                kind="fact",
+                item_id="fact-1",
+                text="The user works at Tidewater Survey.",
+                when=when,
+                score=0.0325,
+                source=FactSource(
+                    fact_key="fact-1", row_key="row-1", recorded_at=None, source_utterance_id=None
+                ),
+                trace_ref=_MEMORY_TRACE_REF,
+            ),
+        )
+        standing = (
+            StandingSource(kind="self_model", ref="mist-identity"),
+            StandingSource(kind="profile", ref="users/user/profile.md"),
+        )
+    return MemoryContextEvent(
+        turn_id="handler-turn",
+        level="full",
+        tier="top",
+        budget_tokens=250 if with_items else 0,
+        tokens=9 if with_items else 0,
+        degraded_reason=degraded_reason,
+        items=items,
+        standing=standing,
+    )
+
+
+async def test_memory_context_reaches_a_subscribed_connection_before_the_first_stream_token():
+    h = make_harness([memory_event(), Token("Hi."), Complete("Hi.")])
+    h.controller.subscribe_memory(True)
+    h.post(Text("where do I work"))
+    await h.settle()
+
+    assert h.outbound.names() == [
+        "state_cycle:think",
+        "stream_start",
+        "memory_context",
+        "stream_token",
+        "stream_complete",
+        "state_cycle:idle",
+        "turn_metrics",
+    ]
+    (sent,) = (s for s in h.outbound.sent if describe(s.item) == "memory_context")
+    assert sent.lane == "turn"
+    (message,) = h.outbound.of("memory_context")
+    assert isinstance(message, MemoryContextMessage)
+    assert message.turn_id == h.last_turn() == sent.turn_id
+    assert (message.level, message.tier, message.budget_tokens, message.tokens) == (
+        "full",
+        "top",
+        250,
+        9,
+    )
+    assert message.degraded_reason is None
+    (item,) = message.items
+    assert (item.ref, item.kind, item.id, item.text, item.when, item.score) == (
+        "m1",
+        "fact",
+        "fact-1",
+        "The user works at Tidewater Survey.",
+        _MEMORY_WHEN,
+        0.0325,
+    )
+    assert item.trace_ref == _MEMORY_TRACE_REF
+    assert [(s.kind, s.ref) for s in message.standing] == [
+        ("self_model", "mist-identity"),
+        ("profile", "users/user/profile.md"),
+    ]
+    assert h.outbound.violations == []
+
+
+async def test_a_capability_template_reply_may_precede_memory_context_and_the_model_follows_it():
+    """A leading yes resolves an action from a template; the model's remainder comes after."""
+    h = make_harness(
+        [
+            Token("Done, the alarm is set."),
+            memory_event(),
+            Token(" Anything else?"),
+            Complete("Done, the alarm is set. Anything else?"),
+        ]
+    )
+    h.controller.subscribe_memory(True)
+    h.post(Text("yes"))
+    await h.settle()
+
+    names = h.outbound.names()
+    assert names[:5] == [
+        "state_cycle:think",
+        "stream_start",
+        "stream_token",
+        "memory_context",
+        "stream_token",
+    ]
+    assert h.outbound.tokens() == ["Done, the alarm is set.", " Anything else?"]
+
+
+async def test_a_connection_that_never_subscribes_receives_no_memory_context():
+    h = make_harness([memory_event(), Token("Hi."), Complete("Hi.")])
+    h.post(Text("where do I work"))
+    await h.settle()
+
+    assert h.controller.memory_subscribed is False
+    assert "memory_context" not in h.outbound.names()
+    assert not [s for s in h.outbound.sent if describe(s.item) == "memory_context"]
+    assert h.outbound.tokens() == ["Hi."]
+
+
+async def test_an_unsubscribed_connection_receives_no_memory_context_after_it_opts_out():
+    h = make_harness([memory_event(), Token("Hi."), Complete("Hi.")])
+    h.controller.subscribe_memory(True)
+    h.controller.subscribe_memory(False)
+    h.post(Text("where do I work"))
+    await h.settle()
+
+    assert "memory_context" not in h.outbound.names()
+
+
+async def test_an_empty_capability_answered_memory_context_is_sent_with_its_reason():
+    h = make_harness(
+        [
+            Token("The alarm is off."),
+            memory_event(degraded_reason="capability_answered", with_items=False),
+            Complete("The alarm is off."),
+        ]
+    )
+    h.controller.subscribe_memory(True)
+    h.post(Text("turn off the alarm"))
+    await h.settle()
+
+    (message,) = h.outbound.of("memory_context")
+    assert (message.items, message.standing) == ([], [])
+    assert message.degraded_reason == "capability_answered"
+
+
+async def test_a_memory_context_the_wire_refuses_is_skipped_and_the_connection_goes_on(caplog):
+    """A naive `when` fails `AwareDatetime`: that turn sends none, and nothing else changes."""
+    h = make_harness(
+        [memory_event(when=datetime(2026, 11, 20, 14, 5)), Token("Hi."), Complete("Hi.")],
+        [memory_event(), Token("Again."), Complete("Again.")],
+    )
+    h.controller.subscribe_memory(True)
+
+    with caplog.at_level(logging.WARNING, logger=TURN_LOGGER):
+        h.post(Text("where do I work"))
+        await h.settle()
+
+    first = h.last_turn()
+    assert "memory_context" not in h.outbound.names()
+    assert h.outbound.tokens(first) == ["Hi."]
+    assert h.outbound.names()[-3:] == ["stream_complete", "state_cycle:idle", "turn_metrics"]
+    assert h.responder.commits[0].outcome == "completed"
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    (record,) = (r for r in warnings if "memory_context" in r.getMessage())
+    assert first in record.getMessage()
+    assert "items=1" in record.getMessage()
+    assert all("Tidewater" not in r.getMessage() for r in caplog.records)
+
+    h.post(Text("and now"))
+    await h.settle()
+
+    (message,) = h.outbound.of("memory_context")
+    assert message.turn_id == h.last_turn() != first
+    assert h.outbound.tokens(message.turn_id) == ["Again."]
+
+
+async def test_a_purge_drops_a_queued_memory_context_with_its_turn():
+    h = make_harness([memory_event(), Token("Partial "), Pause()], auto_take=False)
+    h.controller.subscribe_memory(True)
+    h.post(Text("where do I work"))
+    await h.settle()
+    assert [s.lane for s in h.outbound.sent if describe(s.item) == "memory_context"] == ["turn"]
+
+    h.post(Interrupt())
+    await h.settle()
+    h.outbound.take_all()
+
+    assert h.outbound.purges[0][1].stream_start is True
+    assert "memory_context" not in h.outbound.names()
+    assert "stream_cancelled" in h.outbound.names()
+
+
 # -- The scene seam -------------------------------------------------------------------------------
 
 
@@ -939,7 +1149,13 @@ async def test_an_engine_without_the_state_voices_neutral_and_one_info_counts_it
     )
     await run_voice_turns(h)
 
-    infos = [r for r in caplog.records if r.name == TURN_LOGGER and r.levelno == logging.INFO]
+    infos = [
+        r
+        for r in caplog.records
+        if r.name == TURN_LOGGER
+        and r.levelno == logging.INFO
+        and not r.getMessage().startswith("[TURN-METRICS]")
+    ]
     assert len(infos) == 1
     message = infos[0].getMessage()
     assert "requested=2" in message and "voiced=0" in message and "engine=fake" in message

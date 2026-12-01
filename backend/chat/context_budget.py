@@ -3,12 +3,13 @@
 The conversation prompt is built from three ordered segments: the stable
 prefix (persona block, static system template, MIST.md, user profile; the
 tool schemas travel beside it), the conversation history, and the per-turn
-delta (interruption note, retrieval context, ACTIVE NOW) in the final
-user message. Before Cluster 6 every segment was dumped in full and
-trusted to fit the model's context window. Bug E (43% empty V6 responses)
-traced back to this — persona + retrieval + 30 turns of history consumed
-the model's usable attention past Gemma 4 E4B's effective 8K context, and
-responses went empty.
+delta (date line, interruption note, retrieval context, memory block, the
+`active` part that opens with `Active now:`, spoken register) in the final
+user message or one system message directly before it. Before Cluster 6
+every segment was dumped in full and trusted to fit the model's context
+window. Bug E (43% empty V6 responses) traced back to this — persona +
+retrieval + 30 turns of history consumed the model's usable attention
+past Gemma 4 E4B's effective 8K context, and responses went empty.
 
 Cluster 6 enforces a hard prompt-token budget. The stable prefix and tools
 consume from the top as fixed cost; a reserve of `turn_delta_max_tokens`
@@ -382,12 +383,16 @@ class TurnDeltaPart:
 
     The delta goes after the history, in the final user message (or one
     system message directly before it), so a change in it never invalidates
-    the cached prefix of the next prompt. `kind` orders and labels the block
-    when it is rendered. `prunable` marks a block the planner may shorten to
-    fit the delta budget (retrieval, memory); the others are charged whole.
-    No producer of `clock` or `memory` parts exists yet. `register` asks a
-    `tts` turn for a short spoken reply; it is in the delta rather than the
-    prefix so that typed and spoken turns share one cached prefix.
+    the cached prefix of the next prompt. `kind` orders the block inside the
+    one `<context>` tag it is rendered in; it adds no label, so `text` says
+    what the block is. `prunable` is True only for retrieval, the one block
+    the planner shortens to fit the delta budget. The `memory` part must be
+    `prunable=False` (the planner raises otherwise): it is charged to the
+    retrieval allowance, which its fetcher packs it to, and never shortened.
+    The other kinds are charged whole.
+    `register` asks a `tts` turn for a short spoken reply; it is in the
+    delta rather than the prefix so that typed and spoken turns share one
+    cached prefix.
     """
 
     kind: Literal["clock", "interruption", "retrieval", "memory", "active", "register"]
@@ -444,6 +449,13 @@ class BudgetPlan:
     planner rendered the kept facts itself as `subject -[predicate]-> object`
     lines instead of passing the retriever's block through, which leaves a
     vault or vector fact in the prompt as a label without its text.
+
+    `memory_used` is the memory part's token count, charged to
+    `retrieval_budget` (0 with no memory part), and `memory_fits` says whether
+    it is within that budget. The planner never shortens the memory block: the
+    block was packed to `delta_allowance` before the plan, so a False here
+    means another delta part grew since, and the caller re-packs to
+    `retrieval_budget` or drops the block.
     """
 
     fits: bool
@@ -462,6 +474,27 @@ class BudgetPlan:
     retrieval_rerendered: bool = False
     history_compacted: Literal["none", "step", "budget"] = "none"
     delta_budget: int = 0
+    memory_used: int = 0
+    memory_fits: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class _Allowance:
+    """The budget split shared by `delta_allowance` and `plan()`.
+
+    One computation feeds both, so the allowance the memory fetch packs to
+    before the plan is the `retrieval_budget` the plan then charges it to.
+    `memory` is the turn's one memory part, kept apart from the parts
+    charged whole.
+    """
+
+    total_budget: int
+    fixed_cost: int
+    flex_budget: int
+    delta_budget: int
+    history_budget: int
+    retrieval_budget: int
+    memory: TurnDeltaPart | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -557,6 +590,124 @@ class ContextBudgetPlanner:
         serialized = json.dumps(tools)
         return self._counter.count(serialized)
 
+    def _allowance(
+        self,
+        *,
+        persona_text: str | None,
+        static_text: str,
+        tools: list[dict] | None,
+        max_output_tokens: int,
+        extra_fixed_texts: list[str] | None,
+        delta_parts: list[TurnDeltaPart] | None,
+    ) -> _Allowance:
+        """Split the window into fixed cost, delta reserve, retrieval and history.
+
+        The memory part is left out of the whole-parts cost: it is charged to
+        the retrieval allowance instead, so the allowance computed before the
+        fetch (no block yet) and the one in the plan (block present) agree.
+
+        Raises:
+            ValueError: `delta_parts` holds more than one memory part, or a
+                prunable one.
+        """
+        memory_parts = [part for part in delta_parts or [] if part.kind == "memory"]
+        if len(memory_parts) > 1:
+            raise ValueError(
+                f"plan() takes at most one memory part, got {len(memory_parts)}; "
+                f"the memory block is rendered once per turn"
+            )
+        memory = memory_parts[0] if memory_parts else None
+        if memory is not None and memory.prunable:
+            raise ValueError(
+                "the memory part must have prunable=False: the planner never shortens "
+                "the memory block, the fetcher packs it to `delta_allowance`"
+            )
+
+        total_budget = max(
+            0,
+            self._config.context_window
+            - max_output_tokens
+            - self._config.output_reserve_tokens
+            - self._config.safety_margin_tokens,
+        )
+
+        # Fixed segments: the stable prefix, never pruned.
+        fixed_texts = [t for t in (persona_text, static_text) if t]
+        fixed_texts += [t for t in (extra_fixed_texts or []) if t]
+        fixed_cost = self._fixed_segment_tokens(fixed_texts)
+        fixed_cost += self._tools_schema_tokens(tools)
+
+        flex_budget = max(0, total_budget - fixed_cost)
+        if flex_budget <= 0:
+            return _Allowance(
+                total_budget=total_budget,
+                fixed_cost=fixed_cost,
+                flex_budget=0,
+                delta_budget=0,
+                history_budget=0,
+                retrieval_budget=0,
+                memory=memory,
+            )
+
+        # The delta reserve is taken whole, used or not, so history_budget
+        # depends on the prefix alone. Retrieval (or the memory block) gets
+        # what the parts charged whole leave of the reserve, capped by the
+        # ratio of the flex budget.
+        delta_budget = min(self._config.turn_delta_max_tokens, flex_budget)
+        whole_texts = [part.text for part in delta_parts or [] if part.kind != "memory"]
+        whole_parts_cost = self._fixed_segment_tokens(whole_texts)
+        retrieval_budget = max(
+            0,
+            min(
+                delta_budget - whole_parts_cost,
+                int(flex_budget * self._config.retrieval_budget_ratio),
+            ),
+        )
+        return _Allowance(
+            total_budget=total_budget,
+            fixed_cost=fixed_cost,
+            flex_budget=flex_budget,
+            delta_budget=delta_budget,
+            history_budget=flex_budget - delta_budget,
+            retrieval_budget=retrieval_budget,
+            memory=memory,
+        )
+
+    def delta_allowance(
+        self,
+        *,
+        persona_text: str | None,
+        static_text: str,
+        history: list[dict[str, Any]],
+        tools: list[dict] | None,
+        max_output_tokens: int,
+        extra_fixed_texts: list[str] | None = None,
+        max_history: int | None = None,
+        delta_parts: list[TurnDeltaPart] | None = None,
+    ) -> int:
+        """Return the retrieval allowance `plan()` will give the same inputs.
+
+        The memory fetch runs before the plan and packs its block to this
+        figure, so the block fits when `plan()` charges it to
+        `retrieval_budget`. The arguments mirror `plan()`'s so a caller can
+        pass one set to both; `history` and `max_history` do not move the
+        allowance, because the history budget is what the delta reserve
+        leaves, not the other way round. A memory part in `delta_parts` is
+        validated as in `plan()` and does not change the result.
+
+        Raises:
+            ValueError: `delta_parts` holds more than one memory part, or a
+                prunable one.
+        """
+        return self._allowance(
+            persona_text=persona_text,
+            static_text=static_text,
+            tools=tools,
+            max_output_tokens=max_output_tokens,
+            extra_fixed_texts=extra_fixed_texts,
+            delta_parts=delta_parts,
+        ).retrieval_budget
+
     def plan(
         self,
         *,
@@ -581,7 +732,8 @@ class ContextBudgetPlanner:
         left, capped also at `retrieval_budget_ratio` of the flex budget.
 
         Args:
-            persona_text: Serialized persona block (MistContext.as_system_prompt_block).
+            persona_text: Serialized persona block (MistContext.as_system_prompt_block
+                or as_conversation_block).
             static_text: Static system-template body.
             retrieval_result: Auto-RAG result (or None if retrieval was skipped).
             history: Conversation history messages in chronological order.
@@ -597,29 +749,45 @@ class ContextBudgetPlanner:
                 still fits.
             max_history: Message cap handed to the history strategy as
                 `max_messages`, with `config.history_high_water_factor`.
-            delta_parts: The delta parts that are charged whole (interruption
-                note, ACTIVE NOW, spoken register, clock), as rendered text.
+            delta_parts: The delta parts, as rendered text. All but `memory`
+                are charged whole (clock, interruption note, the `active`
+                part, spoken register). At most one `memory` part,
+                `prunable=False`, is charged to `retrieval_budget` instead
+                and reported in `memory_used` and `memory_fits`; it is never
+                pruned.
 
         Returns:
             BudgetPlan describing what survives the budget, what got pruned,
             and whether anything fits at all.
+
+        Raises:
+            ValueError: `delta_parts` holds more than one memory part or a
+                prunable one, or a memory part comes with a
+                `retrieval_result`: the memory block replaces auto-retrieval,
+                and the two cannot share one allowance.
         """
-        total_budget = max(
-            0,
-            self._config.context_window
-            - max_output_tokens
-            - self._config.output_reserve_tokens
-            - self._config.safety_margin_tokens,
+        allowance = self._allowance(
+            persona_text=persona_text,
+            static_text=static_text,
+            tools=tools,
+            max_output_tokens=max_output_tokens,
+            extra_fixed_texts=extra_fixed_texts,
+            delta_parts=delta_parts,
         )
+        if allowance.memory is not None and retrieval_result is not None:
+            raise ValueError(
+                "plan() got a memory part and a retrieval_result: the memory block "
+                "replaces auto-retrieval, so a turn carries one or the other"
+            )
+        total_budget = allowance.total_budget
+        fixed_cost = allowance.fixed_cost
+        retrieval_budget = allowance.retrieval_budget
+        # Counted as the memory block counts itself (`block.py`), without a
+        # message overhead, so a block packed to the allowance fits it.
+        memory_used = self._counter.count(allowance.memory.text) if allowance.memory else 0
+        memory_fits = memory_used <= retrieval_budget
 
-        # Fixed segments: the stable prefix, never pruned.
-        fixed_texts = [t for t in (persona_text, static_text) if t]
-        fixed_texts += [t for t in (extra_fixed_texts or []) if t]
-        fixed_cost = self._fixed_segment_tokens(fixed_texts)
-        fixed_cost += self._tools_schema_tokens(tools)
-
-        flex_budget = max(0, total_budget - fixed_cost)
-        if flex_budget <= 0:
+        if allowance.flex_budget <= 0:
             logger.warning(
                 "ContextBudgetPlanner: fixed_cost %d exceeds total_budget %d "
                 "(ctx=%d, max_out=%d, reserve=%d, safety=%d). Emitting empty "
@@ -645,22 +813,12 @@ class ContextBudgetPlanner:
                 facts_dropped=(len(retrieval_result.facts) if retrieval_result else 0),
                 dropped_fact_refs=(_refs(retrieval_result.facts) if retrieval_result else ()),
                 history_compacted="budget" if history else "none",
+                memory_used=memory_used,
+                memory_fits=memory_fits,
             )
 
-        # The delta reserve is taken whole, used or not, so history_budget
-        # depends on the prefix alone. Retrieval gets what the parts charged
-        # whole leave of the reserve, capped by the ratio of the flex budget.
-        delta_budget = min(self._config.turn_delta_max_tokens, flex_budget)
-        history_budget = flex_budget - delta_budget
-        whole_texts = [part.text for part in delta_parts or []]
-        whole_parts_cost = self._fixed_segment_tokens(whole_texts)
-        retrieval_budget = max(
-            0,
-            min(
-                delta_budget - whole_parts_cost,
-                int(flex_budget * self._config.retrieval_budget_ratio),
-            ),
-        )
+        delta_budget = allowance.delta_budget
+        history_budget = allowance.history_budget
 
         # Prune retrieval by priority score.
         pruned_retrieval_text: str | None = None
@@ -703,6 +861,8 @@ class ContextBudgetPlanner:
             retrieval_rerendered=retrieval_rerendered,
             history_compacted=selection.compacted,
             delta_budget=delta_budget,
+            memory_used=memory_used,
+            memory_fits=memory_fits,
         )
 
     def _prune_retrieval(

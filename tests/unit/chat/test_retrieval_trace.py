@@ -24,10 +24,18 @@ from backend.chat.retrieval_trace import (
 )
 from backend.knowledge.models import RetrievalCandidate, RetrievedFact, fact_ref
 
-_TOP_KEYS = {"v", "auto_inject", "tools", "budget", "truncated"}
+_TOP_KEYS = {"v", "auto_inject", "tools", "budget", "memory", "prompt", "truncated"}
 _AUTO_INJECT_KEYS = {"ran", "skip_reason", "limit", "candidates"}
 _TOOL_KEYS = {"tool", "call", "limit", "candidates"}
-_BUDGET_KEYS = {"facts_kept", "facts_dropped", "history_kept", "history_raw", "fits"}
+_BUDGET_KEYS = {
+    "facts_kept",
+    "facts_dropped",
+    "history_kept",
+    "history_raw",
+    "fits",
+    "memory_used",
+    "memory_fits",
+}
 _CANDIDATE_KEYS = {"source", "ref", "rank", "score", "disposition"}
 _DISPOSITIONS = {
     "injected",
@@ -166,7 +174,7 @@ class TestShape:
         trace = builder.build()
 
         assert trace == {
-            "v": 1,
+            "v": 2,
             "auto_inject": {
                 "ran": False,
                 "skip_reason": "short_message",
@@ -175,9 +183,11 @@ class TestShape:
             },
             "tools": [],
             "budget": None,
+            "memory": None,
+            "prompt": None,
             "truncated": 0,
         }
-        assert TRACE_VERSION == 1
+        assert TRACE_VERSION == 2
 
     def test_every_key_set_matches_the_contract(self) -> None:
         vault = _vault_fact()
@@ -222,12 +232,14 @@ class TestShape:
             "history_kept": 1,
             "history_raw": 4,
             "fits": True,
+            "memory_used": 0,
+            "memory_fits": True,
         }
         assert trace["tools"][0]["tool"] == "query_knowledge_graph"
         assert trace["tools"][0]["call"] == 1
         assert trace["tools"][0]["limit"] == 20
 
-    @pytest.mark.parametrize("reason", ["disabled", "short_message", "error"])
+    @pytest.mark.parametrize("reason", ["disabled", "short_message", "error", "memory"])
     def test_each_skip_reason_is_recorded(self, reason: str) -> None:
         builder = TurnTraceBuilder()
         builder.auto_inject_skipped(reason, limit=3 if reason == "error" else None)  # type: ignore[arg-type]
@@ -255,7 +267,7 @@ class TestShape:
         json.dumps(trace, allow_nan=False)
 
     def test_trace_failed_is_the_contract_marker(self) -> None:
-        assert trace_failed() == {"v": 1, "error": "trace_failed"}
+        assert trace_failed() == {"v": 2, "error": "trace_failed"}
         assert trace_failed() is not trace_failed()
 
 
