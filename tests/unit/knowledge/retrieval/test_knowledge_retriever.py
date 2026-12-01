@@ -4,6 +4,8 @@ Covers intent-based routing, RRF merge logic, graceful fallback when the
 vector store is absent or raises, and context formatting.
 """
 
+import dataclasses
+
 import pytest
 
 from backend.errors import VectorStoreError
@@ -216,7 +218,7 @@ class TestRetrieveRouting:
         assert result.total_facts >= 1
 
     @pytest.mark.asyncio
-    async def test_live_intent_returns_mcp_suggestions_without_retrieval(self):
+    async def test_live_intent_requires_mcp_without_retrieval(self):
         # Arrange
         vector_store = FakeVectorStore()
         retriever, _ = _make_retriever(
@@ -237,18 +239,34 @@ class TestRetrieveRouting:
         assert result.total_facts == 0
 
     @pytest.mark.asyncio
-    async def test_live_intent_maps_linear_keyword_to_tool(self):
-        # Arrange
+    async def test_live_intent_result_does_not_depend_on_tool_keywords(self):
+        # Arrange -- the model picks a capability tool itself, so words that
+        # once named an MCP tool ("linear", "sprint", "pr") change nothing.
         retriever, _ = _make_retriever(intent="live")
+        timing = {"query", "retrieval_time_ms", "vector_search_time_ms", "graph_traversal_time_ms"}
+
+        def _shape(result) -> dict:
+            return {
+                f.name: getattr(result, f.name)
+                for f in dataclasses.fields(result)
+                if f.name not in timing
+            }
 
         # Act
-        result = await retriever.retrieve(
-            query="Show open linear issues for this sprint", user_id="User"
+        with_keywords = await retriever.retrieve(
+            query="Show open linear issues for this sprint and the pr", user_id="User"
+        )
+        without_keywords = await retriever.retrieve(
+            query="What is the weather doing outside now?", user_id="User"
         )
 
         # Assert
-        assert result.requires_mcp is True
-        assert any("linear" in tool for tool in result.suggested_tools)
+        assert with_keywords.requires_mcp is True
+        assert with_keywords.intent == "live"
+        assert with_keywords.formatted_context == (
+            "This query requires live data from external tools."
+        )
+        assert _shape(with_keywords) == _shape(without_keywords)
 
     @pytest.mark.asyncio
     async def test_no_classifier_defaults_to_relational_intent(self):

@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from backend.capabilities.mcp.transport import McpToolResult, McpToolSpec
@@ -138,6 +138,14 @@ class FakeHomeAssistant:
             that outlives it raises `McpTransportError`, as a slow server would.
         close_error: When set, `close` raises it after recording the call.
         live_context: The text `GetLiveContext` returns by default.
+        refuse_domain_only: Answer a call that names neither a `name` nor an `area` (such as
+            `{"domain": ["light"]}`) with a tool error, as a server that will not act on a
+            whole domain would; off by default, so such a call is accepted.
+        refuse_names: Answer a call whose `name` is one of these with "Unable to find a device
+            named ...".
+        call_delay_s: How long every call takes before it answers, slept through `sleep` in a
+            task of its own, so a `FakeClock` sees that task finish on wake.
+        sleep: What `call_delay_s` is slept with; pass a `FakeClock`'s `sleep`.
         open_tasks, list_tools_tasks, close_tasks: The task each such call ran in.
         calls: Every `call_tool`, in order, including ones that failed.
         transports: Every transport `transport()` built.
@@ -162,6 +170,10 @@ class FakeHomeAssistant:
         self.call_gate: asyncio.Event | None = None
         self.close_error: BaseException | None = None
         self.live_context = DEFAULT_LIVE_CONTEXT
+        self.refuse_domain_only = False
+        self.refuse_names: set[str] = set()
+        self.call_delay_s = 0.0
+        self.sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
         self.open_tasks: list[asyncio.Task[object] | None] = []
         self.list_tools_tasks: list[asyncio.Task[object] | None] = []
         self.close_tasks: list[asyncio.Task[object] | None] = []
@@ -213,12 +225,24 @@ class FakeHomeAssistant:
             )
         return [spec for spec in specs if spec.name not in self.omit]
 
-    def default_result(self, name: str) -> McpToolResult:
-        """Return the answer to a call nothing scripted: ok, an unknown-tool error, or context."""
+    def default_result(
+        self, name: str, arguments: Mapping[str, object] | None = None
+    ) -> McpToolResult:
+        """Return the answer to a call nothing scripted: ok, a refusal, or context.
+
+        A refusal is an unknown-tool error, or one `refuse_domain_only` or `refuse_names` asks
+        for.
+        """
         if name not in {spec.name for spec in self.tool_specs()}:
             return tool_error(f"Unknown tool: {name}")
         if name in (LIVE_CONTEXT, prefixed_name(LIVE_CONTEXT)):
             return McpToolResult(is_error=False, text=self.live_context, structured=None)
+        arguments = arguments or {}
+        target = arguments.get("name")
+        if self.refuse_domain_only and target is None and arguments.get("area") is None:
+            return tool_error("Name or area is required")
+        if isinstance(target, str) and target in self.refuse_names:
+            return tool_error(f"Unable to find a device named {target}")
         return McpToolResult(is_error=False, text=_OK_TEXT, structured={"success": True})
 
 
@@ -256,12 +280,16 @@ class FakeHomeAssistantTransport:
                 await asyncio.wait_for(self._server.call_gate.wait(), timeout_s)
             except TimeoutError as exc:
                 raise McpTransportError(f"{name} timed out after {timeout_s} s") from exc
+        if self._server.call_delay_s > 0:
+            # A task of its own, so a `FakeClock` wakes it and sees it finish rather than
+            # waiting on this call's task, which may go on to await other calls.
+            await asyncio.ensure_future(self._server.sleep(self._server.call_delay_s))
         if self._server.call_script:
             scripted = self._server.call_script.popleft()
             if isinstance(scripted, BaseException):
                 raise scripted
             return scripted
-        return self._server.default_result(name)
+        return self._server.default_result(name, arguments)
 
     async def close(self) -> None:
         self._server.close_tasks.append(asyncio.current_task())

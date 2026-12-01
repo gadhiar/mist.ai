@@ -1,7 +1,7 @@
 """`MusicCapability`: MIST's music contract over the Spotify Web API client.
 
 The tools (`music.play`, `music.control`, `music.volume`, `music.now_playing`), their argument
-rules, the fast path and the spoken summaries belong to MIST; `SpotifyApi` only carries the
+rules and the spoken summaries belong to MIST; `SpotifyApi` only carries the
 calls. Two Spotify behaviours shape the code here:
 
 - A player command with no active device fails with `no_active_device`, which is the normal
@@ -28,14 +28,11 @@ from ..clock import Clock
 from ..contracts import (
     Capability,
     CapabilityStatus,
-    FastIntent,
     InvocationContext,
-    RoutingHints,
     ToolOutcome,
     ToolSpec,
 )
 from ..replies import SPOKEN_WORDS_MAX, ok_summary, render_read
-from .intents import match_music_intent
 from .spotify_api import (
     SEARCH_KINDS,
     PlaybackState,
@@ -46,7 +43,7 @@ from .spotify_api import (
     SpotifyDevice,
     SpotifyRateLimitedError,
 )
-from .token_store import SpotifyTokenStore, not_authorized
+from .token_store import NOT_AUTHORIZED, SpotifyTokenStore, not_authorized
 
 PLAY = "music.play"
 CONTROL = "music.control"
@@ -94,9 +91,23 @@ class PlayArgs(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    query: str | None = None
-    kind: SearchKind | None = None
-    device: str | None = None
+    query: str | None = Field(
+        default=None,
+        description=(
+            "What to play in the user's words, such as a title, an artist or a genre. Leave out"
+            " to resume."
+        ),
+    )
+    kind: SearchKind | None = Field(
+        default=None, description="What the query names; leave out to search every kind."
+    )
+    device: str | None = Field(
+        default=None,
+        description=(
+            "A Spotify device by name, only when the user names one. Leave out for the device"
+            " in use."
+        ),
+    )
 
     @field_validator("query", "device")
     @classmethod
@@ -118,14 +129,19 @@ class VolumeArgs(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    level_pct: int | None = Field(default=None, ge=0, le=100)
-    change: _Change | None = None
+    level_pct: int | None = Field(
+        default=None, ge=0, le=100, description="The volume in percent, when the user gives one."
+    )
+    change: _Change | None = Field(
+        default=None,
+        description=f"Up or down by {VOLUME_STEP_PCT} points, when the user gives no level.",
+    )
 
     @model_validator(mode="after")
     def require_exactly_one(self) -> VolumeArgs:
         """Refuse both or neither; the grammar cannot express this rule."""
         if (self.level_pct is None) == (self.change is None):
-            raise ValueError("give exactly one of level_pct and change")
+            raise ValueError("level_pct and change were both given, or neither was")
         return self
 
 
@@ -152,8 +168,9 @@ class _NoFallbackDeviceError(SpotifyApiError):
 class MusicCapability(Capability):
     """Plays, controls and reports Spotify playback through `SpotifyApi`.
 
-    No `is_explicit` hook exists: under the default policy a model-chosen `music.play` is
-    confirmed, and only the anchored fast-path grammar runs one directly.
+    `music.play` runs without confirmation by default: starting playback is cheap to undo, and
+    asking first made every request take two turns. A policy override can still set it to
+    confirm.
     """
 
     name = "music"
@@ -185,17 +202,24 @@ class MusicCapability(Capability):
         self._tools = (
             ToolSpec(
                 name=PLAY,
-                description="play a song, album, artist or playlist; no query resumes",
+                description=(
+                    "Play a song, album, artist or playlist on Spotify, found by a search. With no"
+                    " query it resumes what was paused. To pause, skip or go back, use"
+                    " music.control."
+                ),
                 args_model=PlayArgs,
                 risk="physical",
-                default_policy="confirm_inferred",
+                default_policy="allow",
                 summarize=_summarize_play,
                 ack="Finding that on Spotify.",
                 view="music",
             ),
             ToolSpec(
                 name=CONTROL,
-                description="pause, resume, skip to next or go back to previous",
+                description=(
+                    "Pause, resume, skip to the next track or go back to the previous one. To play"
+                    " something by name, use music.play."
+                ),
                 args_model=ControlArgs,
                 risk="reversible",
                 default_policy="allow",
@@ -205,7 +229,7 @@ class MusicCapability(Capability):
             ),
             ToolSpec(
                 name=VOLUME,
-                description="set the volume to a level or turn it up or down",
+                description="Set the Spotify volume to a level, or turn it up or down.",
                 args_model=VolumeArgs,
                 risk="reversible",
                 default_policy="allow",
@@ -215,7 +239,7 @@ class MusicCapability(Capability):
             ),
             ToolSpec(
                 name=NOW_PLAYING,
-                description="say what is playing",
+                description="Report what is playing on Spotify now, or that nothing is.",
                 args_model=NowPlayingArgs,
                 risk="read",
                 default_policy="allow",
@@ -228,18 +252,6 @@ class MusicCapability(Capability):
     def tools(self) -> Sequence[ToolSpec]:
         """Return `music.play`, `music.control`, `music.volume` and `music.now_playing`."""
         return self._tools
-
-    def routing_hints(self) -> RoutingHints:
-        """Return no keywords beyond the router's music floor, and a few exemplars."""
-        return RoutingHints(
-            keywords=(),
-            exemplars=(
-                "play some jazz",
-                "pause the music",
-                "turn the volume up",
-                "what song is this",
-            ),
-        )
 
     async def start(self) -> None:
         """Note a missing token file, so the status says so before any call."""
@@ -261,10 +273,6 @@ class MusicCapability(Capability):
             return CapabilityStatus(self.name, "unavailable", failure.reason, now)
         return CapabilityStatus(self.name, "degraded", failure.reason, now)
 
-    def match_intent(self, text: str) -> FastIntent | None:
-        """Match the music fast-path rows."""
-        return match_music_intent(text)
-
     async def invoke(self, tool: str, args: BaseModel, ctx: InvocationContext) -> ToolOutcome:
         """Run the call against Spotify and render the outcome.
 
@@ -283,7 +291,10 @@ class MusicCapability(Capability):
             else:
                 raise ValueError(f"music has no tool {tool!r} taking {type(args).__name__}")
         except SpotifyAuthError as exc:
-            return self._outage(str(exc), _NOT_AUTHORIZED_SUMMARY)
+            # The error names the command that authorizes Spotify, which the status surface
+            # shows the user; the tool result carries the reason word alone, so no result
+            # reads as an instruction to the model.
+            return self._outage(str(exc), _NOT_AUTHORIZED_SUMMARY, outcome_reason=NOT_AUTHORIZED)
         except SpotifyApiError as exc:
             if exc.reason in _OUTAGE_REASONS:
                 return self._outage(exc.reason, _OUTAGE_SUMMARIES[exc.reason])
@@ -461,9 +472,15 @@ class MusicCapability(Capability):
 
     # -- Failures --------------------------------------------------------------------------
 
-    def _outage(self, reason: str, summary: str) -> ToolOutcome:
+    def _outage(
+        self, reason: str, summary: str, *, outcome_reason: str | None = None
+    ) -> ToolOutcome:
         self._failure = _Failure(reason, self._clock.now())
-        return ToolOutcome(status="unavailable", summary=summary, reason=reason)
+        return ToolOutcome(
+            status="unavailable",
+            summary=summary,
+            reason=reason if outcome_reason is None else outcome_reason,
+        )
 
 
 def _error_outcome(exc: SpotifyApiError) -> ToolOutcome:

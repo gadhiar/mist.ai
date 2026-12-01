@@ -195,6 +195,34 @@ CODE_REVISIONS: tuple[CodeRevision, ...] = (
             "so every request is sent exactly as before. New turns only."
         ),
     ),
+    CodeRevision(
+        extraction_version="2026-11-06-r6",
+        code_identity="ci1-b0ee3e35296a7d3cf41106d1524b7430de3e8c4be6b24a53a9c5501663becfd8",
+        date="2026-11-28",
+        reason=(
+            "Turn actions on the Stage 2 context (mist-model-driven-capabilities T13); a "
+            "turn with no actions renders as before. New turns only."
+        ),
+    ),
+    CodeRevision(
+        extraction_version="2026-11-06-r6",
+        code_identity="ci1-35fff6518b91c68a583dfbc815351c85d78a3bcfb2c3d3a455f08293f552235c",
+        date="2026-11-29",
+        reason=(
+            "Stage 9 leaves capability skill ids alone (mist-model-driven-capabilities T15). "
+            "New turns only."
+        ),
+    ),
+    CodeRevision(
+        extraction_version="2026-11-06-r6",
+        code_identity="ci1-8fed94c778e6afb0136916ecf8ee54fa1e792dfac6f0d2409b5dc97a4541142e",
+        date="2026-11-30",
+        reason=(
+            "The provider builds its client timeout with the openai SDK's own type "
+            "(mist-model-driven-capabilities T24); every request is sent as before. "
+            "New turns only."
+        ),
+    ),
 )
 
 

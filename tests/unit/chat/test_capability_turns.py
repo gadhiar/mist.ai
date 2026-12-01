@@ -1,319 +1,222 @@
-"""Capability actions chosen on the model path, through an attached `CapabilityTurnPort`.
+"""Capability tools as native tool calls of the main chat pass, through `CapabilityTurnPort`.
 
-When `pre_llm` does not answer a turn, the handler asks the host to route it (`plan_turn`),
-then hands `run_actions` a decode callback that runs the constrained decode on the
-`interaction` tier. The result either answers the turn from a template, with no main pass, or
-gives today's passes an actions block and appends its notices. These tests drive whole turns
-through `handle_message_streaming` with `FakeStreamingLLMProvider`, scripting the decode as one
-of its passes, and a fake port that follows the real port's signatures
+`ConversationHandler.attach_capability_host` binds the port. Each turn reads the host's tool
+surface once and sends the knowledge tools plus the surface's schemas on every pass, so the
+prompt prefix llama-server cached for pass 1 holds for every later pass. A call whose
+`host.owner` is not None runs through `host.call`; any other call runs through the knowledge
+dispatch. These tests drive whole turns through `handle_message_streaming` with
+`FakeStreamingLLMProvider` and `FakeHost`, a fake that follows the port's tool-call methods
 (`backend/capabilities/contracts.py`, `CapabilityTurnPort`).
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
-from collections.abc import AsyncIterator, Callable, Sequence
+import time
+from collections.abc import Awaitable, Callable, Sequence
 from types import SimpleNamespace
 from typing import Any, Literal
 
 import pytest
-from pydantic import BaseModel
 
-from backend.capabilities.action_log import ActionLog
+from backend.capabilities.catalog import ToolSurface
 from backend.capabilities.contracts import (
-    ActionDecode,
     ActionRecord,
-    ActionResult,
-    DecodeFn,
-    DecodeReply,
-    PreTurnResolution,
+    DecisionResult,
+    ToolCallResult,
     ToolOutcome,
-    ToolSpec,
-    TurnPlan,
 )
-from backend.capabilities.db import CapabilitiesDb
-from backend.capabilities.decoder import ActionDecoder
-from backend.capabilities.host import DECODE_FAILURE_NOTICE, CapabilityHost, HostSettings
-from backend.capabilities.policy import PolicyTable
-from backend.capabilities.power import FixedTiers, ModelTier
-from backend.capabilities.router import RouteDecision, RouterConfig, ToolRouter
-from backend.capabilities.schema import to_args_schema
-from backend.capabilities.secrets import SecretRegistry
-from backend.chat.context_budget import ApproximateTokenCounter, ContextBudgetPlanner
-from backend.chat.conversation_handler import KNOWLEDGE_TOOL_SCHEMAS, ConversationHandler
+from backend.chat.context_budget import ContextBudgetPlanner, TurnDeltaPart
+from backend.chat.conversation_handler import (
+    KNOWLEDGE_TOOL_SCHEMAS,
+    ConversationHandler,
+    _capability_tool_events,
+    _render_turn_delta,
+)
 from backend.chat.stream_events import Complete, StreamEvent, Token, WSEvent
 from backend.chat.turn_scope import TurnRequest, TurnScope
-from backend.errors import ActionDecodeError, CapabilityUnavailableError
-from backend.knowledge.models import RetrievalResult, RetrievedFact
+from backend.knowledge.models import RetrievalResult
 from backend.knowledge.retrieval.knowledge_retriever import KnowledgeRetriever
 from backend.knowledge.storage.graph_store import GraphStore
-from backend.llm.instrumented_provider import get_llm_call_context
-from backend.llm.models import LLMRequest, LLMResponse, ThinkingConfig
 from backend.llm.models import ToolCall as LLMToolCall
-from backend.llm.provider import StreamingLLMProvider
 from tests.mocks.config import build_test_config
 from tests.mocks.embeddings import FakeEmbeddingGenerator
 from tests.mocks.neo4j import FakeNeo4jConnection
 from tests.mocks.streaming_llm import FakeStreamingLLMProvider, ScriptedPass
-from tests.unit.capabilities.fakes import (
-    FakeCapability,
-    FakeClock,
-    RecordingEventSink,
-    make_tool_spec,
-)
 from tests.unit.conftest import make_test_conventions_loader
 
-_SECRET = "tok-quince-7741"
-_SENTENCE = "Actions run only through the action system."
-_NOTICE = "(I could not work out an action, so none ran.)"
-_PROFILE = "=== USER PROFILE ===\nRaj takes his tea without sugar."
-_SENTINEL = "SENTINEL-plum-4471 Raj keeps his spare key under the blue pot."
+SECRET = "tok-quince-7741"
+SENTENCE = "Actions run only through the action system."
+INDEX = "=== MORE TOOLS ===\nmusic.play: Play music on a speaker."
 
-_DECODE = ActionDecode(
-    messages=(
-        {"role": "system", "content": "Choose actions."},
-        {"role": "user", "content": "set a timer for ten minutes"},
-    ),
-    response_schema={
-        "type": "object",
-        "properties": {"calls": {"type": "array"}, "also_reply": {"type": "boolean"}},
-        "required": ["calls", "also_reply"],
-        "additionalProperties": False,
-    },
-    max_tokens=256,
-    temperature=0.0,
-)
-_DECODE_JSON = '{"calls":[{"tool":"timers.start","args":{"minutes":10}}],"also_reply":false}'
+# Tool name -> owning capability. The key is the owner, not the name's prefix: alarms owns
+# `timers.start`, as the real host's registry has it.
+OWNERS: dict[str, str] = {
+    "timers.start": "alarms",
+    "alarms.set": "alarms",
+    "lights.power": "lights",
+    "confirmation.decide": "lights",
+}
+FIND_TOOLS = "find_tools"
+USE_TOOL = "use_tool"
 
 
-def _decode_pass(content: str = _DECODE_JSON) -> ScriptedPass:
-    """The decode's scripted pass, streamed in two pieces so the callback must join them."""
-    half = len(content) // 2
-    return ScriptedPass(chunks=[content[:half], content[half:]], finish_reason="stop")
+def schema(name: str) -> dict[str, Any]:
+    """A function schema in the shape the catalog builds."""
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": f"Run {name}.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
 
 
-# --- Fakes --------------------------------------------------------------------
-
-
-def _route() -> RouteDecision:
-    return RouteDecision(capabilities=("timers",), reasons={"timers": "keyword:timer"}, dropped={})
-
-
-def _plan(decode: ActionDecode | None = _DECODE) -> TurnPlan:
-    offered = frozenset({"timers.start"}) if decode is not None else frozenset()
-    return TurnPlan(route=_route(), offered=offered, decode=decode)
-
-
-def _result(
-    *records: ActionRecord,
-    also_reply: bool = True,
-    reply: str | None = None,
-    block: str = "",
-    notices: Sequence[str] = (),
-    events: Sequence[dict[str, object]] = (),
-) -> ActionResult:
-    return ActionResult(
-        records=records,
-        also_reply=also_reply,
-        reply=reply,
-        block=block,
-        notices=tuple(notices),
-        events=tuple(events),
+def surface(*names: str, index: str | None = None) -> ToolSurface:
+    names = names or ("timers.start", "alarms.set", "lights.power")
+    return ToolSurface(
+        schemas=tuple(schema(name) for name in names),
+        index=index,
+        fingerprint="fp-" + "-".join(names),
     )
 
 
-class _Port:
-    """A `CapabilityTurnPort` for the model path.
+def call(name: str, call_id: str = "call-1", **arguments: Any) -> LLMToolCall:
+    return LLMToolCall(id=call_id, name=name, arguments=arguments)
 
-    `pre_llm` answers from `pre_script` (None past its end). `plan_turn` returns `plan`, or
-    calls it when it is callable, or raises it when it is an exception. `run_actions` calls the
-    handler's decode callback when the plan has a decode, as the host does, and treats the
-    failures the host turns into its decode-failure notice the same way; then it returns
-    `result` or raises it.
+
+def record(
+    *,
+    tool: str = "timers.start",
+    capability: str = "alarms",
+    status: Literal[
+        "ok", "invalid_args", "pending_confirmation", "unavailable", "error", "denied"
+    ] = "ok",
+    summary: str = "Timer set for 10 minutes.",
+    reason: str | None = None,
+    tool_call_id: str = "call-1",
+    args_summary: str = "minutes=10",
+) -> ActionRecord:
+    return ActionRecord(
+        tool_call_id=tool_call_id,
+        tool=tool,
+        capability=capability,
+        risk="reversible",
+        args_summary=args_summary,
+        outcome=ToolOutcome(status=status, summary=summary, reason=reason),
+        duration_ms=7,
+        power_level="full",
+        ack="On it.",
+        view="timers",
+    )
+
+
+def result(*records: ActionRecord, events: Sequence[dict[str, object]] = ()) -> ToolCallResult:
+    content = records[0].outcome.to_llm_json() if records else '{"status":"ok"}'
+    return ToolCallResult(content=content, records=records, events=tuple(events))
+
+
+Script = Callable[[LLMToolCall], Awaitable[ToolCallResult]]
+
+
+class FakeHost:
+    """A `CapabilityTurnPort` for the tool-call path.
+
+    `owner` follows the real host's keys: a registered tool's owning capability, `use_tool`
+    the owner of the tool it names, `find_tools` (and a `use_tool` naming no registered
+    tool) `FIND_TOOLS`, any other name None. `call` runs `scripts[name]` when there is one;
+    otherwise it returns one ok record for the tool it ran. Every call is logged in `calls`.
     """
 
     def __init__(
         self,
         *,
-        plan: TurnPlan | BaseException | Callable[..., TurnPlan] | None = None,
-        result: ActionResult | BaseException | None = None,
-        pre_script: Sequence[PreTurnResolution | None] = (),
+        tool_surface: ToolSurface | None = None,
+        owners: dict[str, str] | None = None,
+        context: str | None = None,
+        decide_result: DecisionResult | None = None,
         drain_script: Sequence[list[dict[str, object]]] = (),
-        decode_wrapper: Callable[[Any], Any] | None = None,
     ) -> None:
-        self._plan = plan
-        self._result = result if result is not None else _result()
-        self._pre_script = list(pre_script)
+        self.surface = tool_surface if tool_surface is not None else surface()
+        self.owners = dict(OWNERS if owners is None else owners)
+        self.context = context
+        self.decide_result = decide_result
+        self.scripts: dict[str, Script] = {}
+        self.calls: list[dict[str, Any]] = []
+        self.surface_reads = 0
+        self.context_reads: list[str] = []
+        self.decide_calls: list[tuple[str, str, str]] = []
         self._drain_script = list(drain_script)
-        self._decode_wrapper = decode_wrapper
-        self.pre_llm_calls: list[dict[str, Any]] = []
-        self.plan_calls: list[dict[str, Any]] = []
-        self.run_calls: list[dict[str, Any]] = []
-        self.decode_replies: list[DecodeReply] = []
-        self.decode_errors: list[BaseException] = []
-        self.record_turn_calls: list[tuple[str, list[str]]] = []
-        self.before_raise: list[Callable[[], None]] = []
 
-    async def pre_llm(
-        self, session_id: str, turn_id: str, utterance: str, *, received_at: float | None = None
-    ) -> PreTurnResolution | None:
-        self.pre_llm_calls.append(
-            {"turn_id": turn_id, "utterance": utterance, "received_at": received_at}
-        )
-        return self._pre_script.pop(0) if self._pre_script else None
+    def tool_surface(self) -> ToolSurface:
+        self.surface_reads += 1
+        return self.surface
 
-    def plan_turn(
+    def turn_context(self, session_id: str) -> str | None:
+        self.context_reads.append(session_id)
+        return self.context
+
+    def owns(self, tool_name: str) -> bool:
+        return tool_name in self.owners or tool_name in (FIND_TOOLS, USE_TOOL)
+
+    def owner(self, tool_call: LLMToolCall, session_id: str) -> str | None:
+        if tool_call.name == FIND_TOOLS:
+            return FIND_TOOLS
+        if tool_call.name == USE_TOOL:
+            return self.owners.get(str(tool_call.arguments.get("tool")), FIND_TOOLS)
+        return self.owners.get(tool_call.name)
+
+    async def call(
         self,
         session_id: str,
+        turn_id: str,
         utterance: str,
-        recent: Sequence[tuple[str, str]],
+        tool_call: LLMToolCall,
         *,
+        call_index: int,
         received_at: float | None = None,
-    ) -> TurnPlan:
-        self.plan_calls.append(
+    ) -> ToolCallResult:
+        self.calls.append(
             {
                 "session_id": session_id,
+                "turn_id": turn_id,
                 "utterance": utterance,
-                "recent": list(recent),
+                "call": tool_call,
+                "call_index": call_index,
                 "received_at": received_at,
             }
         )
-        if self._plan is None:
-            raise AssertionError("routing is not part of this turn")
-        if isinstance(self._plan, BaseException):
-            raise self._plan
-        if callable(self._plan):
-            return self._plan(session_id, utterance, recent)
-        return self._plan
+        script = self.scripts.get(tool_call.name)
+        if script is not None:
+            return await script(tool_call)
+        if tool_call.name == FIND_TOOLS:
+            return result()
+        tool = tool_call.name
+        if tool == USE_TOOL:
+            tool = str(tool_call.arguments.get("tool"))
+        return result(record(tool=tool, capability=self.owners[tool], tool_call_id=tool_call.id))
 
-    async def run_actions(
-        self, session_id: str, turn_id: str, utterance: str, plan: TurnPlan, decode: DecodeFn
-    ) -> ActionResult:
-        self.run_calls.append({"turn_id": turn_id, "utterance": utterance, "plan": plan})
-        if plan.decode is not None:
-            call = decode(plan.decode)
-            if self._decode_wrapper is not None:
-                call = self._decode_wrapper(call)
-            try:
-                self.decode_replies.append(await call)
-            except (ActionDecodeError, TimeoutError, CapabilityUnavailableError) as exc:
-                self.decode_errors.append(exc)
-                return _result(notices=[_NOTICE])
-        if isinstance(self._result, BaseException):
-            for hook in self.before_raise:
-                hook()
-            raise self._result
-        return self._result
-
-    async def decide(self, *args: Any, **kwargs: Any):  # noqa: ANN201
-        raise AssertionError("no decision is part of this turn")
+    async def decide(
+        self, session_id: str, proposal_id: str, decision: Literal["approve", "reject"]
+    ) -> DecisionResult:
+        self.decide_calls.append((session_id, proposal_id, decision))
+        assert self.decide_result is not None
+        return self.decide_result
 
     def static_sentence(self) -> str:
-        return _SENTENCE
+        return SENTENCE
 
     def redact(self, text: str) -> str:
-        return text.replace(_SECRET, "***")
-
-    def record_turn(self, session_id: str, used: Any) -> None:
-        self.record_turn_calls.append((session_id, list(used)))
+        return text.replace(SECRET, "***")
 
     def drain_events(self, session_id: str) -> list[dict[str, object]]:
         return self._drain_script.pop(0) if self._drain_script else []
 
 
-def _real_host() -> CapabilityHost:
-    """A `CapabilityHost` over one timers capability, with no tier gating its plans."""
-    timers = FakeCapability("timers", tools=(make_tool_spec("timers.start"),), keywords=("timer",))
-    counter = ApproximateTokenCounter()
-    router = ToolRouter(
-        [timers], RouterConfig(token_budget=1200, reserved_tokens=100), counter, None
-    )
-    return CapabilityHost(
-        [timers],
-        router=router,
-        counter=counter,
-        policy=PolicyTable.from_specs(timers.tools(), None),
-        decoder=ActionDecoder(),
-        secrets=SecretRegistry(),
-        action_log=ActionLog(CapabilitiesDb(":memory:")),
-        event_sink=RecordingEventSink(),
-        clock=FakeClock(),
-        settings=HostSettings(),
-    )
-
-
-class _RecordingTiers:
-    """Tiers that log each lookup, so a test sees when the provider is asked for."""
-
-    def __init__(self, provider: StreamingLLMProvider | None) -> None:
-        self._provider = provider
-        self.asked: list[ModelTier] = []
-
-    def provider(self, tier: ModelTier) -> StreamingLLMProvider | None:
-        self.asked.append(tier)
-        return self._provider
-
-
-class _BlockingStream:
-    """A provider stream that never yields, and records whether it was closed."""
-
-    def __init__(self) -> None:
-        self.started = asyncio.Event()
-        self.closed = False
-
-    def __aiter__(self) -> _BlockingStream:
-        return self
-
-    async def __anext__(self) -> LLMResponse:
-        self.started.set()
-        await asyncio.Event().wait()
-        raise StopAsyncIteration
-
-    async def aclose(self) -> None:
-        self.closed = True
-
-
-class _BlockingDecodeProvider(FakeStreamingLLMProvider):
-    """Blocks the decode on a `_BlockingStream`; every other pass plays from the script."""
-
-    def __init__(self, passes: list[ScriptedPass]) -> None:
-        super().__init__(passes)
-        self.stream = _BlockingStream()
-
-    def generate(self, request: LLMRequest, *, stream: bool = False) -> Any:  # type: ignore[override]
-        if request.response_schema is not None:
-            self.calls.append(request)
-            return self.stream
-        return super().generate(request, stream=stream)
-
-
-class _ContextProvider(FakeStreamingLLMProvider):
-    """Records the LLM call context each request was made under."""
-
-    def __init__(self, passes: list[ScriptedPass]) -> None:
-        super().__init__(passes)
-        self.contexts: list[dict[str, Any]] = []
-
-    async def generate(  # type: ignore[override]
-        self, request: LLMRequest, *, stream: bool = False
-    ) -> AsyncIterator[LLMResponse]:
-        self.contexts.append(dict(get_llm_call_context()))
-        async for chunk in super().generate(request, stream=stream):
-            yield chunk
-
-
-class _SpyPlanner(ContextBudgetPlanner):
-    def __init__(self, config: Any) -> None:
-        super().__init__(config)
-        self.extra_fixed_texts: list[list[str] | None] = []
-
-    def plan(self, **kwargs: Any):  # noqa: ANN201
-        self.extra_fixed_texts.append(kwargs.get("extra_fixed_texts"))
-        return super().plan(**kwargs)
-
-
-class _FakeEventStore:
+class FakeEventStore:
     def __init__(self) -> None:
         self.events: list[Any] = []
         self._sessions: dict[str, SimpleNamespace] = {}
@@ -330,7 +233,7 @@ class _FakeEventStore:
         return f"evt-{len(self.events)}"
 
 
-class _CountingDispatcher:
+class CountingDispatcher:
     def __init__(self) -> None:
         self.wakes = 0
 
@@ -338,35 +241,15 @@ class _CountingDispatcher:
         self.wakes += 1
 
 
-def _vault_fact(text: str) -> RetrievedFact:
-    return RetrievedFact(
-        subject="VaultNote",
-        subject_type="VaultSession",
-        predicate="MENTIONS",
-        object="Keys",
-        object_type="VaultChunk",
-        properties={"path": "sessions/keys.md", "text": text, "content": text},
-        similarity_score=0.9,
-        graph_distance=999,
-    )
-
-
-class _Retriever(KnowledgeRetriever):
-    """Returns one vault fact carrying `text` when set, else nothing."""
-
-    def __init__(self, config: Any, graph_store: GraphStore, text: str | None = None) -> None:
-        super().__init__(config=config, graph_store=graph_store)
-        self.text = text
-
+class _EmptyRetriever(KnowledgeRetriever):
     async def retrieve(self, query: str, user_id: str = "User", **_kwargs: Any) -> RetrievalResult:
-        facts = [_vault_fact(self.text)] if self.text else []
         return RetrievalResult(
             query=query,
             user_id=user_id,
-            facts=facts,
-            entities_found=len(facts),
-            total_facts=len(facts),
-            formatted_context=f"Relevant prose:\n{self.text}" if self.text else "",
+            facts=[],
+            entities_found=0,
+            total_facts=0,
+            formatted_context="",
             retrieval_time_ms=0.0,
             vector_search_time_ms=0.0,
             graph_traversal_time_ms=0.0,
@@ -381,79 +264,82 @@ class _FakeExtractionPipeline:
         return ValidationResult(valid=True, entities=[], relationships=[])
 
 
-class _Dispatch:
-    """Stands in for `_dispatch_tool` and records what reached it."""
+class KnowledgeDispatch:
+    """Stands in for `_dispatch_tool`, the knowledge dispatch, and records what reached it."""
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.scripts: dict[str, Callable[[LLMToolCall], Awaitable[str]]] = {}
 
     async def __call__(self, scope: TurnScope, tool_call: LLMToolCall) -> str:
         self.calls.append(tool_call.name)
-        return "stub tool result"
+        script = self.scripts.get(tool_call.name)
+        if script is not None:
+            return await script(tool_call)
+        return f"knowledge result for {tool_call.name}"
 
 
-def _make_handler(
+class SpyPlanner(ContextBudgetPlanner):
+    """Records the tools and delta parts each plan was asked to charge."""
+
+    def __init__(self, config: Any) -> None:
+        super().__init__(config)
+        self.tools: list[Any] = []
+        self.delta_parts: list[Any] = []
+
+    def plan(self, **kwargs: Any):  # noqa: ANN201
+        self.tools.append(kwargs.get("tools"))
+        self.delta_parts.append(kwargs.get("delta_parts"))
+        return super().plan(**kwargs)
+
+
+class RecordingTracker:
+    """A `ToolUsageTracker` stand-in that keeps every record it is given."""
+
+    def __init__(self) -> None:
+        self.records: list[Any] = []
+
+    def record(self, tool_record: Any) -> None:
+        self.records.append(tool_record)
+
+
+def make_handler(
     passes: Sequence[ScriptedPass] = (),
     *,
-    port: _Port | None = None,
-    tiers: Any = "same",
-    provider: FakeStreamingLLMProvider | None = None,
-    retrieval_text: str | None = None,
+    host: FakeHost | None = None,
+    dispatcher: CountingDispatcher | None = None,
     planner: bool = False,
-    dispatcher: _CountingDispatcher | None = None,
-) -> tuple[ConversationHandler, FakeStreamingLLMProvider, _FakeEventStore]:
-    """Build a handler; `tiers="same"` serves the interaction tier from the handler's provider."""
+) -> tuple[ConversationHandler, FakeStreamingLLMProvider, FakeEventStore]:
     config = build_test_config()
     graph_store = GraphStore(FakeNeo4jConnection(), FakeEmbeddingGenerator())
-    provider = provider if provider is not None else FakeStreamingLLMProvider(list(passes))
+    provider = FakeStreamingLLMProvider(list(passes))
     handler = ConversationHandler(
         config=config,
         graph_store=graph_store,
         extraction_pipeline=_FakeExtractionPipeline(),
-        retriever=_Retriever(config, graph_store, retrieval_text),
+        retriever=_EmptyRetriever(config=config, graph_store=graph_store),
         llm_provider=provider,
         conventions_loader=make_test_conventions_loader(),
-        budget_planner=_SpyPlanner(config.context_budget) if planner else None,
+        budget_planner=SpyPlanner(config.context_budget) if planner else None,
     )
-    store = _FakeEventStore()
+    store = FakeEventStore()
     handler.event_store = store  # type: ignore[assignment]
-    handler._dispatch_tool = _Dispatch()  # type: ignore[method-assign]
+    handler._dispatch_tool = KnowledgeDispatch()  # type: ignore[method-assign]
     if dispatcher is not None:
         handler._extraction_dispatcher = dispatcher  # type: ignore[assignment]
-    if port is not None:
-        if tiers == "same":
-            tiers = FixedTiers({"interaction": provider})
-        handler.attach_capability_host(port, tiers=tiers)
+    if host is not None:
+        handler.attach_capability_host(host)  # type: ignore[arg-type]
     return handler, provider, store
 
 
-def _record(
-    *,
-    tool: str = "timers.start",
-    capability: str = "timers",
-    status: Literal[
-        "ok", "invalid_args", "pending_confirmation", "unavailable", "error", "denied"
-    ] = "ok",
-    summary: str = "Timer set for 10 minutes.",
-    reason: str | None = None,
-    tool_call_id: str = "call-1",
-) -> ActionRecord:
-    return ActionRecord(
-        tool_call_id=tool_call_id,
-        tool=tool,
-        capability=capability,
-        risk="reversible",
-        args_summary="minutes=10",
-        outcome=ToolOutcome(status=status, summary=summary, reason=reason),
-        duration_ms=7,
-        power_level="full",
-        ack="Setting a timer.",
-        view="timers",
-    )
+def knowledge(handler: ConversationHandler) -> KnowledgeDispatch:
+    dispatch = handler._dispatch_tool
+    assert isinstance(dispatch, KnowledgeDispatch)
+    return dispatch
 
 
-async def _collect(
-    handler: ConversationHandler, message: str, session_id: str = "s1"
+async def collect(
+    handler: ConversationHandler, message: str = "set a timer", session_id: str = "s1"
 ) -> list[StreamEvent]:
     return [
         event
@@ -463,7 +349,7 @@ async def _collect(
     ]
 
 
-def _capture_scopes(handler: ConversationHandler) -> list[TurnScope]:
+def capture_scopes(handler: ConversationHandler) -> list[TurnScope]:
     """Record each `TurnScope` the handler opens, so a test can reach a turn's own state."""
     scopes: list[TurnScope] = []
     open_turn = handler.open_turn
@@ -477,610 +363,883 @@ def _capture_scopes(handler: ConversationHandler) -> list[TurnScope]:
     return scopes
 
 
-def _payloads(events: list[StreamEvent]) -> list[dict[str, Any]]:
+def payloads(events: list[StreamEvent]) -> list[dict[str, Any]]:
     return [event.payload for event in events if isinstance(event, WSEvent)]
 
 
-def _tokens(events: list[StreamEvent]) -> list[Token]:
+def tokens(events: list[StreamEvent]) -> list[Token]:
     return [event for event in events if isinstance(event, Token)]
 
 
-def _complete(events: list[StreamEvent]) -> Complete:
+def complete(events: list[StreamEvent]) -> Complete:
     assert isinstance(events[-1], Complete)
     return events[-1]
 
 
-def _history(handler: ConversationHandler, session_id: str = "s1") -> list[tuple[str, str]]:
+def history(handler: ConversationHandler, session_id: str = "s1") -> list[tuple[str, str]]:
     return [(m.role, m.content) for m in handler.sessions[session_id].messages]
 
 
-def _without_sentence(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The messages with the static sentence a host adds taken out again."""
-    return [{**m, "content": str(m["content"]).replace(f"\n{_SENTENCE}", "")} for m in messages]
+def static_message(request: Any) -> str:
+    """The static system template, found by the section heading it always carries."""
+    templates = [
+        m["content"]
+        for m in request.messages
+        if m["role"] == "system" and "=== GUIDELINES ===" in m["content"]
+    ]
+    assert len(templates) == 1
+    return templates[0]
 
 
-def _shape(events: list[StreamEvent]) -> list[Any]:
-    """The stream with `Complete.duration_ms`, the one field that varies by run, left out."""
-    return [(e.final_response, e.tool_calls_used) if isinstance(e, Complete) else e for e in events]
+def tool_messages(request: Any) -> list[tuple[str, str]]:
+    return [(m["tool_call_id"], m["content"]) for m in request.messages if m["role"] == "tool"]
 
 
-def _main_calls(provider: FakeStreamingLLMProvider) -> list[LLMRequest]:
-    return [request for request in provider.calls if request.response_schema is None]
+# --- Tools on every pass ------------------------------------------------------
 
 
-# --- Today's turn -------------------------------------------------------------
-
-
-class TestTodaysTurn:
-    @pytest.mark.parametrize(
-        "case",
-        [
-            pytest.param("plan-without-decode", id="plan-without-decode"),
-            pytest.param("no-tiers", id="no-tiers"),
-        ],
-    )
+class TestToolsOnEveryPass:
     @pytest.mark.asyncio
-    async def test_turn_matches_the_turn_with_no_host(self, case):
-        reply = ScriptedPass(chunks=["Here is a story. It is short."])
-        baseline, base_provider, _ = _make_handler([reply])
-        if case == "plan-without-decode":
-            port = _Port(plan=_plan(decode=None))
-            handler, provider, _ = _make_handler(
-                [ScriptedPass(chunks=["Here is a story. It is short."])], port=port
-            )
-        else:
-            port = _Port()
-            handler, provider, _ = _make_handler(
-                [ScriptedPass(chunks=["Here is a story. It is short."])], port=port, tiers=None
-            )
-
-        expected = await _collect(baseline, "tell me a story")
-        events = await _collect(handler, "tell me a story")
-
-        assert len(provider.calls) == len(base_provider.calls) == 1
-        assert provider.calls[0].tools == base_provider.calls[0].tools == KNOWLEDGE_TOOL_SCHEMAS
-        assert _without_sentence(provider.calls[0].messages) == base_provider.calls[0].messages
-        assert _shape(events) == _shape(expected)
-        assert port.run_calls == []
-        assert len(port.plan_calls) == (1 if case == "plan-without-decode" else 0)
-
-    @pytest.mark.asyncio
-    async def test_no_records_and_no_notices_runs_todays_turn(self):
-        baseline, base_provider, _ = _make_handler([ScriptedPass(chunks=["Sure thing."])])
-        port = _Port(plan=_plan(), result=_result())
-        handler, provider, _ = _make_handler(
-            [_decode_pass(), ScriptedPass(chunks=["Sure thing."])], port=port
+    async def test_every_pass_sends_the_knowledge_tools_then_the_surface(self):
+        host = FakeHost()
+        handler, provider, _store = make_handler(
+            [ScriptedPass(tool_calls=[call("timers.start")]), ScriptedPass(chunks=["Done."])],
+            host=host,
         )
 
-        expected = await _collect(baseline, "set a timer maybe")
-        events = await _collect(handler, "set a timer maybe")
+        await collect(handler)
 
-        main = _main_calls(provider)
-        assert len(provider.calls) == 2 and len(main) == 1
-        assert main[0].tools == KNOWLEDGE_TOOL_SCHEMAS
-        assert _without_sentence(main[0].messages) == base_provider.calls[0].messages
-        assert _shape(events) == _shape(expected)
+        expected = [*KNOWLEDGE_TOOL_SCHEMAS, *host.surface.schemas]
+        assert [request.tools for request in provider.calls] == [expected, expected]
 
     @pytest.mark.asyncio
-    async def test_a_decode_failure_notice_follows_todays_turn(self):
-        port = _Port(plan=_plan())
-        handler, provider, _ = _make_handler(
-            [_decode_pass("not json"), ScriptedPass(chunks=["Sure thing."])], port=port
-        )
-        port._result = _result(notices=[_NOTICE])
+    async def test_the_bytes_are_identical_on_every_pass_when_the_surface_changes_mid_turn(self):
+        host = FakeHost()
 
-        events = await _collect(handler, "set a timer maybe")
+        async def _swap(tool_call: LLMToolCall) -> ToolCallResult:
+            host.surface = surface("lights.power", index=INDEX)
+            return result(record(tool_call_id=tool_call.id))
 
-        assert len(_main_calls(provider)) == 1
-        assert [t.text for t in _tokens(events)] == ["Sure thing.", f" {_NOTICE}"]
-        assert _complete(events).final_response == f"Sure thing. {_NOTICE}"
-        assert _history(handler)[-1] == ("assistant", f"Sure thing. {_NOTICE}")
-
-
-# --- The decode callback ------------------------------------------------------
-
-
-class TestDecodeCallback:
-    @pytest.mark.asyncio
-    async def test_the_decode_request_carries_every_field(self):
-        port = _Port(plan=_plan(), result=_result())
-        handler, provider, _ = _make_handler(
-            [_decode_pass(), ScriptedPass(chunks=["Ok."])], port=port
+        host.scripts["timers.start"] = _swap
+        handler, provider, _store = make_handler(
+            [ScriptedPass(tool_calls=[call("timers.start")]), ScriptedPass(chunks=["Done."])],
+            host=host,
         )
 
-        await _collect(handler, "set a timer for ten minutes")
+        await collect(handler)
 
-        assert provider.calls[0] == LLMRequest(
-            messages=[dict(m) for m in _DECODE.messages],
-            tools=None,
-            response_schema=dict(_DECODE.response_schema),
-            thinking=ThinkingConfig(enabled=False),
-            temperature=_DECODE.temperature,
-            max_tokens=_DECODE.max_tokens,
-        )
-        assert port.decode_replies == [DecodeReply(content=_DECODE_JSON, finish_reason="stop")]
+        first, second = (json.dumps(request.tools) for request in provider.calls)
+        assert first == second
+        assert host.surface_reads == 1
+        assert static_message(provider.calls[0]) == static_message(provider.calls[1])
 
     @pytest.mark.asyncio
-    async def test_the_decode_is_built_and_run_as_the_capability_actions_call_site(
-        self, monkeypatch
-    ):
-        port = _Port(plan=_plan(), result=_result())
-        provider = _ContextProvider([_decode_pass(), ScriptedPass(chunks=["Ok."])])
-        handler, _provider, _ = _make_handler(port=port, provider=provider)
-        sites: list[str] = []
-        build = handler._build_request
-
-        def _spy(*, call_site: str, **kwargs: Any) -> LLMRequest:
-            sites.append(call_site)
-            return build(call_site=call_site, **kwargs)
-
-        monkeypatch.setattr(handler, "_build_request", _spy)
-
-        await _collect(handler, "set a timer for ten minutes")
-
-        assert sites == ["chat.capability_actions", "chat.initial"]
-        assert provider.contexts[0]["call_site"] == "chat.capability_actions"
-        assert provider.contexts[0]["session_id"] == "s1"
-
-    @pytest.mark.asyncio
-    async def test_the_interaction_tier_is_asked_for_its_provider_at_call_time(self):
-        decode_provider = FakeStreamingLLMProvider([_decode_pass()])
-        tiers = _RecordingTiers(decode_provider)
-        port = _Port(plan=_plan(), result=_result())
-        handler, provider, _ = _make_handler([ScriptedPass(chunks=["Ok."])], port=port, tiers=tiers)
-
-        assert tiers.asked == []
-        await _collect(handler, "set a timer for ten minutes")
-
-        assert tiers.asked == ["interaction"]
-        assert len(decode_provider.calls) == 1
-        assert decode_provider.calls[0].response_schema is not None
-        assert [r.response_schema for r in provider.calls] == [None]
-
-    @pytest.mark.asyncio
-    async def test_no_interaction_provider_raises_capability_unavailable(self):
-        port = _Port(plan=_plan())
-        handler, provider, _ = _make_handler(
-            [ScriptedPass(chunks=["Sure thing."])], port=port, tiers=FixedTiers({})
+    async def test_without_a_host_every_pass_sends_the_knowledge_tools_alone(self):
+        handler, provider, _store = make_handler(
+            [ScriptedPass(tool_calls=[call("query_vault", query="keys")]), ScriptedPass()]
         )
 
-        events = await _collect(handler, "set a timer for ten minutes")
+        await collect(handler, "where are my keys")
 
-        assert [type(e) for e in port.decode_errors] == [CapabilityUnavailableError]
+        assert [request.tools for request in provider.calls] == [
+            KNOWLEDGE_TOOL_SCHEMAS,
+            KNOWLEDGE_TOOL_SCHEMAS,
+        ]
+        assert all(SENTENCE not in str(m["content"]) for m in provider.calls[0].messages)
+
+    @pytest.mark.asyncio
+    async def test_a_turn_with_no_call_makes_one_pass_with_every_tool(self):
+        host = FakeHost()
+        handler, provider, _store = make_handler([ScriptedPass(chunks=["Hello there."])], host=host)
+
+        events = await collect(handler, "hi")
+
         assert len(provider.calls) == 1
-        assert _complete(events).final_response == f"Sure thing. {_NOTICE}"
+        assert provider.calls[0].tools == [*KNOWLEDGE_TOOL_SCHEMAS, *host.surface.schemas]
+        assert host.calls == []
+        assert [type(e) for e in events] == [Token, Complete]
+        assert complete(events).final_response == "Hello there."
 
     @pytest.mark.asyncio
-    async def test_the_real_host_turns_no_interaction_provider_into_the_notice(self):
-        # The fake port above catches the error itself, so this drives the real host: its
-        # plan has a decode, and the tier has no provider by the time the decode runs.
-        host = _real_host()
-        handler, provider, store = _make_handler(
-            [ScriptedPass(chunks=["Sure thing."])], port=host, tiers=FixedTiers({})
+    async def test_the_budget_planner_charges_the_full_tool_list(self):
+        host = FakeHost()
+        handler, _provider, _store = make_handler(
+            [ScriptedPass(chunks=["Hi."])], host=host, planner=True
         )
 
-        try:
-            events = await _collect(handler, "set a timer for ten minutes")
-        finally:
-            await host.stop()
+        await collect(handler, "hi")
 
-        expected = f"Sure thing. {DECODE_FAILURE_NOTICE}"
-        assert len(_main_calls(provider)) == 1
-        assert [t.text for t in _tokens(events)] == ["Sure thing.", f" {DECODE_FAILURE_NOTICE}"]
-        assert _complete(events).final_response == expected
-        assert _history(handler)[-1] == ("assistant", expected)
-        assert [e.system_response for e in store.events] == [expected]
-        assert all("I encountered an error" not in repr(e) for e in store.events)
-        assert host.stats()["decode_failures"] == 1
+        planner = handler._budget_planner
+        assert isinstance(planner, SpyPlanner)
+        assert planner.tools == [[*KNOWLEDGE_TOOL_SCHEMAS, *host.surface.schemas]]
+
+
+class TestStaticTemplate:
+    @pytest.mark.asyncio
+    async def test_it_ends_with_the_sentence_and_is_identical_across_turns(self):
+        host = FakeHost()
+        handler, provider, _store = make_handler(
+            [ScriptedPass(chunks=["One."]), ScriptedPass(chunks=["Two."])], host=host
+        )
+
+        await collect(handler, "hi")
+        await collect(handler, "hello again")
+
+        first, second = (static_message(request) for request in provider.calls)
+        assert first.endswith(f"\n{SENTENCE}")
+        assert first == second
 
     @pytest.mark.asyncio
-    async def test_a_cancelled_decode_closes_the_provider_stream(self):
-        provider = _BlockingDecodeProvider([ScriptedPass(chunks=["Sure thing."])])
-        port = _Port(plan=_plan(), decode_wrapper=lambda call: asyncio.wait_for(call, timeout=0.05))
-        handler, _provider, _ = _make_handler(port=port, provider=provider)
+    async def test_the_surface_index_follows_the_sentence(self):
+        host = FakeHost(tool_surface=surface("timers.start", index=INDEX))
+        handler, provider, _store = make_handler([ScriptedPass(chunks=["Hi."])], host=host)
 
-        events = await _collect(handler, "set a timer for ten minutes")
+        await collect(handler, "hi")
 
-        assert provider.stream.started.is_set()
-        assert provider.stream.closed
-        assert [type(e) for e in port.decode_errors] == [TimeoutError]
-        assert _complete(events).final_response == f"Sure thing. {_NOTICE}"
+        assert static_message(provider.calls[0]).endswith(f"\n{SENTENCE}\n\n{INDEX}")
 
 
-# --- Routing input ------------------------------------------------------------
+class TestPrefixFingerprint:
+    def _fingerprint(self, handler: ConversationHandler) -> dict[str, str]:
+        session = handler.get_or_create_session("s1")
+        layout = handler._build_messages(session, 10, pending_user_message="hello")
+        return dict(layout.prefix_fingerprint)
+
+    def test_the_tool_schemas_entry_hashes_the_full_tool_list(self):
+        host = FakeHost()
+        handler, _provider, _store = make_handler(host=host)
+
+        tools_json = json.dumps([*KNOWLEDGE_TOOL_SCHEMAS, *host.surface.schemas], sort_keys=True)
+        expected = hashlib.sha256(tools_json.encode("utf-8")).hexdigest()
+        assert self._fingerprint(handler)["tool schemas"] == expected
+
+    def test_a_new_surface_changes_the_tool_schemas_entry(self):
+        host = FakeHost()
+        handler, _provider, _store = make_handler(host=host)
+        before = self._fingerprint(handler)
+
+        host.surface = surface("lights.power")
+
+        assert self._fingerprint(handler)["tool schemas"] != before["tool schemas"]
+
+    def test_without_a_host_it_hashes_the_knowledge_tools(self):
+        handler, _provider, _store = make_handler()
+
+        tools_json = json.dumps(KNOWLEDGE_TOOL_SCHEMAS, sort_keys=True)
+        expected = hashlib.sha256(tools_json.encode("utf-8")).hexdigest()
+        assert self._fingerprint(handler)["tool schemas"] == expected
 
 
-class TestRoutingInput:
+# --- ACTIVE NOW -----------------------------------------------------------------
+
+ACTIVE = "Timer: 9 minutes left.\nMIST asked: turn off the porch lights."
+
+
+class TestActiveNow:
+    """The host's `turn_context` is the `active` delta block, `=== ACTIVE NOW ===`."""
+
     @pytest.mark.asyncio
-    async def test_plan_turn_reads_history_before_this_message_and_the_received_time(self):
-        port = _Port(plan=_plan(decode=None))
-        handler, _provider, _ = _make_handler(
-            [ScriptedPass(chunks=["Hi."]), ScriptedPass(chunks=["Ok."])], port=port
+    async def test_the_block_is_in_the_final_user_message_of_every_pass(self):
+        host = FakeHost(context=ACTIVE)
+        handler, provider, _store = make_handler(
+            [ScriptedPass(tool_calls=[call("timers.start")]), ScriptedPass(chunks=["Done."])],
+            host=host,
         )
 
-        await _collect(handler, "hello")
-        await _collect(handler, "set a timer")
+        await collect(handler)
 
-        assert port.plan_calls[1]["recent"] == [("user", "hello"), ("assistant", "Hi.")]
-        assert port.plan_calls[1]["utterance"] == "set a timer"
-        assert port.plan_calls[1]["received_at"] == port.pre_llm_calls[1]["received_at"]
-        assert port.plan_calls[1]["received_at"] is not None
+        finals = [
+            next(m["content"] for m in reversed(r.messages) if m["role"] == "user")
+            for r in provider.calls
+        ]
+        assert len(finals) == 2
+        assert all(f"=== ACTIVE NOW ===\n{ACTIVE}" in final for final in finals)
+        assert host.context_reads == ["s1"]
 
     @pytest.mark.asyncio
-    async def test_the_remainder_after_an_approval_is_routed_and_decoded(self):
-        approved = PreTurnResolution(
-            handled=True, reply="Approved.", remainder="dim them", records=(), events=()
-        )
-        port = _Port(plan=_plan(), result=_result(), pre_script=[approved, None])
-        handler, _provider, _ = _make_handler(
-            [_decode_pass(), ScriptedPass(chunks=["Done."])], port=port
+    async def test_there_is_no_block_when_the_host_has_nothing_active(self):
+        host = FakeHost(context=None)
+        handler, provider, _store = make_handler([ScriptedPass(chunks=["Hi."])], host=host)
+
+        await collect(handler, "hi")
+
+        assert host.context_reads == ["s1"]
+        assert all("ACTIVE NOW" not in str(m["content"]) for m in provider.calls[0].messages)
+
+    def test_it_follows_memory_and_precedes_the_spoken_register(self):
+        from backend.chat.conversation_handler import _DELTA_ORDER
+
+        parts = [
+            TurnDeltaPart(kind="register", text="Be brief.", prunable=False),
+            TurnDeltaPart(kind="active", text=ACTIVE, prunable=False),
+            TurnDeltaPart(kind="retrieval", text="A note.", prunable=True),
+            TurnDeltaPart(kind="clock", text="It is 09:30.", prunable=False),
+            TurnDeltaPart(kind="memory", text="A memory.", prunable=True),
+            TurnDeltaPart(kind="interruption", text="Cut off.", prunable=False),
+        ]
+        assert {part.kind for part in parts} == set(_DELTA_ORDER)
+
+        _messages, delta_text = _render_turn_delta(parts, "hello", "user_prefix")
+
+        assert delta_text == (
+            "=== CURRENT TIME ===\nIt is 09:30.\n\n"
+            "=== INTERRUPTION ===\nCut off.\n\n"
+            "=== RETRIEVED CONTEXT ===\nA note.\n\n"
+            "=== MEMORY ===\nA memory.\n\n"
+            f"=== ACTIVE NOW ===\n{ACTIVE}\n\n"
+            "=== SPOKEN REPLY ===\nBe brief."
         )
 
-        await _collect(handler, "yes, and dim them")
+    @pytest.mark.asyncio
+    async def test_the_planner_charges_it_whole_and_the_prompt_carries_it_unpruned(self):
+        long_active = " ".join(f"Timer {n}: {n} minutes left." for n in range(200))
+        host = FakeHost(context=long_active)
+        handler, provider, _store = make_handler(
+            [ScriptedPass(chunks=["Hi."])], host=host, planner=True
+        )
 
-        assert [c["utterance"] for c in port.plan_calls] == ["dim them"]
-        assert [c["utterance"] for c in port.run_calls] == ["dim them"]
-        assert port.run_calls[0]["turn_id"] == port.pre_llm_calls[0]["turn_id"]
-        assert _history(handler)[0] == ("user", "yes, and dim them")
+        await collect(handler, "hi")
+
+        planner = handler._budget_planner
+        assert isinstance(planner, SpyPlanner)
+        assert planner.delta_parts == [
+            [TurnDeltaPart(kind="active", text=long_active, prunable=False)]
+        ]
+        assert f"=== ACTIVE NOW ===\n{long_active}" in provider.calls[0].messages[-1]["content"]
+
+    def test_an_active_part_takes_its_whole_size_from_the_retrieval_budget(self):
+        planner = ContextBudgetPlanner(build_test_config().context_budget)
+        active = TurnDeltaPart(kind="active", text=" ".join(["minutes left"] * 300), prunable=False)
+
+        def _plan(parts: list[TurnDeltaPart]) -> Any:
+            return planner.plan(
+                persona_text=None,
+                static_text="static",
+                retrieval_result=None,
+                history=[],
+                tools=None,
+                max_output_tokens=400,
+                delta_parts=parts,
+            )
+
+        without, with_active = _plan([]), _plan([active])
+
+        assert with_active.retrieval_budget < without.retrieval_budget
+        assert with_active.history_budget == without.history_budget
+
+
+# --- Dispatch -----------------------------------------------------------------
+
+
+class TestDispatch:
+    @pytest.mark.asyncio
+    async def test_a_capability_call_goes_to_the_host_with_its_turn_fields(self):
+        host = FakeHost()
+        handler, _provider, _store = make_handler(
+            [ScriptedPass(tool_calls=[call("timers.start", minutes=10)]), ScriptedPass()],
+            host=host,
+        )
+        before = time.monotonic()
+
+        await collect(handler, "set a timer for ten minutes")
+
+        (sent,) = host.calls
+        assert sent["session_id"] == "s1"
+        assert sent["utterance"] == "set a timer for ten minutes"
+        assert sent["call"] == call("timers.start", minutes=10)
+        assert sent["call_index"] == 1
+        assert sent["turn_id"]
+        assert before <= sent["received_at"] <= time.monotonic()
+        assert knowledge(handler).calls == []
+
+    @pytest.mark.asyncio
+    async def test_a_call_no_capability_owns_goes_to_the_knowledge_dispatch(self):
+        host = FakeHost()
+        handler, _provider, _store = make_handler(
+            [
+                ScriptedPass(
+                    tool_calls=[
+                        call("query_vault", "call-1", query="keys"),
+                        call("timers.start", "call-2"),
+                    ]
+                ),
+                ScriptedPass(chunks=["Done."]),
+            ],
+            host=host,
+        )
+
+        await collect(handler)
+
+        assert knowledge(handler).calls == ["query_vault"]
+        assert [(c["call"].name, c["call_index"]) for c in host.calls] == [("timers.start", 2)]
+
+    @pytest.mark.asyncio
+    async def test_the_next_pass_reads_each_result_as_its_tool_message(self):
+        host = FakeHost()
+        handler, provider, _store = make_handler(
+            [
+                ScriptedPass(
+                    tool_calls=[
+                        call("query_vault", "call-1", query="keys"),
+                        call("timers.start", "call-2"),
+                    ]
+                ),
+                ScriptedPass(chunks=["Done."]),
+            ],
+            host=host,
+        )
+
+        await collect(handler)
+
+        assert tool_messages(provider.calls[1]) == [
+            ("call-1", "knowledge result for query_vault"),
+            ("call-2", record(tool_call_id="call-2").outcome.to_llm_json()),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_each_record_yields_its_event_pair_then_the_results_events(self):
+        host = FakeHost()
+        resolved = {"type": "action_resolved", "proposal_id": "p1", "resolution": "approved"}
+        first = record(tool="lights.power", capability="lights", summary="Lights off.")
+        second = record(
+            tool="lights.power",
+            capability="lights",
+            status="error",
+            summary="Could not reach the hub.",
+            reason=f"unreachable {SECRET}",
+            tool_call_id="call-1b",
+        )
+
+        async def _decide(tool_call: LLMToolCall) -> ToolCallResult:
+            return result(first, second, events=[resolved])
+
+        host.scripts["confirmation.decide"] = _decide
+        handler, _provider, _store = make_handler(
+            [
+                ScriptedPass(tool_calls=[call("confirmation.decide", answer="yes")]),
+                ScriptedPass(chunks=["Done."]),
+            ],
+            host=host,
+        )
+
+        events = await collect(handler, "yes")
+
+        assert payloads(events) == [
+            *_capability_tool_events(first, host.redact),
+            *_capability_tool_events(second, host.redact),
+            resolved,
+        ]
+        started, completed = _capability_tool_events(second, host.redact)
+        assert (started["type"], started["capability"], started["risk"]) == (
+            "tool_call_started",
+            "lights",
+            "reversible",
+        )
+        assert (completed["type"], completed["status"], completed["error"]) == (
+            "tool_call_completed",
+            "error",
+            "error: unreachable ***",
+        )
+        assert complete(events).tool_calls_used == 2
+
+    @pytest.mark.asyncio
+    async def test_a_capability_call_never_reaches_the_tool_usage_tracker(self):
+        host = FakeHost()
+        handler, _provider, _store = make_handler(
+            [
+                ScriptedPass(
+                    tool_calls=[
+                        call("timers.start", "call-1"),
+                        call("query_vault", "call-2", query="keys"),
+                    ]
+                ),
+                ScriptedPass(chunks=["Done."]),
+            ],
+            host=host,
+        )
+        tracker = RecordingTracker()
+        handler._tool_usage_tracker = tracker  # type: ignore[assignment]
+
+        await collect(handler)
+
+        assert [r.tool_name for r in tracker.records] == ["query_vault"]
+
+    @pytest.mark.asyncio
+    async def test_a_held_turn_streams_but_calls_the_host_only_once_released(self):
+        host = FakeHost()
+        handler, provider, store = make_handler(
+            [ScriptedPass(tool_calls=[call("timers.start")]), ScriptedPass(chunks=["Done."])],
+            host=host,
+        )
+        scope = handler.open_turn(
+            TurnRequest(
+                session_id="s1", user_text="set a timer", origin="text", channel="text", held=True
+            )
+        )
+        events: list[StreamEvent] = []
+
+        async def _drain() -> None:
+            async for event in handler.stream_turn(scope):
+                events.append(event)
+
+        task = asyncio.create_task(_drain())
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+        assert len(provider.calls) == 1
+        assert host.calls == []
+        assert scope.tool_calls == []
+
+        scope.dispatch_gate.set()
+        await asyncio.wait_for(task, timeout=5)
+
+        assert [c["call"].name for c in host.calls] == ["timers.start"]
+        assert complete(events).final_response == "Done."
+        assert store.events == []
+
+
+# --- Who answered the recorded turn -------------------------------------------
+
+
+class TestRecordedAnsweredBy:
+    """`answered_by`: `"capability"` when every tool call of the turn was a capability call."""
+
+    @pytest.mark.asyncio
+    async def test_a_turn_of_capability_calls_only_records_capability(self):
+        host = FakeHost()
+        handler, _provider, store = make_handler(
+            [
+                ScriptedPass(
+                    tool_calls=[call("timers.start", "call-1"), call("lights.power", "call-2")]
+                ),
+                ScriptedPass(chunks=["Timer set and lights off."]),
+            ],
+            host=host,
+        )
+
+        await collect(handler)
+
+        assert [e.answered_by for e in store.events] == ["capability"]
+
+    @pytest.mark.asyncio
+    async def test_a_find_tools_call_counts_as_a_capability_call(self):
+        host = FakeHost()
+        handler, _provider, store = make_handler(
+            [
+                ScriptedPass(tool_calls=[call(FIND_TOOLS, query="music")]),
+                ScriptedPass(chunks=["I cannot play music."]),
+            ],
+            host=host,
+        )
+
+        await collect(handler, "play some jazz")
+
+        assert [e.answered_by for e in store.events] == ["capability"]
+
+    @pytest.mark.asyncio
+    async def test_a_turn_with_a_knowledge_call_records_model(self):
+        host = FakeHost()
+        handler, _provider, store = make_handler(
+            [
+                ScriptedPass(
+                    tool_calls=[
+                        call("timers.start", "call-1"),
+                        call("query_vault", "call-2", query="keys"),
+                    ]
+                ),
+                ScriptedPass(chunks=["Done."]),
+            ],
+            host=host,
+        )
+
+        await collect(handler)
+
+        assert [e.answered_by for e in store.events] == ["model"]
+
+    @pytest.mark.asyncio
+    async def test_a_turn_with_no_call_records_model(self):
+        handler, _provider, store = make_handler(
+            [ScriptedPass(chunks=["Hello there."])], host=FakeHost()
+        )
+
+        await collect(handler, "hi")
+
+        assert [e.answered_by for e in store.events] == ["model"]
+
+    @pytest.mark.asyncio
+    async def test_the_error_turn_records_model(self):
+        host = FakeHost()
+
+        async def _fail(tool_call: LLMToolCall) -> ToolCallResult:
+            raise RuntimeError("hook failed")
+
+        host.scripts["timers.start"] = _fail
+        handler, _provider, store = make_handler(
+            [ScriptedPass(tool_calls=[call("timers.start")])], host=host
+        )
+
+        await collect(handler)
+
+        assert [e.system_response for e in store.events] == ["I encountered an error: hook failed"]
+        assert [e.answered_by for e in store.events] == ["model"]
+
+    def test_a_direct_call_without_the_keyword_records_model(self):
+        handler, _provider, store = make_handler()
+
+        event_id, _recorded_at = handler._record_turn_event(
+            session_id="s1", user_message="hello", assistant_message="hi"
+        )
+
+        assert event_id == "evt-1"
+        assert [e.answered_by for e in store.events] == ["model"]
+
+
+class RecordingTurnRecord:
+    """A debug `TurnRecord` stand-in that keeps the pass numbers it is given."""
+
+    def __init__(self) -> None:
+        self.passes: list[int] = []
+        self.retrievals = 0
+        self.flushed = 0
+
+    def record_retrieval(self, retrieval_result: Any) -> None:
+        self.retrievals += 1
+
+    def record_llm_response(self, response: Any, *, pass_num: int, timing_ms: float) -> None:
+        self.passes.append(pass_num)
+
+    def flush_turn(self) -> None:
+        self.flushed += 1
+
+
+class RecordingDebugLogger:
+    """A `DebugJSONLLogger` stand-in: one `RecordingTurnRecord` per `begin_turn`."""
+
+    def __init__(self) -> None:
+        self.turns: list[RecordingTurnRecord] = []
+
+    def begin_turn(self, **_kwargs: Any) -> RecordingTurnRecord:
+        turn = RecordingTurnRecord()
+        self.turns.append(turn)
+        return turn
+
+    def record_llm_request_dump(self, **_kwargs: Any) -> None:
+        pass
+
+
+async def capability_only_turn(
+    *, dispatcher: CountingDispatcher | None = None
+) -> tuple[ConversationHandler, FakeStreamingLLMProvider, FakeEventStore, RecordingDebugLogger]:
+    """One turn of three passes whose two tool calls are both capability calls."""
+    handler, provider, store = make_handler(
+        [
+            ScriptedPass(tool_calls=[call("timers.start", "call-1", minutes=10)]),
+            ScriptedPass(tool_calls=[call("lights.power", "call-2", on=False)]),
+            ScriptedPass(chunks=["Timer set and lights off."]),
+        ],
+        host=FakeHost(),
+        dispatcher=dispatcher,
+    )
+    debug = RecordingDebugLogger()
+    handler._debug_logger = debug  # type: ignore[assignment]
+    await collect(handler)
+    return handler, provider, store, debug
+
+
+class TestCapabilityOnlyRecord:
+    """A capability-only turn is recorded in full, as any other turn is; only its mark differs."""
+
+    @pytest.mark.asyncio
+    async def test_the_row_keeps_its_context_window_retrieval_and_tool_calls(self):
+        _handler, provider, store, _debug = await capability_only_turn()
+
+        [event] = store.events
+        assert event.answered_by == "capability"
+        assert len(provider.calls) == 3
+        assert event.context_window == provider.calls[2].messages
+        assert event.retrieval_context is not None
+        assert [(entry["name"], entry["kind"]) for entry in event.tool_calls] == [
+            ("timers.start", "capability"),
+            ("lights.power", "capability"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_history_message_keeps_its_tool_calls_and_results(self):
+        handler, _provider, store, _debug = await capability_only_turn()
+
+        message = handler.sessions["s1"].messages[-1]
+        assert (message.role, message.content) == ("assistant", "Timer set and lights off.")
+        assert message.tool_calls == store.events[0].tool_calls
+        assert message.tool_results is not None
+        assert len(message.tool_results) == 2
+
+    @pytest.mark.asyncio
+    async def test_the_debug_record_covers_every_pass(self):
+        _handler, _provider, _store, debug = await capability_only_turn()
+
+        [turn] = debug.turns
+        assert turn.passes == [1, 2, 3]
+        assert turn.flushed == 1
+
+    @pytest.mark.asyncio
+    async def test_the_dispatcher_is_woken_for_it(self):
+        dispatcher = CountingDispatcher()
+
+        handler, _provider, store, _debug = await capability_only_turn(dispatcher=dispatcher)
+
+        assert [e.answered_by for e in store.events] == ["capability"]
+        assert dispatcher.wakes == 1
+        assert handler._extraction_tasks == {}
+
+
+# --- What each recorded tool call carries -------------------------------------
+
+
+def action(
+    tool: str = "timers.start",
+    capability: str = "alarms",
+    status: str = "ok",
+    args: str = "minutes=10",
+) -> dict[str, str]:
+    """One `actions` item of a capability entry, as the turn row records it."""
+    return {"tool": tool, "capability": capability, "status": status, "args": args}
+
+
+VAULT_ENTRY = {"name": "query_vault", "args": {"query": "keys"}, "kind": "knowledge"}
+
+
+async def row_entries(host: FakeHost, *calls: LLMToolCall) -> list[dict[str, Any]]:
+    """Run one turn of `calls` plus a knowledge call and return the row's `tool_calls`.
+
+    The knowledge call gives every test the knowledge entry's shape beside the capability
+    entries. History keeps the same entries.
+    """
+    handler, _provider, store = make_handler(
+        [
+            ScriptedPass(tool_calls=[*calls, call("query_vault", "call-9", query="keys")]),
+            ScriptedPass(chunks=["Done."]),
+        ],
+        host=host,
+    )
+    await collect(handler)
+    [event] = store.events
+    assert handler.sessions["s1"].messages[-1].tool_calls == event.tool_calls
+    return event.tool_calls
+
+
+class TestRecordedToolCalls:
+    """Each `tool_calls` entry carries `kind`; a capability entry carries its `actions`."""
+
+    @pytest.mark.asyncio
+    async def test_a_capability_entry_carries_one_action_per_record(self):
+        entries = await row_entries(FakeHost(), call("timers.start", "call-1", minutes=10))
+
+        assert entries == [
+            {
+                "name": "timers.start",
+                "args": {"minutes": 10},
+                "kind": "capability",
+                "actions": [action()],
+            },
+            VAULT_ENTRY,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_action_keeps_the_records_status_and_redacted_args(self):
+        host = FakeHost()
+
+        async def _refused(tool_call: LLMToolCall) -> ToolCallResult:
+            return result(record(status="invalid_args", args_summary=f'{{"key": "{SECRET}"}}'))
+
+        host.scripts["timers.start"] = _refused
+
+        entries = await row_entries(host, call("timers.start", "call-1"))
+
+        assert entries[0]["actions"] == [action(status="invalid_args", args='{"key": "***"}')]
+
+    @pytest.mark.asyncio
+    async def test_a_use_tool_entry_carries_its_inner_tools_records(self):
+        entries = await row_entries(FakeHost(), call(USE_TOOL, "call-1", tool="alarms.set"))
+
+        assert entries[0]["kind"] == "capability"
+        assert entries[0]["actions"] == [action(tool="alarms.set")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("approve", [True, False])
+    async def test_a_confirmation_entry_carries_what_its_yes_ran(self, approve: bool):
+        host = FakeHost()
+        ran = record(tool="lights.power", capability="lights", args_summary="bedroom off")
+
+        async def _decide(tool_call: LLMToolCall) -> ToolCallResult:
+            return result(ran) if tool_call.arguments["approve"] else result()
+
+        host.scripts["confirmation.decide"] = _decide
+
+        entries = await row_entries(host, call("confirmation.decide", "call-1", approve=approve))
+
+        expected = [action(tool="lights.power", capability="lights", args="bedroom off")]
+        assert entries[0]["actions"] == (expected if approve else [])
+
+    @pytest.mark.asyncio
+    async def test_a_find_tools_entry_carries_no_action(self):
+        entries = await row_entries(FakeHost(), call(FIND_TOOLS, "call-1", query="music"))
+
+        assert entries[0] == {
+            "name": FIND_TOOLS,
+            "args": {"query": "music"},
+            "kind": "capability",
+            "actions": [],
+        }
+
+
+# --- The switch_form description ----------------------------------------------
+
+
+def test_switch_form_is_described_as_a_screen_change_the_user_asks_for():
+    (switch_form,) = (
+        s["function"]
+        for s in KNOWLEDGE_TOOL_SCHEMAS
+        if s["function"]["name"] == "frontend.switch_form"
+    )
+    assert switch_form["description"] == (
+        "Change what the screen shows, when the user asks for it: 'graph' for knowledge"
+        " graph results, 'cloud' for ambient or casual conversation, 'ring' for the"
+        " default focused conversation view. Never use it to announce or confirm an"
+        " action. Give a one-sentence reason for the switch."
+    )
 
 
 # --- Error backstop -----------------------------------------------------------
 
 
 class TestErrorBackstop:
-    @pytest.mark.parametrize("step", ["plan_turn", "run_actions"])
     @pytest.mark.asyncio
-    async def test_a_host_error_gives_the_redacted_error_turn(self, step):
-        error = RuntimeError(f"routing failed with {_SECRET}")
-        if step == "plan_turn":
-            port = _Port(plan=error)
-            passes: list[ScriptedPass] = []
-        else:
-            port = _Port(plan=_plan(), result=error)
-            passes = [_decode_pass()]
-        handler, provider, store = _make_handler(passes, port=port)
-
-        events = await _collect(handler, "set a timer")
-
-        expected = "I encountered an error: routing failed with ***"
-        assert [t.text for t in _tokens(events)] == [expected]
-        assert _complete(events).final_response == expected
-        assert _history(handler) == [("user", "set a timer"), ("assistant", expected)]
-        assert [e.system_response for e in store.events] == [expected]
-        assert _main_calls(provider) == []
-
-    @pytest.mark.asyncio
-    async def test_the_end_of_turn_drain_still_pairs_every_started_event(self):
-        port = _Port(plan=_plan(), result=RuntimeError("boom"))
-        handler, _provider, _ = _make_handler([_decode_pass()], port=port)
+    async def test_a_host_call_error_gives_a_redacted_error_turn(self):
+        host = FakeHost()
         orphan = {"type": "tool_call_started", "tool_call_id": "orphan", "name": "x"}
-        scopes = _capture_scopes(handler)
-        port.before_raise.append(lambda: scopes[0].emit(orphan))
+        handler, _provider, _store = make_handler(
+            [ScriptedPass(tool_calls=[call("timers.start")])], host=host
+        )
+        scopes = capture_scopes(handler)
 
-        events = await _collect(handler, "set a timer")
+        async def _fail(tool_call: LLMToolCall) -> ToolCallResult:
+            scopes[0].emit(orphan)
+            raise RuntimeError(f"hook failed with {SECRET}")
 
-        assert _payloads(events) == [orphan]
+        host.scripts["timers.start"] = _fail
+
+        events = await collect(handler, "stop")
+
+        expected = "I encountered an error: hook failed with ***"
+        assert [t.text for t in tokens(events)] == [expected]
+        assert payloads(events) == [orphan]
+        assert complete(events).final_response == expected
+        assert history(handler) == [("user", "stop"), ("assistant", expected)]
 
     @pytest.mark.asyncio
-    async def test_each_record_pairs_its_events_when_a_main_pass_fails(self):
+    async def test_provider_error_text_is_redacted_with_a_host(self):
         from backend.errors import LLMConnectionError
 
-        records = (_record(tool_call_id="a"), _record(tool_call_id="b"))
-        port = _Port(plan=_plan(), result=_result(*records, block="Actions this turn."))
-        handler, _provider, _ = _make_handler(
-            [_decode_pass(), ScriptedPass(error=LLMConnectionError("down"))], port=port
+        handler, _provider, _store = make_handler(
+            [ScriptedPass(error=LLMConnectionError(f"bad key {SECRET}"))], host=FakeHost()
         )
 
-        events = await _collect(handler, "set two timers")
+        events = await collect(handler, "hi")
 
-        started = [p["tool_call_id"] for p in _payloads(events) if p["type"] == "tool_call_started"]
-        completed = [
-            p["tool_call_id"] for p in _payloads(events) if p["type"] == "tool_call_completed"
-        ]
-        assert started == completed == ["a", "b"]
-        assert _complete(events).final_response == "I encountered an error: down"
-
-
-# --- Calls answered by the template -------------------------------------------
-
-
-class TestAnsweredByActions:
-    @pytest.mark.asyncio
-    async def test_the_reply_streams_as_tokens_and_no_main_pass_runs(self):
-        dispatcher = _CountingDispatcher()
-        port = _Port(
-            plan=_plan(),
-            result=_result(_record(), also_reply=False, reply="Timer set. It ends at noon."),
-        )
-        handler, provider, store = _make_handler([_decode_pass()], port=port, dispatcher=dispatcher)
-
-        events = await _collect(handler, "set a timer for ten minutes")
-
-        assert len(provider.calls) == 1
-        assert [(t.text, t.pass_num) for t in _tokens(events)] == [
-            ("Timer set.", 1),
-            (" It ends at noon.", 1),
-        ]
-        assert _complete(events).final_response == "Timer set. It ends at noon."
-        assert _history(handler) == [
-            ("user", "set a timer for ten minutes"),
-            ("assistant", "Timer set. It ends at noon."),
-        ]
-        assert [e.system_response for e in store.events] == ["Timer set. It ends at noon."]
-        assert dispatcher.wakes == 0
-        assert handler._extraction_tasks == {}
+        assert complete(events).final_response == "I encountered an error: bad key ***"
 
     @pytest.mark.asyncio
-    async def test_the_turn_is_recorded_as_answered_by_a_capability(self):
-        port = _Port(plan=_plan(), result=_result(_record(), also_reply=False, reply="Timer set."))
-        handler, _provider, store = _make_handler([_decode_pass()], port=port)
+    async def test_the_end_of_turn_drain_still_reaches_the_client(self):
+        drained = {"type": "alarm_state", "alarms": []}
+        host = FakeHost(drain_script=[[drained]])
+        handler, _provider, _store = make_handler([ScriptedPass(chunks=["Hi."])], host=host)
 
-        await _collect(handler, "set a timer for ten minutes")
+        events = await collect(handler, "hi")
 
-        assert [(e.system_response, e.answered_by) for e in store.events] == [
-            ("Timer set.", "capability")
-        ]
+        assert payloads(events) == [drained]
 
     @pytest.mark.asyncio
-    async def test_records_give_tool_events_with_the_model_source(self):
-        proposed = {"type": "action_proposed", "proposal_id": "p1"}
-        later = {"type": "action_resolved", "proposal_id": "p0", "resolution": "superseded"}
-        records = (
-            _record(),
-            _record(
-                tool="lights.power",
-                capability="lights",
-                status="unavailable",
-                summary="Lights are unavailable.",
-                reason=f"unreachable {_SECRET}",
-                tool_call_id="call-2",
-            ),
-        )
-        port = _Port(
-            plan=_plan(),
-            result=_result(*records, also_reply=False, reply="Timer set.", events=[proposed]),
-            drain_script=[[], [later]],
-        )
-        handler, _provider, _ = _make_handler([_decode_pass()], port=port)
+    async def test_build_messages_error_gives_the_recorded_error_turn(self, monkeypatch):
+        handler, provider, store = make_handler()
 
-        events = await _collect(handler, "set a timer and turn on the lights")
+        def _raise(*_args: Any, **_kwargs: Any) -> list[dict[str, str]]:
+            raise RuntimeError(f"prompt assembly failed near {SECRET}")
 
-        payloads = _payloads(events)
-        assert [p["type"] for p in payloads] == [
+        monkeypatch.setattr(handler, "_build_messages", _raise)
+
+        events = await collect(handler, "hi")
+
+        expected = f"I encountered an error: prompt assembly failed near {SECRET}"
+        assert [t.text for t in tokens(events)] == [expected]
+        assert history(handler) == [("user", "hi"), ("assistant", expected)]
+        assert [e.system_response for e in store.events] == [expected]
+        assert provider.calls == []
+
+
+# --- decide_proposal ----------------------------------------------------------
+
+
+def _decision(reply: str = "Bedroom lights off.") -> DecisionResult:
+    approved = record(
+        tool="lights.power", capability="lights", summary=reply, tool_call_id="call-p"
+    )
+    resolved = {"type": "action_resolved", "proposal_id": "p1", "resolution": "approved"}
+    return DecisionResult(handled=True, records=(approved,), reply=reply, events=(resolved,))
+
+
+class TestDecideProposal:
+    @pytest.mark.asyncio
+    async def test_returns_the_tool_events_and_the_resolution_payloads(self):
+        host = FakeHost(decide_result=_decision())
+        handler, _provider, _store = make_handler(host=host)
+
+        sent = await handler.decide_proposal("s1", "p1", "approve")
+
+        assert host.decide_calls == [("s1", "p1", "approve")]
+        assert [p["type"] for p in sent] == [
             "tool_call_started",
             "tool_call_completed",
-            "tool_call_started",
-            "tool_call_completed",
-            "action_proposed",
             "action_resolved",
         ]
-        assert payloads[0] == {
-            "type": "tool_call_started",
-            "tool_call_id": "call-1",
-            "name": "timers.start",
-            "args_summary": "minutes=10",
-            "capability": "timers",
-            "risk": "reversible",
-            "ack": "Setting a timer.",
-            "view": "timers",
-        }
-        assert payloads[1] == {
-            "type": "tool_call_completed",
-            "tool_call_id": "call-1",
-            "name": "timers.start",
-            "duration_ms": 7,
-            "result_summary": "Timer set for 10 minutes.",
-            "error": None,
-            "capability": "timers",
-            "status": "ok",
-            "source": "model",
-            "power_level": "full",
-            "view": "timers",
-        }
-        assert payloads[3]["status"] == "unavailable"
-        assert payloads[3]["error"] == "unavailable: unreachable ***"
-        assert payloads[3]["source"] == "model"
-        last_payload = max(i for i, e in enumerate(events) if isinstance(e, WSEvent))
-        first_token = min(i for i, e in enumerate(events) if isinstance(e, Token))
-        assert last_payload < first_token
-        assert _complete(events).tool_calls_used == 2
-        assert handler._dispatch_tool.calls == []  # type: ignore[attr-defined]
+        assert sent[1]["capability"] == "lights"
 
     @pytest.mark.asyncio
-    async def test_record_turn_gets_the_capabilities_the_calls_used(self):
-        records = (
-            _record(),
-            _record(tool="lights.power", capability="lights", tool_call_id="call-2"),
-            _record(tool_call_id="call-3"),
+    async def test_decision_lands_in_history_before_the_next_user_message(self):
+        host = FakeHost(decide_result=_decision())
+        handler, provider, _store = make_handler(
+            [ScriptedPass(chunks=["Should I turn them off?"]), ScriptedPass(chunks=["Sure."])],
+            host=host,
         )
-        port = _Port(plan=_plan(), result=_result(*records, also_reply=False, reply="Done."))
-        handler, _provider, _ = _make_handler([_decode_pass()], port=port)
+        await collect(handler, "turn off the bedroom lights")
 
-        await _collect(handler, "set a timer and turn on the lights")
+        await handler.decide_proposal("s1", "p1", "approve")
+        await collect(handler, "thanks")
 
-        assert port.record_turn_calls == [("s1", ["timers", "lights"])]
-
-    @pytest.mark.asyncio
-    async def test_record_turn_is_called_once_on_a_turn_with_no_call(self):
-        port = _Port(plan=_plan(decode=None))
-        handler, _provider, _ = _make_handler([ScriptedPass(chunks=["Hi."])], port=port)
-
-        await _collect(handler, "hello there")
-
-        assert port.record_turn_calls == [("s1", [])]
-
-
-# --- Calls with also_reply ----------------------------------------------------
-
-
-_BLOCK = 'Actions this turn, already decided.\n- timers.start (minutes=10): done. {"status":"ok"}'
-
-
-class TestAlsoReply:
-    @pytest.mark.asyncio
-    async def test_todays_passes_run_with_the_core_tools_in_their_order(self):
-        tool_call = LLMToolCall(id="kg-1", name="query_knowledge_graph", arguments={"query": "x"})
-        port = _Port(
-            plan=_plan(),
-            result=_result(_record(), block=_BLOCK, notices=["(Waiting for your yes or no.)"]),
-        )
-        handler, provider, _ = _make_handler(
-            [
-                _decode_pass(),
-                ScriptedPass(chunks=["Let me look."], tool_calls=[tool_call]),
-                ScriptedPass(chunks=["Timer is set and you like tea."]),
-            ],
-            port=port,
-        )
-
-        events = await _collect(handler, "set a timer and tell me what I drink")
-
-        decode, first, final = provider.calls
-        assert decode.response_schema is not None
-        assert first.tools == KNOWLEDGE_TOOL_SCHEMAS
-        assert final.tools is None
-        assert handler._dispatch_tool.calls == ["query_knowledge_graph"]  # type: ignore[attr-defined]
-        assert [(t.text, t.pass_num) for t in _tokens(events)] == [
-            ("Let me look.", 1),
-            (" Timer is set and you like tea.", 2),
-            (" (Waiting for your yes or no.)", 2),
+        assert history(handler) == [
+            ("user", "turn off the bedroom lights"),
+            ("assistant", "Should I turn them off?"),
+            ("user", "(Approved on screen.)"),
+            ("assistant", "Bedroom lights off."),
+            ("user", "thanks"),
+            ("assistant", "Sure."),
         ]
-        final_text = "Let me look. Timer is set and you like tea. (Waiting for your yes or no.)"
-        assert _complete(events).final_response == final_text
-        assert _history(handler)[-1] == ("assistant", final_text)
-        types = [p["type"] for p in _payloads(events)]
-        assert types == ["tool_call_started", "tool_call_completed"] * 2
-        assert _complete(events).tool_calls_used == 2
+        sent = [(m["role"], m["content"]) for m in provider.calls[1].messages][-3:]
+        assert sent == [
+            ("user", "(Approved on screen.)"),
+            ("assistant", "Bedroom lights off."),
+            ("user", "thanks"),
+        ]
 
     @pytest.mark.asyncio
-    async def test_the_block_sits_after_the_profile_and_before_retrieval(self, monkeypatch):
-        port = _Port(plan=_plan(), result=_result(_record(), block=_BLOCK))
-        handler, provider, _ = _make_handler(
-            [_decode_pass(), ScriptedPass(chunks=["Done."])],
-            port=port,
-            retrieval_text=_SENTINEL,
+    async def test_unresolved_decision_sends_nothing_and_queues_nothing(self):
+        unresolved = DecisionResult(
+            handled=False, records=(), reply="Nothing is waiting.", events=()
         )
-        monkeypatch.setattr(handler, "_load_user_profile_block", lambda: (None, _PROFILE))
+        host = FakeHost(decide_result=unresolved)
+        handler, _provider, _store = make_handler([ScriptedPass(chunks=["Hi."])], host=host)
 
-        await _collect(handler, "set a timer for ten minutes")
+        sent = await handler.decide_proposal("s1", "gone", "reject")
+        await collect(handler, "hello")
 
-        contents = [str(m["content"]) for m in _main_calls(provider)[0].messages]
-        profile_at = contents.index(_PROFILE)
-        block_at = contents.index(_BLOCK)
-        retrieval_at = next(i for i, c in enumerate(contents) if _SENTINEL in c)
-        assert profile_at < block_at < retrieval_at
-        assert _main_calls(provider)[0].messages[block_at]["role"] == "system"
-
-    @pytest.mark.asyncio
-    async def test_the_block_is_charged_to_the_budget_planner(self, monkeypatch):
-        port = _Port(plan=_plan(), result=_result(_record(), block=_BLOCK))
-        handler, _provider, _ = _make_handler(
-            [_decode_pass(), ScriptedPass(chunks=["Done."])], port=port, planner=True
-        )
-        monkeypatch.setattr(handler, "_load_user_profile_block", lambda: (None, _PROFILE))
-
-        await _collect(handler, "set a timer for ten minutes")
-
-        planner = handler._budget_planner
-        assert isinstance(planner, _SpyPlanner)
-        fixed = planner.extra_fixed_texts[0] or []
-        assert _BLOCK in fixed and _PROFILE in fixed
-
-    def test_build_messages_default_keeps_todays_messages(self):
-        handler, _provider, _ = _make_handler()
-        session = handler.get_or_create_session("s1", "User")
-
-        def _messages(**extra: Any) -> list[dict[str, Any]]:
-            layout = handler._build_messages(session, 10, pending_user_message="hello", **extra)
-            return layout.messages
-
-        plain = _messages()
-        defaulted = _messages(capability_block=None)
-        with_block = _messages(capability_block=_BLOCK)
-
-        assert defaulted == plain
-        assert [m for m in with_block if m["content"] != _BLOCK] == plain
-
-    def test_the_block_follows_the_history_and_counts_in_the_delta(self):
-        # The block varies per turn, so it must stay out of the cached prefix and the history.
-        handler, _provider, _ = _make_handler()
-        session = handler.get_or_create_session("s1", "User")
-        session.add_message("user", "earlier question")
-        session.add_message("assistant", "earlier answer")
-
-        plain = handler._build_messages(session, 10, pending_user_message="hello")
-        layout = handler._build_messages(
-            session, 10, pending_user_message="hello", capability_block=_BLOCK
-        )
-
-        contents = [m["content"] for m in layout.messages]
-        block_at = contents.index(_BLOCK)
-        assert contents.index("earlier answer") < block_at < len(contents) - 1
-        assert layout.messages[block_at]["role"] == "system"
-        assert layout.prefix_fingerprint == plain.prefix_fingerprint
-        assert layout.prefix_tokens_est == plain.prefix_tokens_est
-        assert layout.history_tokens_est == plain.history_tokens_est
-        block_tokens = handler._prompt_counter.count(_BLOCK)
-        assert layout.delta_tokens_est == plain.delta_tokens_est + block_tokens
-
-
-# --- The decode prompt holds no turn context ----------------------------------
-
-
-class _TimerArgs(BaseModel):
-    minutes: int
-
-
-_TIMER_SPEC = ToolSpec(
-    name="timers.start",
-    description="Start a timer.",
-    args_model=_TimerArgs,
-    risk="reversible",
-    default_policy="allow",
-    summarize=lambda args: f"a {args.minutes} minute timer",  # type: ignore[attr-defined]
-)
-
-
-class TestDecodePromptHoldsNoContext:
-    @pytest.mark.asyncio
-    async def test_the_retrieval_context_never_reaches_the_decode(self, monkeypatch):
-        decoder = ActionDecoder()
-
-        def _real_plan(session_id: str, utterance: str, recent: Sequence[tuple[str, str]]):
-            offered = [(_TIMER_SPEC, to_args_schema(_TIMER_SPEC))]
-            return TurnPlan(
-                route=_route(),
-                offered=frozenset({"timers.start"}),
-                decode=decoder.build(offered, recent, utterance),
-            )
-
-        port = _Port(plan=_real_plan, result=_result(_record(), block=_BLOCK))
-        handler, provider, _ = _make_handler(
-            [
-                ScriptedPass(chunks=["Hello Raj."]),
-                _decode_pass(),
-                ScriptedPass(chunks=["Timer set."]),
-            ],
-            port=port,
-        )
-        # The first turn has no decode, so it only gives the second its history.
-        port._plan = _plan(decode=None)
-        await _collect(handler, "hello")
-        port._plan = _real_plan
-        handler.retriever.text = _SENTINEL  # type: ignore[attr-defined]
-        monkeypatch.setattr(handler, "_load_user_profile_block", lambda: (None, _PROFILE))
-
-        await _collect(handler, "set a timer for ten minutes")
-
-        decode = next(r for r in provider.calls if r.response_schema is not None)
-        expected = decoder.build(
-            [(_TIMER_SPEC, to_args_schema(_TIMER_SPEC))],
-            [("user", "hello"), ("assistant", "Hello Raj.")],
-            "set a timer for ten minutes",
-        )
-        assert decode.messages == [dict(m) for m in expected.messages]
-        assert [m["role"] for m in decode.messages] == ["system", "user", "assistant", "user"]
-        assert _SENTINEL not in json.dumps(decode.messages)
-        assert _PROFILE not in json.dumps(decode.messages)
-        main = _main_calls(provider)[-1]
-        assert _SENTINEL in json.dumps(main.messages)
+        assert sent == []
+        assert history(handler) == [("user", "hello"), ("assistant", "Hi.")]

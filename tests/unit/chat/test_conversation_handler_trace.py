@@ -1214,8 +1214,8 @@ class _AlternatingProvider(StreamingLLMProvider):
     """Serves two concurrent turns, handing control to the loop before every chunk.
 
     The turn is the user text that ends the request's last user message.
-    Pass 1 (a request with tools) asks for that turn's one vault-tool call;
-    pass 2 answers in text.
+    Pass 1 (a request holding no `role: "tool"` message; every pass carries
+    tools) asks for that turn's one vault-tool call; pass 2 answers in text.
     `pass1_order` lists the turns in the order their pass 1 started.
     """
 
@@ -1232,7 +1232,7 @@ class _AlternatingProvider(StreamingLLMProvider):
         last_user = next(m["content"] for m in reversed(request.messages) if m["role"] == "user")
         # The final user message carries the turn's delta ahead of the user's words.
         utterance = next(turn for turn in _TOOL_QUERY if last_user.endswith(turn))
-        if request.tools:
+        if not any(m["role"] == "tool" for m in request.messages):
             self.pass1_order.append(utterance)
             await asyncio.sleep(0)
             yield LLMResponse(content=None, tool_calls=[_vault_tool_call(utterance)], partial=False)

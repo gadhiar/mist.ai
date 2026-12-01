@@ -3,8 +3,8 @@
 The conversation prompt is built from three ordered segments: the stable
 prefix (persona block, static system template, MIST.md, user profile; the
 tool schemas travel beside it), the conversation history, and the per-turn
-delta (interruption note, retrieval context, live-data advisory) in the
-final user message. Before Cluster 6 every segment was dumped in full and
+delta (interruption note, retrieval context, ACTIVE NOW) in the final
+user message. Before Cluster 6 every segment was dumped in full and
 trusted to fit the model's context window. Bug E (43% empty V6 responses)
 traced back to this — persona + retrieval + 30 turns of history consumed
 the model's usable attention past Gemma 4 E4B's effective 8K context, and
@@ -390,7 +390,7 @@ class TurnDeltaPart:
     prefix so that typed and spoken turns share one cached prefix.
     """
 
-    kind: Literal["clock", "interruption", "retrieval", "memory", "live_advisory", "register"]
+    kind: Literal["clock", "interruption", "retrieval", "memory", "active", "register"]
     text: str
     prunable: bool
 
@@ -569,16 +569,14 @@ class ContextBudgetPlanner:
         extra_fixed_texts: list[str] | None = None,
         max_history: int | None = None,
         delta_parts: list[TurnDeltaPart] | None = None,
-        live_advisory_text: str | None = None,
     ) -> BudgetPlan:
         """Plan the budget allocation for a single turn.
 
         Only the stable prefix and the tool schemas are fixed cost. The
         per-turn delta gets its own reserve of `turn_delta_max_tokens`
         (capped at what the prefix leaves), whether or not this turn uses it,
-        so the history budget stays the same while the prefix and tools do; before
-        this, a live advisory was charged as fixed cost and moved the history
-        budget whenever it appeared. Inside the reserve, `delta_parts` are
+        so the history budget stays the same while the prefix and tools do.
+        Inside the reserve, `delta_parts` are
         charged first and retrieval is pruned by priority score to what is
         left, capped also at `retrieval_budget_ratio` of the flex budget.
 
@@ -600,10 +598,7 @@ class ContextBudgetPlanner:
             max_history: Message cap handed to the history strategy as
                 `max_messages`, with `config.history_high_water_factor`.
             delta_parts: The delta parts that are charged whole (interruption
-                note, live advisory, clock), as rendered text.
-            live_advisory_text: Advisory text charged exactly like a
-                `live_advisory` entry in `delta_parts`; the keyword callers
-                used before `delta_parts` existed.
+                note, ACTIVE NOW, spoken register, clock), as rendered text.
 
         Returns:
             BudgetPlan describing what survives the budget, what got pruned,
@@ -658,8 +653,6 @@ class ContextBudgetPlanner:
         delta_budget = min(self._config.turn_delta_max_tokens, flex_budget)
         history_budget = flex_budget - delta_budget
         whole_texts = [part.text for part in delta_parts or []]
-        if live_advisory_text:
-            whole_texts.append(live_advisory_text)
         whole_parts_cost = self._fixed_segment_tokens(whole_texts)
         retrieval_budget = max(
             0,

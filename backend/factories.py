@@ -39,12 +39,13 @@ from backend.capabilities.alarms.capability import (
 from backend.capabilities.alarms.records import AlarmRecords
 from backend.capabilities.alarms.ringing import DesktopSink, RingRouter, RingSink
 from backend.capabilities.alarms.scheduler import AlarmScheduler
+from backend.capabilities.catalog import Embedder
 from backend.capabilities.clock import Clock
 from backend.capabilities.config import CapabilitiesConfig
 from backend.capabilities.contracts import Capability, CapabilityStatus
 from backend.capabilities.db import CapabilitiesDb
-from backend.capabilities.decoder import DECODE_INSTRUCTIONS, ActionDecoder
 from backend.capabilities.events import EventSink
+from backend.capabilities.home_registry import HomeRegistry
 from backend.capabilities.host import CapabilityHost, HostSettings
 from backend.capabilities.lights.capability import (
     LightAdjustment,
@@ -52,7 +53,10 @@ from backend.capabilities.lights.capability import (
     StatusReading,
 )
 from backend.capabilities.lights.catalog import EMPTY_CATALOG, LightCatalog, LightTarget
-from backend.capabilities.lights.home_assistant import HomeAssistantLightsProvider
+from backend.capabilities.lights.home_assistant import (
+    HomeAssistantLightsProvider,
+    live_context_reader,
+)
 from backend.capabilities.mcp.connection import BackoffPolicy, McpConnection
 from backend.capabilities.mcp.transport import McpTransport
 from backend.capabilities.music.capability import MusicCapability
@@ -61,7 +65,6 @@ from backend.capabilities.music.token_store import SpotifyTokenStore
 from backend.capabilities.policy import PolicyTable
 from backend.capabilities.power import PowerState, TierProviders
 from backend.capabilities.replies import ReplyRegister
-from backend.capabilities.router import Embedder, RouterConfig, ToolRouter
 from backend.capabilities.secrets import Secret, SecretRegistry, SecretSource
 from backend.errors import CapabilityConfigError, CapabilityUnavailableError, SecretMissingError
 from backend.interfaces import (
@@ -1017,8 +1020,9 @@ def build_curation_scheduler(
 
     Args:
         config: Knowledge subsystem configuration.
-        event_store: Event store backing SelfReflectionJob, and (D3) the
-            scheduler's run recorder. When None, `SelfReflectionJob.run`
+        event_store: Event store backing SelfReflectionJob, the
+            `capability_skills` job (registered only when a store is given),
+            and (D3) the scheduler's run recorder. When None, `SelfReflectionJob.run`
             returns zero counts on its FIRST line and no internal knowledge is
             derived from conversation history at all -- the job is inert, not
             merely idle -- AND every job's result is logged and discarded
@@ -1044,6 +1048,10 @@ def build_curation_scheduler(
             advancing its `last_run`, so it runs once the deferral ends. None,
             as with no gaming mode configured, never defers.
     """
+    from backend.knowledge.curation.capability_skills import (
+        CapabilitySkillFold,
+        CapabilitySkillJob,
+    )
     from backend.knowledge.curation.centrality import CentralityAnalyzer
     from backend.knowledge.curation.community import CommunityDetector
     from backend.knowledge.curation.confidence_decay import ConfidenceDecayJob
@@ -1075,6 +1083,22 @@ def build_curation_scheduler(
         executor=executor,
         config=skill_config,
     )
+
+    # MIST's skills from her recorded capability use. Enabled whatever
+    # `SKILL_DERIVATION_ENABLED` says, since a rebuild writes the same nodes
+    # regardless; with no event store nothing records a capability action, so
+    # there is nothing to fold and the job is not registered.
+    capability_skill_jobs: list[tuple[JobConfig, CapabilitySkillJob]] = []
+    if event_store is not None:
+        capability_skill_jobs.append(
+            (
+                JobConfig(name="capability_skills", interval_seconds=86400),
+                CapabilitySkillJob(
+                    CapabilitySkillFold(event_store, ontology_version=config.ontology_version),
+                    executor,
+                ),
+            )
+        )
 
     return CurationScheduler(
         jobs=[
@@ -1117,6 +1141,7 @@ def build_curation_scheduler(
                 ),
                 skill_job,
             ),
+            *capability_skill_jobs,
         ],
         # D3: the same store, in its second role. Job results were discarded by
         # `_loop` entirely until 2026-08-03; they now land in
@@ -1509,6 +1534,9 @@ class _UnavailableLights:
         """Know no target."""
         return None
 
+    def note_miss(self) -> None:
+        """Ignore a miss; there is no target list to read again."""
+
     def provider_tools(self) -> tuple[str, ...]:
         """Report no provider tools."""
         return ()
@@ -1634,23 +1662,24 @@ def build_capability_host(
         secret_source: Where the Home Assistant token is read from.
         secret_registry: Receives every secret value, for redaction.
         clock: The host's and every capability's clock.
-        embedder: For the router's embedding stage; None turns that stage off.
-        token_counter: Counts catalog tokens for the router and the lights enum check.
+        embedder: For the host's `find_tools` ranking; None ranks `find_tools` by word
+            overlap alone.
+        token_counter: Counts catalog tokens for the host's tool surface and the lights
+            target description.
         transport_factory: Builds a Home Assistant MCP transport from the URL and token; None
             uses the MCP SDK transport, imported here so a missing `mcp` package costs only
             lights.
         power: The level each record and broadcast carries.
-        tiers: Whose `interaction` provider gates the action decode.
+        tiers: Whose `interaction` provider `decode_available` reports.
         register: The address form of each session's first templated reply.
         desktop_present: Whether a client is connected, for the desktop ring endpoint.
         ring_sinks: Gives the other ring endpoints, one per room device, rung after the desktop
             and listed by name for `ring_on`. The router reads it at each call, so a device
             registered or revoked while the backend runs becomes, or stops being, an endpoint
             with no restart. None rings the desktop only.
-        endpoint_of: The endpoint a live session is bound to, for the host's calls and for a
-            stop or snooze spoken to alarms or timers. None leaves every spoken stop or snooze,
-            and every call whose context names no endpoint, on the default turn endpoint,
-            `desktop`.
+        endpoint_of: The endpoint a live session is bound to, for the host's calls and for
+            `here` in an alarm or timer's `ring_on`. None leaves every call whose context names
+            no endpoint on the default turn endpoint, `desktop`.
         area_of: A room device's area, for an untargeted lights power or adjust call from that
             device; None leaves such a call on `MIST_LIGHTS_DEFAULT_TARGET`.
 
@@ -1661,24 +1690,6 @@ def build_capability_host(
     if reason is not None:
         logger.info("No capability host built: %s", reason)
         return CapabilityBuild(host=None, disabled_reason=reason)
-
-    threshold = config.router.embedding_threshold
-    if threshold is not None and embedder is None:
-        logger.warning(
-            "MIST_CAPABILITY_ROUTER_EMBEDDING_THRESHOLD is set but no embedder is available; "
-            "the router's embedding stage stays off"
-        )
-        threshold = None
-    try:
-        router_config = RouterConfig(
-            token_budget=config.tool_token_budget,
-            reserved_tokens=token_counter.count(DECODE_INSTRUCTIONS),
-            sticky_turns=config.router.sticky_turns,
-            embedding_threshold=threshold,
-        )
-    except CapabilityConfigError as exc:
-        logger.error("No capability host built: %s", exc)
-        return CapabilityBuild(host=None, disabled_reason=f"capability config invalid: {exc}")
 
     names = set(config.capabilities)
     db = CapabilitiesDb(config.db_path)
@@ -1738,8 +1749,11 @@ def build_capability_host(
                     # Equal jitter, so several clients do not reconnect in step.
                     BackoffPolicy(jitter=lambda delay, rng=rng: rng.uniform(delay / 2, delay)),
                 )
+                registry = HomeRegistry(
+                    live_context_reader(connection, call_timeout_s=config.tool_timeout_s), clock
+                )
                 provider = HomeAssistantLightsProvider(
-                    connection, clock, call_timeout_s=config.tool_timeout_s
+                    connection, clock, registry=registry, call_timeout_s=config.tool_timeout_s
                 )
             capabilities.append(
                 LightsCapability(
@@ -1778,10 +1792,8 @@ def build_capability_host(
         policy = PolicyTable.from_specs(specs, None)
     host = CapabilityHost(
         capabilities,
-        router=ToolRouter(capabilities, router_config, token_counter, embedder),
         counter=token_counter,
         policy=policy,
-        decoder=ActionDecoder(),
         secrets=secret_registry,
         action_log=ActionLog(db),
         event_sink=event_sink,
@@ -1792,6 +1804,7 @@ def build_capability_host(
         tiers=tiers,
         register=register,
         endpoint_of=endpoint_of,
+        embedder=embedder,
     )
     if connection is not None:
         connection.set_state_listener(host.status_changed)

@@ -5,8 +5,8 @@ what the model was asked (not the epoch's identity, which is extraction_version
 plus the composed model_hash). A prompt edit that left it unchanged would make
 two different requests look identical in the audit trail, so each component
 must move the hash on its own: the scope, extraction and derivation templates,
-the Stage 2 empty-context placeholder and repair instruction, the three output
-schemas, and the adapter identity.
+the Stage 2 empty-context placeholder, repair instruction and turn-actions
+block, the three output schemas, and the adapter identity.
 """
 
 from __future__ import annotations
@@ -27,7 +27,13 @@ _COMPONENTS = (
     "INTERNAL_DERIVATION_USER_TEMPLATE",
     "_REPAIR_INSTRUCTION",
     "NO_PRIOR_CONTEXT",
+    "TURN_ACTIONS_BLOCK",
 )
+
+# The gptoss stamp with the turn-actions block (mist-model-driven-capabilities
+# T13). A deliberate prompt edit updates it in the same change, which is the
+# point: the stamp cannot move without a reviewed line here.
+_PINNED_GPTOSS_PROMPT_SHA256 = "3548e587982a1eaa4736bde4f0e33f8d044759dd90dd50afc751645153b0c91d"
 
 _SCHEMAS = ("SCOPE_OUTPUT_SCHEMA", "EXTRACTION_OUTPUT_SCHEMA", "DERIVATION_OUTPUT_SCHEMA")
 
@@ -38,6 +44,10 @@ def _hash() -> str:
 
 def test_hash_is_deterministic() -> None:
     assert _hash() == _hash()
+
+
+def test_the_gptoss_stamp_is_pinned() -> None:
+    assert _hash() == _PINNED_GPTOSS_PROMPT_SHA256
 
 
 @pytest.mark.parametrize("name", _COMPONENTS)

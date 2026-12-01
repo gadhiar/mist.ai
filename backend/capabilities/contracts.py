@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import abc
 import json
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -20,12 +20,14 @@ from pydantic import BaseModel
 from .power import PowerLevel
 
 if TYPE_CHECKING:
-    # `RouteDecision` belongs to the router module, which builds on these contracts. A
-    # type-only import keeps this module free of any runtime dependency on the router.
-    from .router import RouteDecision
+    # `ToolSurface` belongs to the catalog module, which builds on these contracts. Type-only
+    # imports keep this module free of any runtime dependency on it, and on the LLM models.
+    from backend.llm.models import ToolCall
+
+    from .catalog import ToolSurface
 
 RiskClass = Literal["read", "reversible", "physical"]
-ConfirmPolicy = Literal["allow", "confirm_inferred", "confirm", "deny"]
+ConfirmPolicy = Literal["allow", "confirm", "deny"]
 CallSource = Literal["model", "fastpath", "proposal"]
 OutcomeStatus = Literal[
     "ok", "invalid_args", "pending_confirmation", "unavailable", "error", "denied"
@@ -38,8 +40,9 @@ SCREEN_VIEWS: frozenset[str] = frozenset({"alarms", "timers", "clock", "lights",
 ACK_WORDS_MAX = 5
 """An `ack` is spoken while a slow call runs, so it stays a few words long."""
 
-# The model reads outcomes in the actions block; a pending call must never read as done.
-_PENDING_NOTE = "not run: waiting for the user's yes or no"
+# The model reads outcomes as tool results; a pending call must never
+# read as done, so the note leads with "not done" and says what still has to happen.
+_PENDING_NOTE = "not done: nothing has changed; it runs only if the user says yes"
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,8 +51,8 @@ class ToolSpec:
 
     Attributes:
         name: `"<capability>.<verb>"`, for example `"lights.power"`.
-        description: The catalog text the decode prompt shows the model.
-        args_model: Validates arguments; also the source of the grammar schema.
+        description: The tool description the model reads in the function schema.
+        args_model: Validates arguments; also the source of the function schema's parameters.
         risk: What a wrong call costs, shown with proposals and tool-call events.
         default_policy: The confirmation mode unless the policy file overrides it.
         summarize: Renders validated arguments as a short phrase for proposals and
@@ -59,6 +62,8 @@ class ToolSpec:
             the tool has none.
         view: The screen view the outcome's `data` fills, so the screen can show the depth
             the spoken summary leaves out. None when the outcome fills no view.
+        pinned: Always on the tool surface, whatever the resident token budget: a tool the
+            capability's own turn context can point the model at must be callable directly.
 
     Raises:
         ValueError: `ack` is longer than `ACK_WORDS_MAX` words, or `view` is not one of
@@ -73,6 +78,7 @@ class ToolSpec:
     summarize: Callable[[BaseModel], str]
     ack: str | None = None
     view: ScreenView | None = None
+    pinned: bool = False
 
     def __post_init__(self) -> None:
         if self.ack is not None and len(self.ack.split()) > ACK_WORDS_MAX:
@@ -104,7 +110,7 @@ class ToolOutcome:
     reason: str | None = None
 
     def to_llm_json(self) -> str:
-        """Render the outcome as compact JSON for the main pass's actions block.
+        """Render the outcome as compact JSON for the tool message the model reads.
 
         Unset fields are left out to keep the block short, and a pending outcome carries a note
         that it has not run, so the model never describes it as done.
@@ -142,14 +148,6 @@ class CapabilityStatus:
 
 
 @dataclass(frozen=True, slots=True)
-class RoutingHints:
-    """What the router matches an utterance against for this capability."""
-
-    keywords: tuple[str, ...]
-    exemplars: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
 class InvocationContext:
     """Who asked for a call and how, passed to `Capability.invoke` and the policy.
 
@@ -162,6 +160,9 @@ class InvocationContext:
         now: Aware UTC time of the call.
         endpoint: The endpoint the turn came from (`desktop` for typed turns), so a capability
             such as alarms can act where the user is; None when no host filled it.
+        call_index: The call's place among the turn's tool calls, for the trace: calls of
+            different capabilities run concurrently and finish out of order. None on the paths
+            that run no model tool call (a proposal, a client action).
     """
 
     session_id: str
@@ -171,18 +172,7 @@ class InvocationContext:
     source: CallSource
     now: datetime
     endpoint: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class FastIntent:
-    """A call the fast-path grammar matched, before validation.
-
-    `args` are unvalidated: they go through the tool's `args_model` like a model call's, so a
-    grammar cannot bypass the argument rules.
-    """
-
-    tool: str
-    args: Mapping[str, object]
+    call_index: int | None = None
 
 
 class Capability(abc.ABC):
@@ -200,14 +190,6 @@ class Capability(abc.ABC):
     @abc.abstractmethod
     def tools(self) -> Sequence[ToolSpec]:
         """Return the capability's tools, at most four."""
-
-    @abc.abstractmethod
-    def routing_hints(self) -> RoutingHints:
-        """Return the static keywords and exemplars the router matches."""
-
-    def dynamic_keywords(self) -> tuple[str, ...]:
-        """Return keywords learned at run time, such as light target names."""
-        return ()
 
     @abc.abstractmethod
     async def start(self) -> None:
@@ -229,15 +211,11 @@ class Capability(abc.ABC):
         """Return `schema` with live detail added, such as an enum of known light targets."""
         return schema
 
-    def match_intent(self, text: str) -> FastIntent | None:
-        """Match a whole `normalize_utterance` output against the fast-path grammar."""
-        return None
-
     def escalate(self, tool: str, args: BaseModel) -> bool:
         """Return True when these arguments need confirmation whatever the policy.
 
-        It can only raise a `model` or `fastpath` call to confirm, never lower a decision, and
-        never applies to a call an approved proposal runs.
+        It can only raise a `model` call to confirm, never lower a decision, and never applies
+        to a call an approved proposal runs.
         """
         return False
 
@@ -245,56 +223,16 @@ class Capability(abc.ABC):
         """Return True while an alarm or timer of this capability is ringing."""
         return False
 
-    async def on_active_utterance(self, utterance: str, session_id: str) -> ToolOutcome | None:
-        """Handle a stop or snooze phrase while `active()`; None when it is not one."""
-        return None
-
     def provider_tools(self) -> tuple[str, ...]:
         """Return the provider's own tool names, such as Home Assistant's MCP tools."""
         return ()
 
+    def turn_context(self, session_id: str) -> tuple[str, ...]:
+        """Return this capability's live items for the session, one line each, for ACTIVE NOW.
 
-@dataclass(frozen=True, slots=True)
-class ActionDecode:
-    """One constrained LLM request, built by the host and run by the handler.
-
-    Attributes:
-        messages: The compact decode prompt; shares nothing with the main chat prompt.
-        response_schema: Sent as llama-server's JSON-schema grammar.
-        max_tokens: 256 for a turn decode.
-        temperature: 0.0, so the same prompt decodes the same way.
-    """
-
-    messages: tuple[dict[str, object], ...]
-    response_schema: Mapping[str, object]
-    max_tokens: int
-    temperature: float
-
-
-@dataclass(frozen=True, slots=True)
-class DecodeReply:
-    """The joined content of a decode and why it stopped (`"length"` means truncated)."""
-
-    content: str
-    finish_reason: str | None
-
-
-DecodeFn = Callable[[ActionDecode], Awaitable[DecodeReply]]
-
-
-@dataclass(frozen=True, slots=True)
-class TurnPlan:
-    """What the host routed for a turn.
-
-    Attributes:
-        route: The router's decision and its reasons.
-        offered: Tool names the decode may choose.
-        decode: The decode request; None when nothing is routed.
-    """
-
-    route: RouteDecision
-    offered: frozenset[str]
-    decode: ActionDecode | None
+        In-memory state only, read on every turn, so it does no I/O. Empty by default.
+        """
+        return ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,9 +240,9 @@ class ActionRecord:
     """One executed or proposed call, for the handler's tool-call events.
 
     `power_level` is the level the host read at the call. `ack` and `view` are copied from the
-    call's `ToolSpec`, and are None when no spec ran it (an unknown tool or an active-item
-    hook). `source` is the path that ran the call. Each has a default, so a record built before
-    these fields existed stays valid; `source` defaults to `model`, the general path.
+    call's `ToolSpec`, and are None when no spec ran it (an unknown tool). `source` is the path
+    that ran the call. Each has a default, so a record built before these fields existed stays
+    valid; `source` defaults to `model`, the general path.
     """
 
     tool_call_id: str
@@ -321,79 +259,88 @@ class ActionRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class ActionResult:
-    """What `run_actions` hands back to the handler.
+class ToolCallResult:
+    """What `CapabilityTurnPort.call` hands back for one native tool call.
 
     Attributes:
-        records: Empty when the decode chose no call or failed.
-        also_reply: Whether the main passes still run.
-        reply: The templated reply, used when `also_reply` is false.
-        block: The actions block for the main pass; empty when there is no call.
-        notices: Appended after main-pass text.
-        events: WS payloads for this turn.
+        content: The tool message the model reads: the outcome's `to_llm_json()`, or for
+            `find_tools` an outcome whose data holds the matching function schemas.
+        records: The calls that ran or were proposed: one for a capability tool or
+            `use_tool`, none for `find_tools`.
+        events: The session's in-turn WS payloads, drained by this call.
     """
 
+    content: str
     records: tuple[ActionRecord, ...]
-    also_reply: bool
-    reply: str | None
-    block: str
-    notices: tuple[str, ...]
     events: tuple[dict[str, object], ...]
 
 
 @dataclass(frozen=True, slots=True)
-class PreTurnResolution:
-    """A turn answered before routing: a ringing item, a proposal decision or the fast path.
+class DecisionResult:
+    """What `CapabilityTurnPort.decide` hands back for the client's `action_decision`.
 
     Attributes:
-        handled: True when the turn is answered without the LLM.
-        reply: The templated reply.
-        remainder: Text after a leading "yes"; the handler runs it through `pre_llm` once more.
-        records: The calls this resolution ran.
-        events: WS payloads for this turn.
+        handled: True when a live proposal was resolved; the handler records nothing else.
+        records: The calls an approval ran; empty for a rejection or when nothing resolved.
+        reply: The templated reply, or why nothing was resolved.
+        events: The `action_resolved` payload, when a proposal was resolved.
     """
 
     handled: bool
-    reply: str | None
-    remainder: str | None
     records: tuple[ActionRecord, ...]
+    reply: str | None
     events: tuple[dict[str, object], ...]
 
 
 class CapabilityTurnPort(Protocol):
     """The port a turn handler depends on, so it needs no import of the host implementation.
 
-    `pre_llm` and `plan_turn` take `received_at`, the `time.monotonic()` at which the handler
-    received the user message, so each call's `turn_ms` in the action log runs from there. None,
-    the default, means the time of the call, so a handler that does not pass it stays valid.
+    `call` takes `received_at`, the `time.monotonic()` at which the handler received the user
+    message, so each call's `turn_ms` in the action log runs from there. None, the default,
+    means the time of the call, so a handler that does not pass it stays valid.
+
+    The tool-call methods (`tool_surface`, `owns`, `owner`, `call`) serve capability tools as
+    native tool calls of the main chat pass.
     """
 
-    async def pre_llm(
-        self, session_id: str, turn_id: str, utterance: str, *, received_at: float | None = None
-    ) -> PreTurnResolution | None:
-        """Resolve the turn deterministically before routing, or return None."""
+    def tool_surface(self) -> ToolSurface:
+        """Return the capability tools a turn offers; read once per turn, sent on every pass."""
         ...
 
-    def plan_turn(
+    def turn_context(self, session_id: str) -> str | None:
+        """Return the ACTIVE NOW text: every capability's lines, then the waiting question.
+
+        None when there is nothing to show.
+        """
+        ...
+
+    def owns(self, tool_name: str) -> bool:
+        """Return True for every registered tool, resident or not, and for the meta-tools."""
+        ...
+
+    def owner(self, call: ToolCall, session_id: str) -> str | None:
+        """Return the key a turn groups this call under, or None when `owns` rejects its name.
+
+        Calls with different keys may run concurrently; calls with one key run in call order.
+        """
+        ...
+
+    async def call(
         self,
         session_id: str,
+        turn_id: str,
         utterance: str,
-        recent: Sequence[tuple[str, str]],
+        call: ToolCall,
         *,
+        call_index: int,
         received_at: float | None = None,
-    ) -> TurnPlan:
-        """Route the utterance and build the decode request."""
-        ...
-
-    async def run_actions(
-        self, session_id: str, turn_id: str, utterance: str, plan: TurnPlan, decode: DecodeFn
-    ) -> ActionResult:
-        """Run the decode, then each chosen call through the invoke pipeline."""
+    ) -> ToolCallResult:
+        """Run one native tool call that `owns` accepts, through the invoke pipeline."""
         ...
 
     async def decide(
         self, session_id: str, proposal_id: str, decision: Literal["approve", "reject"]
-    ) -> PreTurnResolution:
+    ) -> DecisionResult:
         """Resolve a live proposal from the client's `action_decision`."""
         ...
 
@@ -403,10 +350,6 @@ class CapabilityTurnPort(Protocol):
 
     def redact(self, text: str) -> str:
         """Replace every registered secret in `text`."""
-        ...
-
-    def record_turn(self, session_id: str, used: Iterable[str]) -> None:
-        """Record the capabilities a turn used, for router stickiness."""
         ...
 
     def drain_events(self, session_id: str) -> list[dict[str, object]]:

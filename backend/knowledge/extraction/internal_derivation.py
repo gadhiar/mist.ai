@@ -20,7 +20,12 @@ from backend.knowledge.extraction.internal_prompts import (
     INTERNAL_DERIVATION_USER_TEMPLATE,
 )
 from backend.knowledge.extraction.signal_detector import SignalDetectionResult, SignalDetector
-from backend.knowledge.storage.partitions import SELF_MODEL_LABEL, SELF_MODEL_TYPES
+from backend.knowledge.storage.partitions import (
+    MIST_SKILL_ID_PREFIX,
+    SELF_MODEL_LABEL,
+    SELF_MODEL_TYPES,
+    is_mist_skill_id,
+)
 from backend.knowledge.version_stamps import ONTOLOGY_VERSION
 from backend.llm.models import LLMRequest
 
@@ -57,6 +62,12 @@ OP_TO_ENTITY_TYPE = {
 }
 
 SAFE_KEY = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+
+
+def _operation_target(op: dict) -> str:
+    """The id of the node an operation writes: `id` on a create, `entity_id` otherwise."""
+    target = op.get("id") if op.get("op") in OP_TO_ENTITY_TYPE else op.get("entity_id")
+    return target if isinstance(target, str) else ""
 
 
 def render_derivation_messages(
@@ -284,6 +295,19 @@ class InternalKnowledgeDeriver:
                 logger.warning("Skipping invalid operation type: %s", op_type)
                 continue
 
+            target = _operation_target(op)
+            if is_mist_skill_id(target):
+                # The capability skill fold owns these nodes and recomputes them
+                # from the event store; a write here would be overwritten or
+                # deleted at the next fold, and until then show a skill the log
+                # does not support.
+                logger.warning(
+                    "Refusing %s on capability skill id %r: the skill fold owns it",
+                    op_type,
+                    target,
+                )
+                continue
+
             try:
                 await self._apply_operation(op, session_id, event_id)
                 valid_ops.append(op)
@@ -293,16 +317,24 @@ class InternalKnowledgeDeriver:
         return tuple(valid_ops)
 
     async def fetch_existing_internal_entities(self) -> str:
-        """Fetch existing internal entities for LLM context."""
+        """Fetch existing internal entities for LLM context.
+
+        Capability skill nodes (`MIST_SKILL_ID_PREFIX`) are left out: the skill
+        fold owns them, and an id the model never sees is one it does not name
+        in an UPDATE or DEPRECATE. `apply_operations` refuses such an id too.
+        """
         try:
             results = await self._executor.execute_query(
                 f"MATCH (m:MistIdentity)-[r]->(e:{SELF_MODEL_LABEL}) "
                 "WHERE e.knowledge_domain = 'internal' AND e.status = 'active' "
                 "AND coalesce(r.is_latest_belief, true) "
+                "AND NOT e.id STARTS WITH $skill_prefix "
                 "RETURN e.id AS id, e.entity_type AS type, "
                 "e.display_name AS name, type(r) AS rel_type "
-                "ORDER BY e.entity_type, e.display_name"
+                "ORDER BY e.entity_type, e.display_name",
+                {"skill_prefix": MIST_SKILL_ID_PREFIX},
             )
+            results = [r for r in results if not is_mist_skill_id(str(r["id"]))]
             if not results:
                 return "No existing internal entities."
 

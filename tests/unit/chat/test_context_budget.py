@@ -539,8 +539,8 @@ def _default_config(**overrides) -> ContextBudgetConfig:
     return ContextBudgetConfig(**defaults)
 
 
-def _advisory(text: str = "Suggested tools: weather") -> TurnDeltaPart:
-    return TurnDeltaPart(kind="live_advisory", text=text, prunable=False)
+def _active(text: str = "Timer: 9 minutes left.") -> TurnDeltaPart:
+    return TurnDeltaPart(kind="active", text=text, prunable=False)
 
 
 class TestPlannerTurnDelta:
@@ -559,14 +559,14 @@ class TestPlannerTurnDelta:
         kwargs.update(overrides)
         return planner.plan(**kwargs)
 
-    def test_history_budget_ignores_advisory_and_retrieval(self):
+    def test_history_budget_ignores_the_delta_parts_and_retrieval(self):
         planner = ContextBudgetPlanner(config=_default_config(context_window=2000))
         bare = self._plan(planner)
         busy = self._plan(
             planner,
             retrieval_result=_make_retrieval_result([_make_fact()]),
             delta_parts=[
-                _advisory("x" * 300),
+                _active("x" * 300),
                 TurnDeltaPart(kind="interruption", text="cut off", prunable=False),
             ],
         )
@@ -589,28 +589,13 @@ class TestPlannerTurnDelta:
         plan = self._plan(
             planner,
             retrieval_result=_make_retrieval_result(facts, formatted="BIG " * 400),
-            delta_parts=[_advisory("a" * 108)],  # 30 content + 4 overhead
+            delta_parts=[_active("a" * 108)],  # 30 content + 4 overhead
         )
 
         assert plan.retrieval_budget == 100 - 34
         assert 0 < plan.retrieval_used <= plan.retrieval_budget
         assert plan.facts_dropped > 0
         assert "S0" in plan.pruned_retrieval_text
-
-    def test_live_advisory_keyword_charges_like_a_delta_part(self):
-        planner = ContextBudgetPlanner(
-            config=_default_config(
-                context_window=4000, turn_delta_max_tokens=100, retrieval_budget_ratio=0.9
-            )
-        )
-        retrieval = _make_retrieval_result([_make_fact()])
-        by_keyword = self._plan(planner, retrieval_result=retrieval, live_advisory_text="a" * 108)
-        by_part = self._plan(
-            planner, retrieval_result=retrieval, delta_parts=[_advisory("a" * 108)]
-        )
-
-        assert by_keyword.retrieval_budget == by_part.retrieval_budget == 100 - 34
-        assert by_keyword.history_budget == by_part.history_budget
 
     def test_retrieval_is_also_capped_by_the_flex_ratio(self):
         planner = ContextBudgetPlanner(
@@ -927,7 +912,6 @@ def _plan(planner: ContextBudgetPlanner, result: RetrievalResult | None, **overr
         "persona_text": "p",
         "static_text": "s",
         "retrieval_result": result,
-        "live_advisory_text": None,
         "history": [],
         "tools": None,
         "max_output_tokens": 50,

@@ -1,68 +1,52 @@
-"""Cross-turn confirmation: the proposal store and the yes-or-no matcher.
+"""Cross-turn confirmation: the proposal store and the `confirmation.decide` tool.
 
 A turn cannot wait for the user's "yes": a session's `TurnController` runs one turn at a time,
 and a typed utterance, or a spoken one addressed to her, that arrives meanwhile cuts that turn
 as `new_input` rather than reaching it (`backend/realtime/turn.py`: `_on_text`, and
 `_ended_step`, where unnamed speech closes silently and cuts nothing). So a call that needs
-confirmation is stored as a proposal, the turn ends, and a later utterance or an
-`action_decision` message resolves it. A spoken "yes" and a button press can race on the main
-loop, so `ProposalStore.pop` is synchronous: whichever runs first takes the proposal, and the
-other finds nothing to run.
+confirmation is stored as a proposal, the turn ends, and a later turn's tool call or an
+`action_decision` message resolves it. The two can race on the main loop, so
+`ProposalStore.pop` is synchronous: whichever runs first takes the proposal, and the other
+finds nothing to run.
+
+The model answers for the user: `ConfirmationCapability` offers `confirmation.decide`, and its
+turn context shows the waiting question in ACTIVE NOW. The host resolves that call over the
+same store, so a button press and the tool call take a proposal at most once between them.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Literal, Protocol
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 from backend.errors import CapabilityInvocationError
 
 from .clock import Clock
-from .contracts import RiskClass
+from .contracts import (
+    Capability,
+    CapabilityStatus,
+    InvocationContext,
+    RiskClass,
+    ToolOutcome,
+    ToolSpec,
+)
 
 logger = logging.getLogger(__name__)
 
-Decision = Literal["approve", "reject"]
 _Fate = Literal["resolved", "superseded", "expired"]
 
 # How many finished proposal ids the store remembers, so a late `pop` of a resolved id answers
 # None rather than "unknown". An older id is forgotten and then reads as unknown.
 _FINISHED_MEMORY = 1024
-
-_APPROVE = frozenset(
-    {
-        "yes",
-        "yeah",
-        "yep",
-        "sure",
-        "ok",
-        "okay",
-        "confirm",
-        "do it",
-        "go ahead",
-        "please do",
-        # `normalize_utterance` strips a leading "please", so the listed approval "please do"
-        # reaches the matcher as "do". Accepting the residue keeps that phrase approving.
-        "do",
-    }
-)
-_REJECT = frozenset({"no", "nope", "cancel", "stop", "dont", "never mind"})
-_FILLERS = frozenset({"please", "thanks", "thank you", "it", "that", "now"})
-_HEDGES = frozenset(
-    {"but", "wait", "actually", "instead", "only", "except", "not", "hold on"} | _REJECT
-)
-_CONNECTIVES = frozenset({"and", "then", "also"})
-# Every listed phrase has two words, so taking a two-word phrase before a single word is
-# longest-first.
-_PHRASES = frozenset(phrase for phrase in _APPROVE | _REJECT | _FILLERS | _HEDGES if " " in phrase)
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +59,8 @@ class ProposedCall:
         args: The validated arguments; approval runs exactly these.
         summary: The tool's `summarize` output ("turn off the bedroom lights").
         risk: Shown with the proposal.
+        call_index: The call's place among its turn's tool calls, the order the model listed
+            them in; None when the path that held it gave no place.
     """
 
     capability: str
@@ -82,6 +68,7 @@ class ProposedCall:
     args: BaseModel
     summary: str
     risk: RiskClass
+    call_index: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,75 +78,20 @@ class Proposal:
     Attributes:
         proposal_id: Names the proposal in `action_decision` and `action_resolved`.
         session_id: Only this session may resolve it.
-        calls: Run in this order on approval.
-        summary: The call summaries joined with ", then ".
+        turn_id: The turn whose calls it holds. Only a later turn, which starts with the
+            user's words, may answer it, and only that turn's held calls join it.
+        calls: Ordered by `call_index`, calls with none last in arrival order; run in this
+            order on approval.
+        summary: The call summaries joined with ", then ", in that order.
         expires_at: Aware UTC; after it the proposal can no longer be approved.
     """
 
     proposal_id: str
     session_id: str
+    turn_id: str
     calls: tuple[ProposedCall, ...]
     summary: str
     expires_at: datetime
-
-
-class DecisionMatcher:
-    """Reads a yes or a no to a live proposal from `normalize_utterance` output.
-
-    It is deliberately narrow. A proposal runs only on an explicit yes, so anything mixed or
-    hedged ("okay, never mind", "yeah but only the lamp") is not a decision; the design has
-    such an utterance supersede the proposal rather than run it.
-    """
-
-    def match(self, normalized: str) -> tuple[Decision, str | None] | None:
-        """Classify `normalized` as an approval, a rejection or neither.
-
-        The text is split left to right into tokens, a listed two-word phrase ("do it", "never
-        mind") counting as one. It approves when every token is an approve word or a filler
-        and one is an approve word, or when the first token is an approve word, the second is
-        "and", "then" or "also", and the rest holds no hedge or negation word. It rejects when
-        every token is a reject word or a filler and one is a reject word.
-
-        Args:
-            normalized: The output of `normalize_utterance`.
-
-        Returns:
-            `(decision, remainder)`, where the remainder is the text after a leading approval
-            and its connective ("yes, and dim them" gives `"dim them"`), or None when nothing
-            follows the connective or there is no connective; or None when the text is not a
-            decision.
-        """
-        tokens = _tokenise(normalized)
-        if not tokens:
-            return None
-        if _all_of(tokens, _APPROVE):
-            return ("approve", None)
-        if _all_of(tokens, _REJECT):
-            return ("reject", None)
-        if len(tokens) >= 2 and tokens[0] in _APPROVE and tokens[1] in _CONNECTIVES:
-            rest = tokens[2:]
-            if not any(token in _HEDGES for token in rest):
-                return ("approve", " ".join(rest) or None)
-        return None
-
-
-def _tokenise(text: str) -> list[str]:
-    words = text.split()
-    tokens: list[str] = []
-    index = 0
-    while index < len(words):
-        pair = " ".join(words[index : index + 2])
-        if pair in _PHRASES:
-            tokens.append(pair)
-            index += 2
-        else:
-            tokens.append(words[index])
-            index += 1
-    return tokens
-
-
-def _all_of(tokens: list[str], words: frozenset[str]) -> bool:
-    return all(t in words or t in _FILLERS for t in tokens) and any(t in words for t in tokens)
 
 
 class ProposalStore:
@@ -200,15 +132,32 @@ class ProposalStore:
         self._finished: OrderedDict[str, tuple[str, _Fate]] = OrderedDict()
         self._closed = False
 
-    def put(self, session_id: str, calls: Sequence[ProposedCall]) -> Proposal:
-        """Store a turn's calls as one proposal, superseding the session's live one.
+    def joins(self, session_id: str, turn_id: str) -> bool:
+        """Return True when a put from `turn_id` would join the session's live proposal.
+
+        It joins when the live proposal is that turn's own and its deadline has not passed.
+        The host asks this before it supersedes, so a held call never supersedes the
+        proposal of its own turn.
+        """
+        live = self.live(session_id)
+        return live is not None and live.turn_id == turn_id
+
+    def put(self, session_id: str, turn_id: str, calls: Sequence[ProposedCall]) -> Proposal:
+        """Store a turn's held calls, joining that turn's live proposal or superseding another.
+
+        A put from the turn that owns the live proposal (`joins`) inserts `calls` at their
+        `call_index` places. The joined proposal keeps its id, `expires_at` and its one timer,
+        and replaces the live object under that id. Any other put supersedes the session's
+        live proposal with a new one.
 
         Args:
             session_id: The session that must resolve it.
-            calls: The turn's calls that need confirmation, in the order they were chosen.
+            turn_id: The turn the calls belong to.
+            calls: The calls that need confirmation. They are ordered by `call_index`, with
+                calls that have none last, in the order they arrived.
 
         Returns:
-            The new proposal.
+            The joined or the new proposal.
 
         Raises:
             CapabilityInvocationError: The store is closed; nothing changed and no timer started.
@@ -220,14 +169,22 @@ class ProposalStore:
         if not calls:
             raise ValueError("a proposal needs at least one call")
         loop = asyncio.get_running_loop()
+        if self.joins(session_id, turn_id):
+            live = self._live[session_id]
+            ordered = _in_call_order((*live.calls, *calls))
+            joined = dataclasses.replace(live, calls=ordered, summary=_joined_summary(ordered))
+            self._live[session_id] = joined
+            return joined
         previous = self._live.pop(session_id, None)
         if previous is not None:
             self._finish(previous, "superseded")
+        ordered = _in_call_order(calls)
         proposal = Proposal(
             proposal_id=uuid.uuid4().hex,
             session_id=session_id,
-            calls=tuple(calls),
-            summary=", then ".join(call.summary for call in calls),
+            turn_id=turn_id,
+            calls=ordered,
+            summary=_joined_summary(ordered),
             expires_at=self._clock.now() + self._ttl,
         )
         self._live[session_id] = proposal
@@ -244,7 +201,7 @@ class ProposalStore:
         Args:
             session_id: The caller's session; another session's proposal is never returned.
             proposal_id: The proposal the caller means, or None for whatever is live (a
-                spoken decision names no id).
+                `confirmation.decide` call names no id).
 
         Returns:
             The proposal, now removed; or None when nothing is live, when the id was already
@@ -279,6 +236,19 @@ class ProposalStore:
             raise CapabilityInvocationError(f"proposal {proposal_id} has expired")
         return None
 
+    def live(self, session_id: str) -> Proposal | None:
+        """Return the session's live proposal without taking it.
+
+        A proposal past its deadline reads as None here but is left for the timer or the next
+        `pop` to expire, so reading never announces anything. None once the store is closed.
+        """
+        if self._closed:
+            return None
+        live = self._live.get(session_id)
+        if live is None or self._clock.now() >= live.expires_at:
+            return None
+        return live
+
     async def close(self) -> None:
         """Drop every live proposal and wait for every expiry timer to end.
 
@@ -311,8 +281,11 @@ class ProposalStore:
 
     async def _expire_after_ttl(self, proposal: Proposal) -> None:
         await self._clock.sleep(self._ttl_s)
-        if self._live.get(proposal.session_id) is proposal:
-            self._expire(proposal)
+        # By id, not identity: a join replaces the live object under the same id, and the
+        # timer must expire that joined object, not the one it was started with.
+        live = self._live.get(proposal.session_id)
+        if live is not None and live.proposal_id == proposal.proposal_id:
+            self._expire(live)
 
     def _expire(self, proposal: Proposal) -> None:
         del self._live[proposal.session_id]
@@ -339,3 +312,97 @@ class ProposalStore:
                 "proposal expiry callback failed",
                 exc_info=(type(error), error, error.__traceback__),
             )
+
+
+def _in_call_order(calls: Sequence[ProposedCall]) -> tuple[ProposedCall, ...]:
+    """Order calls by `call_index`, calls with none last.
+
+    The sort is stable, so ties and calls with no place keep their arrival order.
+    """
+    return tuple(sorted(calls, key=lambda call: (call.call_index is None, call.call_index or 0)))
+
+
+def _joined_summary(calls: Sequence[ProposedCall]) -> str:
+    return ", then ".join(call.summary for call in calls)
+
+
+CONFIRMATION = "confirmation"
+CONFIRM_TOOL = "confirmation.decide"
+NOTHING_WAITING_SUMMARY = "Nothing is waiting for a yes or no, so nothing was done."
+DECLINED_SUMMARY = "The user said no, so nothing was done."
+
+
+class ConfirmArgs(BaseModel):
+    """The user's answer; strict, so "yes", 1 or a missing value cannot pass for a boolean."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    approve: bool = Field(
+        description="True when the user said yes to the waiting question, false when no."
+    )
+
+
+class _LiveProposals(Protocol):
+    def live(self, session_id: str) -> Proposal | None: ...
+
+
+class ConfirmationCapability(Capability):
+    """Offers `confirmation.decide` and shows the waiting question in ACTIVE NOW.
+
+    The host answers the call itself, over the proposal store, so `invoke` is never reached:
+    the store, not this class, is what makes a proposal run at most once. Being a capability
+    lets the catalog pin the tool and `lookup` name its owner like any other tool.
+    """
+
+    name = CONFIRMATION
+    description = "Records the user's yes or no to a question MIST asked."
+
+    def __init__(self, proposals: _LiveProposals, clock: Clock) -> None:
+        self._proposals = proposals
+        self._clock = clock
+        self._spec = ToolSpec(
+            name=CONFIRM_TOOL,
+            description=(
+                "Record the user's yes or no to the question MIST is waiting on, which ACTIVE "
+                "NOW shows. Only when ACTIVE NOW shows a waiting question."
+            ),
+            args_model=ConfirmArgs,
+            risk="read",
+            default_policy="allow",
+            summarize=_summarize_answer,
+            pinned=True,
+        )
+
+    def tools(self) -> Sequence[ToolSpec]:
+        """Return `confirmation.decide`, pinned so the catalog always offers it."""
+        return (self._spec,)
+
+    async def start(self) -> None:
+        """Hold nothing to start; the proposal store belongs to the caller."""
+        return None
+
+    async def stop(self) -> None:
+        """Hold nothing to release."""
+        return None
+
+    def status(self) -> CapabilityStatus:
+        """Return `available` always: the host answers this tool itself."""
+        return CapabilityStatus(
+            name=CONFIRMATION, state="available", reason=None, checked_at=self._clock.now()
+        )
+
+    async def invoke(self, tool: str, args: BaseModel, ctx: InvocationContext) -> ToolOutcome:
+        """Refuse: the host answers the call over the proposal store, so it never lands here."""
+        raise CapabilityInvocationError(f"{CONFIRM_TOOL} is answered by the capability host")
+
+    def turn_context(self, session_id: str) -> tuple[str, ...]:
+        """Return the waiting question for ACTIVE NOW, or nothing while none is live."""
+        live = self._proposals.live(session_id)
+        if live is None:
+            return ()
+        return (f"MIST asked: {live.summary}. Waiting for the user's yes or no ({CONFIRM_TOOL}).",)
+
+
+def _summarize_answer(args: BaseModel) -> str:
+    approved = isinstance(args, ConfirmArgs) and args.approve
+    return "the user said yes" if approved else "the user said no"

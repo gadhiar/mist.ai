@@ -47,6 +47,7 @@ from backend.knowledge.regeneration.rebuild_journal import (
     NullRebuildJournal,
 )
 from tests.mocks.seeder import FakeStagingSeeder
+from tests.unit.knowledge.regeneration.test_rebuild_skill_fold import FakeSkillFold, SkillGraph
 
 STAGING_URI = "bolt://mist-neo4j-staging:7687"
 LIVE_URI = "bolt://mist-neo4j:7687"
@@ -189,6 +190,8 @@ def _regenerator(source: Any, journal: Any) -> tuple[LogRegenerator, RecordingCu
             temporal_resolver=TemporalResolver(),
             normalizer=EntityNormalizer(embedding_generator=None, executor=None),
             validator=ExtractionValidator(),
+            staging_skill_fold=FakeSkillFold(),
+            staging_executor=SkillGraph(),
         ),
         recorder,
     )

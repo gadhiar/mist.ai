@@ -1,4 +1,4 @@
-"""Tests for the deterministic replies, notices and actions block over call outcomes."""
+"""Tests for the deterministic replies over call outcomes."""
 
 from __future__ import annotations
 
@@ -15,9 +15,7 @@ from backend.capabilities.replies import (
     READ_TEMPLATES,
     SPOKEN_WORDS_MAX,
     NoAddress,
-    actions_block,
     is_brief_sentence,
-    notices_for,
     ok_summary,
     render_read,
     reply_for,
@@ -129,16 +127,13 @@ class TestReplyFor:
     async def test_joined_summary_matches_the_proposal_summary(self):
         store = ProposalStore(FakeClock(), 60.0, lambda proposal: None)
         calls = [
-            ProposedCall(r.capability, r.tool, EmptyArgs(), r.args_summary, r.risk)
-            for r in (PENDING, PLAY_JAZZ)
+            ProposedCall(r.capability, r.tool, EmptyArgs(), r.args_summary, r.risk, index)
+            for index, r in enumerate((PENDING, PLAY_JAZZ), start=1)
         ]
-        proposal = store.put("session-1", calls)
+        proposal = store.put("session-1", "turn-1", calls)
         store.pop("session-1", proposal.proposal_id)
 
         assert reply_for([PENDING, PLAY_JAZZ]) == f"Should I {proposal.summary}? Say yes or no."
-        assert notices_for([PENDING, PLAY_JAZZ]) == (
-            f"(Waiting for your yes or no: {proposal.summary}.)",
-        )
 
     def test_mixed_outcomes_in_order_with_the_question_last(self):
         assert reply_for([PENDING, CLOCK, ERROR, PLAY_JAZZ]) == (
@@ -156,88 +151,6 @@ class TestReplyFor:
 
     def test_byte_identical_for_the_same_records(self):
         assert reply_for(ALL) == reply_for(fresh_copies(ALL))
-
-
-class TestNoticesFor:
-    def test_ok_gives_no_notice(self):
-        assert notices_for([OK]) == ()
-
-    def test_pending(self):
-        assert notices_for([PENDING]) == (
-            "(Waiting for your yes or no: turn off the bedroom lights.)",
-        )
-
-    def test_unavailable(self):
-        assert notices_for([UNAVAILABLE]) == ("(Lights is unavailable: unreachable.)",)
-
-    def test_error(self):
-        assert notices_for([ERROR]) == ("(That didn't work: timed out after 8 s.)",)
-
-    def test_invalid_args(self):
-        assert notices_for([INVALID]) == (
-            "(I don't know a light called garage. I know bedroom, kitchen.)",
-        )
-
-    def test_denied_gives_no_notice(self):
-        assert notices_for([DENIED]) == ()
-
-    def test_bundle_waits_once_with_the_joined_summary(self):
-        assert notices_for([PENDING, OK, PLAY_JAZZ]) == (
-            "(Waiting for your yes or no: turn off the bedroom lights, then play jazz.)",
-        )
-
-    def test_order_follows_the_records_with_the_wait_last(self):
-        assert notices_for([PENDING, ERROR, UNAVAILABLE]) == (
-            "(That didn't work: timed out after 8 s.)",
-            "(Lights is unavailable: unreachable.)",
-            "(Waiting for your yes or no: turn off the bedroom lights.)",
-        )
-
-    def test_byte_identical_for_the_same_records(self):
-        assert notices_for(ALL) == notices_for(fresh_copies(ALL))
-
-
-class TestActionsBlock:
-    @pytest.mark.parametrize(
-        ("rec", "words"),
-        [
-            (OK, "done"),
-            (PENDING, "waiting for the user's yes or no; not done"),
-            (UNAVAILABLE, "failed: unreachable"),
-            (ERROR, "failed: timed out after 8 s"),
-            (INVALID, "failed: I don't know a light called garage. I know bedroom, kitchen"),
-            (DENIED, "failed: turned off by policy"),
-        ],
-        ids=["ok", "pending", "unavailable", "error", "invalid_args", "denied"],
-    )
-    def test_one_line_per_status(self, rec, words):
-        block = actions_block([rec])
-
-        lines = block.splitlines()
-        assert len(lines) == 2
-        assert lines[1] == (
-            f"- lights.power (turn off the bedroom lights): {words}. {rec.outcome.to_llm_json()}"
-        )
-
-    def test_header_tells_the_model_what_counts_as_done(self):
-        header = actions_block([OK]).splitlines()[0]
-
-        assert "done" in header
-        assert header.endswith(":")
-
-    def test_lists_every_call_in_order(self):
-        block = actions_block([CLOCK, PENDING, PLAY_JAZZ])
-
-        lines = block.splitlines()[1:]
-        assert [line.split(" ")[1] for line in lines] == ["clock.now", "lights.power", "music.play"]
-        assert '"data":{"iso":"2026-01-08T19:42:00"}' in lines[0]
-        assert '"note":"not run' in lines[1]
-
-    def test_no_records_gives_an_empty_block(self):
-        assert actions_block([]) == ""
-
-    def test_byte_identical_for_the_same_records(self):
-        assert actions_block(ALL) == actions_block(fresh_copies(ALL))
 
 
 # -- Brief by voice (T25) --------------------------------------------------------------------

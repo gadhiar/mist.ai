@@ -337,7 +337,6 @@ class TestBuildConversationHandlerContextWindowWiring:
                 persona_text=None,
                 static_text="system",
                 retrieval_result=None,
-                live_advisory_text=None,
                 history=[],
                 tools=None,
                 max_output_tokens=max_output_tokens,

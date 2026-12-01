@@ -21,8 +21,7 @@ import pytest
 import pytest_asyncio
 
 from backend.chat.context_budget import PromptStats
-from backend.chat.conversation_handler import CapabilityOnlyTurn
-from backend.chat.stream_events import Complete, HandOff, StateHint, Token, WSEvent
+from backend.chat.stream_events import Complete, HandOff, StateHint, Token
 from backend.chat.turn_scope import CommitResult
 from backend.realtime import turn as turn_module
 from backend.realtime.budget import (
@@ -34,7 +33,6 @@ from backend.realtime.budget import (
     WakeConfig,
 )
 from backend.realtime.character import CharacterStage
-from backend.realtime.degraded import DirectResponder
 from backend.realtime.errors import SpeechEngineError
 from backend.realtime.ingress import UtteranceEnded
 from backend.realtime.playback import LanePurge, PlaybackLedger, PlaybackListener
@@ -1405,11 +1403,10 @@ async def test_a_reply_below_the_knee_logs_no_stage_line(caplog, config):
 
 
 # -- "Stop" while an alarm rings (D8, T52) -----------------------------------------------------------
+# The stop word cuts her speech as a keyword barge-in, with no arm delay; the utterance's end then
+# opens a normal turn with the whole utterance, where the model sees the ringing item.
 
-
-def handled(reply: str) -> CapabilityOnlyTurn:
-    """A capability-only result the host answered, shaped as `handle_capability_only` makes it."""
-    return CapabilityOnlyTurn(handled=True, events=(Token(reply), Complete(final_response=reply)))
+ALARM_OFF = "The alarm is off."
 
 
 async def ringing_reply(
@@ -1419,9 +1416,16 @@ async def ringing_reply(
     aec: str = "headset",
     into_ms: int = 300,
 ) -> tuple[Harness, str]:
-    """MIST speaks `reply` with v1's arm delay of 1000 ms, and has played `into_ms` of it."""
+    """MIST speaks `reply` with v1's arm delay of 1000 ms, and has played `into_ms` of it.
+
+    The next turn's script answers `ALARM_OFF`.
+    """
     h = make_harness(
-        [Token(reply), Pause()], barge_in=BargeInConfig(), alarm_ringing=alarm, aec=aec
+        [Token(reply), Pause()],
+        [Token(ALARM_OFF)],
+        barge_in=BargeInConfig(),
+        alarm_ringing=alarm,
+        aec=aec,
     )
     h.start_voice()
     await h.speak("hello")
@@ -1433,11 +1437,9 @@ async def ringing_reply(
     return h, turn_id
 
 
-async def test_stop_while_ringing_300_ms_into_her_speech_cuts_her_and_stops_the_alarm():
+async def test_stop_while_ringing_300_ms_into_her_speech_cuts_her_and_opens_a_turn():
     alarm = FakeAlarm()
     h, turn_id = await ringing_reply(alarm)
-    h.responder.capability_results.append(handled("The alarm is off."))
-    h.responder.on_capability = lambda _text: alarm.stop()
     other = h.ids()
 
     h.post(h.ingress.started(other), h.ingress.partial(other, "Stop", heard_at_ms=300))
@@ -1452,24 +1454,25 @@ async def test_stop_while_ringing_300_ms_into_her_speech_cuts_her_and_stops_the_
         other,
     )
     assert [c.outcome for c in h.responder.commits] == ["interrupted"]
-    assert h.responder.capability_calls == []  # the whole utterance goes, at its end
+    assert len(h.responder.requests) == 1  # the whole utterance goes, at its end
 
     h.post(h.ingress.ended(other, "Stop."))
     await h.settle()
 
-    assert h.responder.capability_calls == [("Stop.", "session-1")]
-    assert alarm.ringing is False
-    assert len(h.responder.requests) == 1  # the model opened no turn for it
+    first, second = h.responder.requests
+    assert (second.user_text, second.origin, second.held) == ("Stop.", "voice", False)
+    assert second.interruption_note == "mid_reply"
     answer = h.outbound.of("stream_start")[-1]
     assert answer.turn_id != turn_id
     assert (answer.channel, answer.origin) == ("tts", "voice")
-    assert h.outbound.tokens(answer.turn_id) == ["The alarm is off."]
+    assert h.outbound.tokens(answer.turn_id) == [ALARM_OFF]
     (transcription,) = h.outbound.of("transcription")[-1:]
     assert (transcription.text, transcription.utterance_id) == ("Stop.", other)
+    assert h.outbound.of("voice_decision:dropped") == []
 
     await finish_voice_turn(h, answer.turn_id)
-    # The capability path committed its own turn: the controller commits nothing more.
-    assert [c.outcome for c in h.responder.commits] == ["interrupted"]
+    # A normal turn: the controller commits it as it commits any other.
+    assert [c.outcome for c in h.responder.commits] == ["interrupted", "completed"]
     last = metrics(h)[-1]
     assert (last.turn_id, last.origin, last.channel, last.outcome) == (
         answer.turn_id,
@@ -1480,7 +1483,8 @@ async def test_stop_while_ringing_300_ms_into_her_speech_cuts_her_and_stops_the_
     assert h.outbound.violations == []
 
 
-async def test_stop_the_alarm_while_ringing_reaches_capability_only_whole_and_opens_no_turn():
+async def test_stop_the_alarm_while_ringing_opens_a_turn_with_the_whole_utterance():
+    """Not the text after the keyword, as an ordinary keyword interrupt would start from."""
     alarm = FakeAlarm()
     h, turn_id = await ringing_reply(alarm)
     other = h.ids()
@@ -1490,54 +1494,14 @@ async def test_stop_the_alarm_while_ringing_reaches_capability_only_whole_and_op
     await h.settle()
 
     assert h.outbound.of("voice_decision:barge_in")[0].turn_id == turn_id
-    assert h.responder.capability_calls == [("Stop the alarm.", "session-1")]
-    # Nothing went on as a next turn, and a None result does nothing more.
-    assert len(h.responder.requests) == 1
-    assert h.outbound.turn_ids() == [turn_id]
-    (dropped,) = h.outbound.of("voice_decision:dropped")
-    assert (dropped.reason, dropped.detail.text) == ("keyword", "Stop the alarm.")
-    assert h.controller.phase == "idle"
+    assert [r.user_text for r in h.responder.requests] == ["hello", "Stop the alarm."]
+    (_, answer) = h.outbound.turn_ids()
+    assert h.outbound.tokens(answer) == [ALARM_OFF]
+    assert h.outbound.of("voice_decision:dropped") == []
+    assert alarm.ringing is True  # the controller stops nothing itself; the model's call does
 
 
-async def test_an_unhandled_stop_sends_the_drained_payloads_and_opens_no_turn():
-    alarm = FakeAlarm()
-    h, turn_id = await ringing_reply(alarm)
-    resolved = {"type": "action_resolved", "action_id": "a-1", "status": "superseded"}
-    h.responder.capability_results.append(
-        CapabilityOnlyTurn(handled=False, events=(WSEvent(resolved),))
-    )
-    other = h.ids()
-
-    h.post(h.ingress.started(other), h.ingress.partial(other, "stop", heard_at_ms=300))
-    h.post(h.ingress.ended(other, "stop"))
-    await h.settle()
-
-    assert h.outbound.turn_ids() == [turn_id]
-    assert h.outbound.of("action_resolved") == [resolved]
-    assert h.outbound.of("voice_decision:dropped")[0].reason == "keyword"
-
-
-async def test_a_failed_capability_call_is_logged_and_closes_as_dropped_keyword(caplog):
-    alarm = FakeAlarm()
-    h, turn_id = await ringing_reply(alarm)
-
-    def fail(_text: str) -> None:
-        raise RuntimeError("host down")
-
-    h.responder.on_capability = fail
-    other = h.ids()
-
-    with caplog.at_level(logging.ERROR, logger=TURN_LOGGER):
-        h.post(h.ingress.started(other), h.ingress.partial(other, "stop", heard_at_ms=300))
-        h.post(h.ingress.ended(other, "stop"))
-        await h.settle()
-
-    assert "capability-only path failed with RuntimeError" in caplog.text
-    assert h.outbound.turn_ids() == [turn_id]
-    assert h.outbound.of("voice_decision:dropped")[0].reason == "keyword"
-
-
-async def test_stop_with_no_alarm_ringing_keeps_v1_and_never_reaches_capability_only():
+async def test_stop_with_no_alarm_ringing_keeps_v1_and_starts_no_turn():
     alarm = FakeAlarm(ringing=False)
     h, turn_id = await ringing_reply(alarm)
     early = h.ids()
@@ -1557,13 +1521,12 @@ async def test_stop_with_no_alarm_ringing_keeps_v1_and_never_reaches_capability_
     assert (barge.turn_id, barge.detail.keyword) == (turn_id, "stop")
     (dropped,) = h.outbound.of("voice_decision:dropped")
     assert dropped.reason == "keyword"
-    assert h.responder.capability_calls == []
     assert len(h.responder.requests) == 1
 
 
 @pytest.mark.parametrize("ringing", [True, False])
 @pytest.mark.parametrize("word", ["cancel", "never mind"])
-async def test_cancel_and_never_mind_never_reach_capability_only(word, ringing):
+async def test_cancel_and_never_mind_start_no_turn_whether_or_not_an_alarm_rings(word, ringing):
     alarm = FakeAlarm(ringing=ringing)
     h = make_harness([Token("One two three. "), Pause()], alarm_ringing=alarm)
     h.start_voice()
@@ -1577,7 +1540,7 @@ async def test_cancel_and_never_mind_never_reach_capability_only(word, ringing):
     (barge,) = h.outbound.of("voice_decision:barge_in")
     assert (barge.turn_id, barge.detail.keyword) == (turn_id, word)
     assert h.outbound.of("voice_decision:dropped")[0].reason == "keyword"
-    assert h.responder.capability_calls == []
+    assert len(h.responder.requests) == 1
     assert alarm.ringing is ringing
 
 
@@ -1593,7 +1556,7 @@ async def test_stop_heard_in_her_own_speech_within_the_echo_guard_cuts_nothing()
 
     assert h.outbound.of("voice_decision:barge_in") == []
     assert h.responder.commits == []
-    assert h.responder.capability_calls == []
+    assert len(h.responder.requests) == 1
     assert h.controller.phase == "speaking"
     assert alarm.ringing is True
 
@@ -1614,35 +1577,29 @@ async def test_stop_while_ringing_and_thinking_cuts_at_once():
 
     h.post(h.ingress.ended(other, "stop the alarm"))
     await h.settle()
-    assert h.responder.capability_calls == [("stop the alarm", "session-1")]
-    assert len(h.responder.requests) == 1
+    assert [r.user_text for r in h.responder.requests] == ["hello", "stop the alarm"]
 
 
-async def test_stop_ending_a_held_turn_while_ringing_goes_to_capability_only():
+async def test_stop_ending_a_held_turn_while_ringing_opens_a_turn_with_the_whole_utterance():
     alarm = FakeAlarm()
-    h = make_harness(alarm_ringing=alarm)
-    h.responder.capability_results.append(handled("The alarm is off."))
+    h = make_harness([Pause()], [Token(ALARM_OFF)], alarm_ringing=alarm)
     h.start_voice()
     uid = h.ids()
     h.post(h.ingress.started(uid), h.ingress.candidate(uid, "stop"))
     await h.settle()
     assert h.controller.phase == "held"
 
-    h.post(h.ingress.ended(uid, "stop"))
+    h.post(h.ingress.ended(uid, "Stop."))
     await h.settle()
 
-    assert h.responder.capability_calls == [("stop", "session-1")]
-    # The held turn was cancelled without trace; only the capability's answer reached the client.
-    assert len(h.responder.requests) == 1 and h.responder.commits == []
+    # The held turn was cancelled without trace; the new turn answers the whole utterance.
+    held, opened = h.responder.requests
+    assert (held.user_text, held.held) == ("stop", True)
+    assert (opened.user_text, opened.held) == ("Stop.", False)
+    assert h.responder.commits == []
     (start,) = h.outbound.of("stream_start")
-    assert h.outbound.tokens(start.turn_id) == ["The alarm is off."]
+    assert h.outbound.tokens(start.turn_id) == [ALARM_OFF]
     assert h.outbound.of("voice_decision:dropped") == []
-
-
-async def test_the_direct_responder_has_no_capability_host():
-    responder = DirectResponder(llm_provider=None)  # type: ignore[arg-type]
-
-    assert await responder.handle_capability_only("stop", "session-1") is None
 
 
 # -- The played text the echo guard reads (lead ruling, 17 Nov) ----------------------------------------

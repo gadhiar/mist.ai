@@ -11,6 +11,11 @@ Stage 2 runs the list pass: `structure_splitter` cuts a structured utterance
 into units that keep their parent context, and each batch of units is one
 Stage 2 call. An utterance without structure is one batch, sent exactly as
 before the list pass existed.
+
+A command turn's capability actions (`ExtractRequest.actions`) end the Stage 2
+context of every batch, framed by `TURN_ACTIONS_BLOCK` as what MIST did rather
+than what the user said. Stages 1.5 and 9 never see them, and a turn with no
+actions is sent exactly as before they existed.
 """
 
 from __future__ import annotations
@@ -68,7 +73,12 @@ from backend.knowledge.extraction.ontology_extractor import (
     render_extraction_messages,
 )
 from backend.knowledge.extraction.preprocessor import PreProcessedInput, PreProcessor
-from backend.knowledge.extraction.prompts import EXTRACTION_SYSTEM_PROMPT, EXTRACTION_USER_TEMPLATE
+from backend.knowledge.extraction.prompts import (
+    EXTRACTION_SYSTEM_PROMPT,
+    EXTRACTION_USER_TEMPLATE,
+    TURN_ACTIONS_BLOCK,
+    render_turn_actions,
+)
 from backend.knowledge.extraction.scope_classifier import (
     SCOPE_CLASSIFIER_SYSTEM_PROMPT,
     SCOPE_USER_TEMPLATE,
@@ -370,7 +380,11 @@ class _Stage2Run:
 
 
 def _batch_input(
-    pre_processed: PreProcessedInput, units: Sequence[InputUnit], start: int, size: int
+    pre_processed: PreProcessedInput,
+    units: Sequence[InputUnit],
+    start: int,
+    size: int,
+    turn_actions: str,
 ) -> PreProcessedInput:
     """The turn's pre-processed input, narrowed to the batch `units[start:start + size]`.
 
@@ -379,6 +393,11 @@ def _batch_input(
     history as `[user]:` lines, the form the PreProcessor gives a user line,
     so an item can refer back to one in an earlier batch. The first batch adds
     none, so a turn without structure renders exactly as it did before.
+
+    `turn_actions`, the rendered `render_turn_actions` block, ends the context
+    of every batch, so each Stage 2 call reads the user's words beside what
+    MIST did. With no prior context it stands in for `NO_PRIOR_CONTEXT`; ""
+    adds nothing, so a turn with no actions renders exactly as before.
     """
     text = render_batch(units[start : start + size])
     earlier = units[max(0, start - LIST_CONTEXT_MAX_UNITS) : start]
@@ -389,6 +408,7 @@ def _batch_input(
         conversation_context=[
             *pre_processed.conversation_context,
             *(f"[user]: {render_unit(unit)}" for unit in earlier),
+            *([turn_actions] if turn_actions else []),
         ],
     )
 
@@ -404,8 +424,9 @@ def _compute_prompt_sha256(adapter: ModelFamilyAdapter) -> str:
     Covered: the raw, unformatted templates of all three stages (the scope
     system prompt and user template, the extraction system prompt and user
     template, the derivation system prompt and user template), the Stage 2
-    empty-context placeholder, the Stage 2 repair instruction sent on a
-    retry, the three constrained-decoding output schemas (serialised with
+    empty-context placeholder, the Stage 2 turn-actions block (its framing
+    text: the actions themselves are per-job input), the Stage 2 repair
+    instruction sent on a retry, the three constrained-decoding output schemas (serialised with
     sorted keys; hashed whether or not the active mode sends them, which
     only makes the stamp stricter), and the adapter's own name/version.
 
@@ -429,6 +450,7 @@ def _compute_prompt_sha256(adapter: ModelFamilyAdapter) -> str:
             EXTRACTION_SYSTEM_PROMPT,
             EXTRACTION_USER_TEMPLATE,
             NO_PRIOR_CONTEXT,
+            TURN_ACTIONS_BLOCK,
             INTERNAL_DERIVATION_SYSTEM_PROMPT,
             INTERNAL_DERIVATION_USER_TEMPLATE,
             _REPAIR_INSTRUCTION,
@@ -610,7 +632,7 @@ class ExtractionEngine:
         )
 
         scope_out, scope_ms = await self._run_scope(pre_processed, warnings)
-        stage2 = await self._run_extraction(pre_processed)
+        stage2 = await self._run_extraction(pre_processed, render_turn_actions(req.actions))
         payload, merge_warnings = merge_payloads(stage2.payloads)
         warnings.extend(merge_warnings)
         derivation_out, derive_ms = await self._run_derivation(req, warnings)
@@ -739,11 +761,14 @@ class ExtractionEngine:
             warnings.append("scope_classification_failed")
         return ScopeOut(label=label, confidence=confidence), elapsed
 
-    async def _run_extraction(self, pre_processed: PreProcessedInput) -> _Stage2Run:
+    async def _run_extraction(
+        self, pre_processed: PreProcessedInput, turn_actions: str
+    ) -> _Stage2Run:
         """Stage 2: one call sequence per batch of at most `LIST_BATCH_MAX_UNITS` units.
 
         Batches run in order, one at a time, and any batch failing fails the
-        turn: there are no partial results.
+        turn: there are no partial results. `turn_actions`, the turn's rendered
+        actions block or "", ends the context of every batch (`_batch_input`).
 
         Raises:
             ExtractionTimeoutError: An attempt exceeded the LLM timeout.
@@ -754,7 +779,7 @@ class ExtractionEngine:
         run = _Stage2Run()
         start = 0
         for batch in batch_units(units, LIST_BATCH_MAX_UNITS):
-            await self._extract_units(pre_processed, units, start, len(batch), run)
+            await self._extract_units(pre_processed, units, start, len(batch), turn_actions, run)
             start += len(batch)
         return run
 
@@ -764,6 +789,7 @@ class ExtractionEngine:
         units: Sequence[InputUnit],
         start: int,
         size: int,
+        turn_actions: str,
         run: _Stage2Run,
     ) -> None:
         """Extract `units[start:start + size]`, halving the batch while its output is cut short.
@@ -778,7 +804,7 @@ class ExtractionEngine:
                 a call failed or stayed unparsable.
             ExtractionTimeoutError: An attempt exceeded the LLM timeout.
         """
-        batch_input = _batch_input(pre_processed, units, start, size)
+        batch_input = _batch_input(pre_processed, units, start, size, turn_actions)
         try:
             payload = await self._extract_batch(batch_input, run)
         except _OutputTruncatedError as exc:
@@ -794,8 +820,10 @@ class ExtractionEngine:
                 half,
                 size - half,
             )
-            await self._extract_units(pre_processed, units, start, half, run)
-            await self._extract_units(pre_processed, units, start + half, size - half, run)
+            await self._extract_units(pre_processed, units, start, half, turn_actions, run)
+            await self._extract_units(
+                pre_processed, units, start + half, size - half, turn_actions, run
+            )
             return
         run.payloads.append(payload)
 

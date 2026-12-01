@@ -366,6 +366,22 @@ def promote_cutover(store: BacklogStore, *, graph_swapped: bool, now_iso: str) -
 # backend/knowledge/curation/skill_derivation.py`) still lacks `seed_version`,
 # and the probe counts it.
 #
+# The capability skill fold (`CapabilitySkillFold.run`) writes `:__SelfModel__`
+# `mist-skill-*` nodes and stamped HAS_CAPABILITY edges from `mist-identity`,
+# from two places: the `capability_skills` curation job on live
+# (`grep -n 'name="capability_skills"' backend/factories.py`) and every rebuild
+# on staging, after its replay, so a promoted graph carries them
+# (`grep -n '_skill_fold.run(' backend/knowledge/regeneration/log_regenerator.py`).
+# Each node it writes holds `ontology_version` and no `seed_version`, because
+# `SET e = s.properties` replaces every property, and each edge carries
+# `ontology_version`:
+#     grep -nE 'SET e = s.properties|r\.ontology_version = ' \
+#         backend/knowledge/curation/capability_skills.py
+# So the probe sees every element it creates. It SETs no seeded element: it
+# matches only `mist-skill-*` ids, which the seed holds none of
+# (tests/unit/knowledge/regeneration/test_rebuild_skill_fold.py), and reads
+# `mist-identity` only as the edges' source.
+#
 # What the probe CANNOT see: an unstamped SET on an existing SEEDED element.
 #   - nodes: `InternalKnowledgeDeriver._apply_operation` (Stage 9, and the
 #     curation scheduler's `SelfReflectionJob` through `derive`): the UPDATE
@@ -1092,7 +1108,8 @@ def build_rebuild_deps_from_env(
       changed since `begin`;
     - the replay source is this admin's own event store and cache
       (`store.event_store`, `store.cache`); the regenerator writes no row to
-      either (`NullRebuildJournal`).
+      either (`NullRebuildJournal`), and the capability skill fold reads its
+      actions from the same event store.
 
     `assert_rebuild_target_not_live` runs before any connection is opened.
 
@@ -1107,6 +1124,7 @@ def build_rebuild_deps_from_env(
     from backend.factories import build_curation_pipeline
     from backend.knowledge.canonical_serialize import canonical_graph_form
     from backend.knowledge.config import Neo4jConfig, get_config
+    from backend.knowledge.curation.capability_skills import CapabilitySkillFold
     from backend.knowledge.embeddings.embedding_generator import EmbeddingGenerator
     from backend.knowledge.eval_isolation import assert_rebuild_target_not_live
     from backend.knowledge.extraction.confidence import ConfidenceScorer
@@ -1159,8 +1177,9 @@ def build_rebuild_deps_from_env(
         GraphStore(
             connection=staging_conn, embedding_generator=embedding_provider
         ).initialize_schema()
+        staging_executor = GraphExecutor(staging_conn)
         pipeline = build_curation_pipeline(
-            candidate_config, GraphExecutor(staging_conn), embedding_provider=embedding_provider
+            candidate_config, staging_executor, embedding_provider=embedding_provider
         )
         return LogRegenerator(
             event_store=store.event_store,
@@ -1180,6 +1199,14 @@ def build_rebuild_deps_from_env(
                 embedding_generator=embedding_provider,
                 expected_dimension=config.embedding.dimension,
             ),
+            # The live `capability_skills` job folds this same event store, so
+            # the rebuild folds it too and the promoted graph keeps MIST's
+            # skills; read under the candidate's ontology version, as the
+            # replay selects its turns.
+            staging_skill_fold=CapabilitySkillFold(
+                store.event_store, ontology_version=cutover.ontology_version
+            ),
+            staging_executor=staging_executor,
         )
 
     def close() -> None:

@@ -77,6 +77,7 @@ from backend.extraction_backlog.store import BacklogStore, Epoch  # noqa: E402
 from backend.extraction_contract.models import ExtractResponse  # noqa: E402
 from backend.interfaces import GraphConnection  # noqa: E402
 from backend.knowledge.config import KnowledgeConfig, Neo4jConfig  # noqa: E402
+from backend.knowledge.curation.capability_skills import CapabilitySkillFold  # noqa: E402
 from backend.knowledge.curation.graph_writer import SourceMetadata  # noqa: E402
 from backend.knowledge.curation.pipeline import CurationResult  # noqa: E402
 from backend.knowledge.eval_isolation import (  # noqa: E402
@@ -216,6 +217,10 @@ class GraphWiring(Protocol):
         """The rebuild's seeder and the node floor its apply must clear."""
         ...
 
+    def staging_executor(self, connection: GraphConnection) -> Any:
+        """The async executor the rebuild's capability skill fold writes through."""
+        ...
+
     def retriever(self, connection: GraphConnection) -> Retriever:
         """The retriever the queries run through."""
         ...
@@ -286,6 +291,12 @@ class Neo4jEvalWiring:
         return build_curation_pipeline(
             self.config, GraphExecutor(connection), embedding_provider=self._embeddings()
         )
+
+    def staging_executor(self, connection: GraphConnection) -> Any:
+        """An executor on `connection`, the graph the rebuild writes."""
+        from backend.knowledge.storage.graph_executor import GraphExecutor
+
+        return GraphExecutor(connection)
 
     def seed_step(self, connection: GraphConnection) -> tuple[Any, int]:
         """The seeder for the configured seed corpus, and the node floor it must clear.
@@ -787,6 +798,15 @@ def build(
             staging_curation_pipeline=recorder,
             journal=EventStoreRebuildJournal(materialized.event_store),
             staging_seeder=seeder,
+            # A rebuild writes MIST's skills as live does, from the store it
+            # replays. The dev turns are `test`-origin sessions and the fold
+            # reads `real` ones only, so it writes none here; it still needs the
+            # seeded `mist-identity`, as every rebuild does.
+            staging_skill_fold=CapabilitySkillFold(
+                materialized.event_store,
+                ontology_version=materialized.epoch["ontology_version"],
+            ),
+            staging_executor=wiring.staging_executor(connection),
             **_stage_components(wiring.config),
         )
         report = asyncio.run(

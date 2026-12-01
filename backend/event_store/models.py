@@ -22,11 +22,11 @@ TurnModality = Literal["voice", "text"]
 TURN_OUTCOMES: frozenset[str] = frozenset({"completed", "interrupted", "superseded", "error"})
 TURN_MODALITIES: frozenset[str] = frozenset({"voice", "text"})
 
-# Who answered a turn. "capability": a capability's template was the whole
-# reply and no model pass ran, so the text is a command and a template, not
-# knowledge. "model": everything else, the error backstop included. The memory
-# writers read this through one predicate,
-# `backend.extraction_backlog.eligibility.policy_skip_reason`.
+# Who answered a turn. "capability": every tool call of the turn was a
+# capability call; the session note leaves it out. Such a turn made at least
+# one call. "model":
+# everything else, the error backstop included. The memory writers read this
+# through one predicate, `backend.extraction_backlog.eligibility.policy_skip_reason`.
 AnsweredBy = Literal["model", "capability"]
 ANSWERED_BY_VALUES: frozenset[str] = frozenset({"model", "capability"})
 
@@ -111,7 +111,15 @@ class ConversationTurnEvent:
     # RAG context (what retrieval injected)
     retrieval_context: dict[str, Any] | None = None
 
-    # Tool usage
+    # Tool usage: one entry per call, in call order:
+    #   {"name": str, "args": dict, "kind": "knowledge" | "capability",
+    #    "actions": [{"tool": str, "capability": str, "status": str, "args": str}],
+    #    "effect_unknown": true}
+    # `actions` is on capability entries only: one per record the call produced, `args`
+    # being the record's redacted `args_summary`. `use_tool` records its inner tool,
+    # `confirmation.decide` what its yes ran (a no, nothing), `find_tools` nothing, and a
+    # call past the round limit nothing. `effect_unknown` is on an entry still running at
+    # commit, which carries no `actions`.
     tool_calls: list[dict[str, Any]] | None = None
 
     # Audio reference
@@ -278,3 +286,33 @@ class ConversationTurnEvent:
             turn_modality=row.get("turn_modality"),
             answered_by=row.get("answered_by"),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class CapabilityAction:
+    """One capability action a turn recorded, as MIST's skill fold reads it.
+
+    Read from a turn's `tool_calls` (`EventStore.list_capability_actions`): one
+    per record in a capability entry's `actions`. The row already names the
+    inner tool for `use_tool` and what a yes to `confirmation.decide` ran, so
+    `tool` is the tool that acted, never the meta-tool. The turn's position
+    (`timestamp`, `session_id`, `turn_index`) travels with it because the fold
+    dates each skill by its turns, never by the wall clock.
+
+    Attributes:
+        timestamp: The turn's stored timestamp, UTC ISO-8601.
+        session_id: The turn's session.
+        turn_index: The turn's index in its session.
+        tool: The tool that ran, e.g. "alarms.set".
+        capability: The name of the capability that owns `tool`.
+        status: The `OutcomeStatus` value the action recorded. A call past the
+            turn's tool round limit records no action (`_record_not_run` gives
+            its entry `actions: []`), so its "not_run" is never a status here.
+    """
+
+    timestamp: str
+    session_id: str
+    turn_index: int
+    tool: str
+    capability: str
+    status: str

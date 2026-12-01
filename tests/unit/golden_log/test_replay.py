@@ -49,6 +49,7 @@ from backend.knowledge.regeneration.rebuild_journal import EventStoreRebuildJour
 from scripts.golden_log.generate import build_golden_turns, materialize_isolated
 from scripts.golden_log.native_shape import native_predicate, native_properties
 from tests.mocks.seeder import FakeStagingSeeder
+from tests.unit.knowledge.regeneration.test_rebuild_skill_fold import FakeSkillFold, SkillGraph
 
 EXPECTED_TURN_COUNT = 87
 # The REAL staging endpoint, not a per-file synthetic name. Connections here are
@@ -159,6 +160,8 @@ async def replay_golden_log(root, turns=None) -> tuple[Any, RecordingCurationPip
         journal=EventStoreRebuildJournal(materialized.event_store),
         staging_curation_pipeline=recorder,
         staging_seeder=FakeStagingSeeder(),
+        staging_skill_fold=FakeSkillFold(),
+        staging_executor=SkillGraph(),
         **_stage_components(),
     )
     report = await regenerator.rebuild(
@@ -202,6 +205,8 @@ class TestTheOriginGuardIsLoadBearing:
             journal=EventStoreRebuildJournal(materialized.event_store),
             staging_curation_pipeline=recorder,
             staging_seeder=FakeStagingSeeder(),
+            staging_skill_fold=FakeSkillFold(),
+            staging_executor=SkillGraph(),
             **_stage_components(),
         )
 
@@ -280,6 +285,8 @@ class TestCacheCoverage:
             journal=EventStoreRebuildJournal(materialized.event_store),
             staging_curation_pipeline=RecordingCurationPipeline(),
             staging_seeder=FakeStagingSeeder(),
+            staging_skill_fold=FakeSkillFold(),
+            staging_executor=SkillGraph(),
             **_stage_components(),
         )
 
@@ -310,6 +317,8 @@ class TestCacheCoverage:
             journal=EventStoreRebuildJournal(materialized.event_store),
             staging_curation_pipeline=RecordingCurationPipeline(),
             staging_seeder=FakeStagingSeeder(),
+            staging_skill_fold=FakeSkillFold(),
+            staging_executor=SkillGraph(),
             **_stage_components(),
         )
 
@@ -345,6 +354,8 @@ class TestCacheCoverage:
             journal=EventStoreRebuildJournal(materialized.event_store),
             staging_curation_pipeline=RecordingCurationPipeline(),
             staging_seeder=FakeStagingSeeder(),
+            staging_skill_fold=FakeSkillFold(),
+            staging_executor=SkillGraph(),
             **_stage_components(),
         )
 

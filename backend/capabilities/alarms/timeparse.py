@@ -34,24 +34,16 @@ _REPEAT_DAYS: dict[str, frozenset[int]] = {
 _CUSTOM: RepeatKind = "custom"
 _WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
-_PRESET_PHRASES: dict[str, RepeatKind] = {
-    "every day": "daily",
-    "every weekday": "weekdays",
-    "weekdays": "weekdays",
-    "on weekends": "weekends",
-}
-_DAY = "(?:" + "|".join(_WEEKDAYS) + ")"
-# "every <weekday>[ <weekday>]... [and <weekday>]": the commas of "every monday, tuesday and
-# friday" are spaces by the time the text arrives, so the list is space-separated.
-_WEEKDAY_LIST = re.compile(rf"every ({_DAY}(?: {_DAY})*)(?: and ({_DAY}))?")
-
 _RELATIVE = re.compile(r"in (\d{1,4}|an?) (minutes?|hours?)")
-# Minutes follow a colon or a space: T3's normaliser turns "seven thirty pm" into "7 30 pm".
+# Minutes follow a colon or a space, so "7 30 pm" reads as 7:30 pm.
 _MERIDIEM = re.compile(r"(\d{1,2})(?:[: ](\d{2}))? ?(am|pm)")
 _CLOCK = re.compile(r"(\d{1,2})[: ](\d{2})")
 _BARE_HOUR = re.compile(r"\d{1,2}")
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _NAMED_TIMES = {"noon": (12, 0), "midnight": (0, 0)}
+# "o'clock" with any of the apostrophes speech-to-text writes, or with none; it may follow
+# the digits directly ("7o'clock"), but not a letter, so no word ending in "o" loses its tail.
+_OCLOCK = re.compile("(?<![a-z])o['‘’ʼ]?clock\\b")
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,7 +152,8 @@ def parse_alarm_time(time_text: str, day: str | None, now: datetime, tz: tzinfo)
     Days: "today", "tomorrow", a weekday name (its next date, today included while the time is
     still ahead) and an ISO date. With no day, a time that has already passed today rolls to
     tomorrow; with a day, a time already passed on it is an error. Case and surrounding space are
-    ignored, and "a.m." and "p.m." read as "am" and "pm".
+    ignored, "a.m." and "p.m." read as "am" and "pm", and "o'clock" is dropped, so "7 o'clock"
+    is the bare hour 7.
 
     Args:
         time_text: The time as the user said it.
@@ -178,8 +171,8 @@ def parse_alarm_time(time_text: str, day: str | None, now: datetime, tz: tzinfo)
     """
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("parse_alarm_time needs an aware now")
-    text = _normalise(time_text)
-    day_text = _normalise(day or "")
+    text = normalise_time_text(time_text)
+    day_text = normalise_time_text(day or "")
 
     relative = _RELATIVE.fullmatch(text)
     if relative is not None:
@@ -222,45 +215,20 @@ def next_occurrence(rule: RepeatRule, after: datetime, tz: tzinfo) -> datetime:
     raise AssertionError(f"no occurrence of {rule} within 8 days of {after.isoformat()}")
 
 
-def parse_repeat(text: str, *, hour: int, minute: int) -> RepeatRule | None:
-    """Read a spoken repeat phrase as the rule it names, or None when it names none.
-
-    The phrases: "every day", "every weekday", "weekdays" and "on weekends" are the presets;
-    "every <weekday>[ <weekday>]... [and <weekday>]" ("every monday and thursday", "every
-    monday wednesday and friday") is `custom` with the days named. The whole of `text` must be the
-    phrase, so "every day at 7am" is None: a caller such as a fast-path grammar splits the time
-    from the repeat before calling. `text` is expected in `normalize_utterance` form; case,
-    commas and extra space are tolerated as well.
-
-    The phrase holds no time, so the caller passes the time it read separately as `hour` and
-    `minute`. Both are required, with no default: a caller that forgot the time would otherwise
-    arm a midnight alarm, where a missing argument fails at the call.
-
-    Raises:
-        ValueError: `hour` or `minute` is out of range, as in `RepeatRule`.
-    """
-    phrase = _normalise(text.replace(",", " "))
-    preset = _PRESET_PHRASES.get(phrase)
-    if preset is not None:
-        return RepeatRule(kind=preset, hour=hour, minute=minute)
-    match = _WEEKDAY_LIST.fullmatch(phrase)
-    if match is None:
-        return None
-    names = match.group(1).split()
-    if match.group(2) is not None:
-        names.append(match.group(2))
-    days = frozenset(_WEEKDAYS.index(name) for name in names)
-    return RepeatRule(kind=_CUSTOM, hour=hour, minute=minute, days=days)
-
-
 def _is_int_in(value: object, limit: int) -> bool:
     """Whether `value` is an integer from 0 to `limit`; `bool`, an `int` subclass, is not."""
     return not isinstance(value, bool) and isinstance(value, int) and 0 <= value <= limit
 
 
-def _normalise(text: str) -> str:
+def normalise_time_text(text: str) -> str:
+    """Return `text` as the parser reads it: lowercased, spacing collapsed, without "o'clock".
+
+    "O'clock" adds nothing to the hour it follows, so "7 o'clock" reads as the bare hour 7 and
+    "7 o'clock pm" as "7 pm". A caller that tests the shape of a time, such as a cancel by a bare
+    hour, normalises it the same way.
+    """
     lowered = text.lower().replace("a.m.", "am").replace("p.m.", "pm")
-    return " ".join(lowered.split())
+    return " ".join(_OCLOCK.sub(" ", lowered).split())
 
 
 def _relative(time_text: str, match: re.Match[str], day_text: str, now: datetime) -> datetime:

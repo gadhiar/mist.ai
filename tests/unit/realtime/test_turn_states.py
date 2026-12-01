@@ -36,8 +36,7 @@ from dataclasses import dataclass
 import pytest
 import pytest_asyncio
 
-from backend.chat.conversation_handler import CapabilityOnlyTurn
-from backend.chat.stream_events import Complete, HandOff, Token
+from backend.chat.stream_events import HandOff, Token
 from backend.realtime.budget import BargeInConfig, WakeConfig
 from backend.realtime.protocol import VoiceDecisionWakeLost, WakeLostDetail
 from backend.realtime.scene import Immediate
@@ -2619,35 +2618,6 @@ async def test_a_supersede_after_a_dispatched_tool_says_so():
     pause.release()
 
 
-async def test_a_name_on_a_capability_answered_turn_in_thinking_still_barges_in():
-    """Its text is already recorded (D8), so it is interrupted, never superseded."""
-    alarm = FakeAlarm()
-    h = make_harness(alarm_ringing=alarm)
-    reply = "The alarm is off."
-    h.responder.capability_results.append(
-        CapabilityOnlyTurn(handled=True, events=(Token(reply), Complete(final_response=reply)))
-    )
-    h.lane.hold()  # no audio: the answer stays in `thinking`
-    h.start_voice()
-    stop = h.ids()
-    h.post(h.ingress.started(stop), h.ingress.candidate(stop, "stop"))
-    await h.settle()
-    h.post(h.ingress.ended(stop, "stop"))
-    await h.settle()
-    answer = h.last_turn()
-    assert h.controller.phase == "thinking"
-
-    await accept_a_name(h, "server", "mist, what's the time")
-
-    (barge,) = h.outbound.of("voice_decision:barge_in")
-    assert (barge.reason, barge.turn_id, barge.detail.phase) == ("wake", answer, "thinking")
-    assert h.outbound.of("voice_decision:supersede") == []
-    assert h.outbound.of("stream_cancelled")[0].reason == "barge_in"
-    assert h.outbound.of("turn_metrics")[-1].outcome == "interrupted"
-    assert h.responder.commits == []  # the capability-only path recorded it
-    h.lane.open()
-
-
 async def test_a_name_accepted_while_a_turn_is_held_cancels_it_without_trace():
     h = make_harness([Token("One two. "), Pause()], [Pause()])
     h.start_voice()
@@ -2686,8 +2656,8 @@ async def kept_turn(h: Harness, u_text: str = U_TEXT) -> str:
 
 
 def recorded(h: Harness) -> list[str]:
-    """The responder's opens, commits and capability calls, in order."""
-    return [e for e in h.responder.log if e == "open" or e.startswith(("commit:", "capability:"))]
+    """The responder's opens and commits, in order."""
+    return [e for e in h.responder.log if e == "open" or e.startswith("commit:")]
 
 
 def commits_of(h: Harness) -> list[tuple[str, str]]:
@@ -2896,9 +2866,9 @@ async def test_k_is_committed_alone_once_where_u_starts_no_turn(end_u):
     assert [entry for entry in recorded(h) if entry == "commit:superseded"] == ["commit:superseded"]
 
 
-async def test_an_alarm_stop_word_records_k_before_the_capability_path_is_asked():
+async def test_an_alarm_stop_word_records_k_alone_before_its_turn_opens_with_its_own_text():
     alarm = FakeAlarm()
-    h = make_harness([Pause(), Token("Late.")], [Pause()], alarm_ringing=alarm)
+    h = make_harness([Pause(), Token("Late.")], [Pause()], [Pause()], alarm_ringing=alarm)
     uid = await kept_turn(h, "mist, stop")
     h.post(h.ingress.candidate(uid, "mist, stop"))
     await h.settle()
@@ -2907,11 +2877,44 @@ async def test_an_alarm_stop_word_records_k_before_the_capability_path_is_asked(
     h.post(h.ingress.ended(uid, "mist, stop"))
     await h.settle()
 
-    assert h.responder.capability_calls == [("mist, stop", "session-1")]
-    assert recorded(h) == ["open", "open", "commit:superseded", "capability:mist, stop"]
+    # K is recorded alone first; the stop word's turn takes the whole utterance, not K's merge.
+    assert recorded(h) == ["open", "open", "commit:superseded", "open"]
+    assert h.responder.requests[-1].user_text == "mist, stop"
+    assert not h.responder.requests[-1].held
     assert commits_of(h) == [("superseded", "")]
     await h.controller.close()
-    assert commits_of(h) == [("superseded", "")]
+    assert [entry for entry in recorded(h) if entry == "commit:superseded"] == ["commit:superseded"]
+
+
+async def test_an_alarm_stop_word_heard_only_at_the_end_opens_a_turn_with_the_whole_utterance():
+    """The stop word found in the final transcript cuts her, then its turn takes every word."""
+    alarm = FakeAlarm()
+    h = make_harness(
+        [Token("One two three. "), Pause()],
+        [Token("Done.")],
+        barge_in=BargeInConfig(),
+        alarm_ringing=alarm,
+        aec="headset",
+    )
+    h.start_voice()
+    await h.speak("hello")
+    first = h.last_turn()
+    assert h.controller.phase in ("thinking", "speaking")
+    stop = h.ids()
+
+    h.post(h.ingress.started(stop), h.ingress.ended(stop, "Stop that alarm now."))
+    await h.settle()
+
+    (barge,) = h.outbound.of("voice_decision:barge_in")
+    assert (barge.reason, barge.turn_id, barge.detail.keyword) == ("keyword", first, "stop")
+    assert recorded(h) == ["open", "commit:interrupted", "open"]
+    opened = h.responder.requests[-1]
+    assert (opened.user_text, opened.origin, opened.held) == (
+        "Stop that alarm now.",
+        "voice",
+        False,
+    )
+    assert h.outbound.of("voice_decision:dropped") == []
 
 
 async def test_a_typed_message_while_u_is_open_records_k_first_and_u_then_takes_its_own_text():

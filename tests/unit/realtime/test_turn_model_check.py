@@ -12,8 +12,8 @@ v13's A51 (T55c) brings a supersede back on v5's trigger: a name accepted while 
 in `thinking` with none of its audio queued supersedes the turn instead of barging in. The
 `supersede` invariant checks, at every send and every acceptance, that a `supersede` comes only
 in an accepting step, exactly when the turn in flight is not held or ending, is `thinking`, has
-no audio queued and no capability answer (`answered` is always None here, since D8 is
-deferred), and is followed in that step by its cut's `stream_cancelled superseded`, with no
+no audio queued, and is followed in that step by its cut's
+`stream_cancelled superseded`, with no
 `barge_in`. The reach order `supersede` shows the search visits one.
 
 T55d keeps a superseded turn K that dispatched no tool, for the utterance U that superseded it,
@@ -736,9 +736,7 @@ class World:
             self.accepted.add(wake.utterance_id)
             turn = c._turn
             live = turn is not None and not turn.ending and not turn.held
-            trigger = (
-                live and c._phase == "thinking" and not turn.frames_queued and turn.answered is None
-            )
+            trigger = live and c._phase == "thinking" and not turn.frames_queued
             if trigger and c._kept is not None:
                 self.fail("K kept", f"a supersede of {turn.turn_id} found K kept")
             sent_from = len(self.outbound.sent)
@@ -922,7 +920,7 @@ class World:
         """A51: what one acceptance sent, given the turn it found superseded or None.
 
         `thinking` is the turn in flight when it was not held or ending, in `thinking`, with no
-        audio queued and no capability answer; it alone gets one `supersede`, then its cut's
+        audio queued; it alone gets one `supersede`, then its cut's
         `stream_cancelled superseded`, and no `barge_in`. Any other acceptance supersedes nothing.
         """
         names = [describe(s.item) for s in new]

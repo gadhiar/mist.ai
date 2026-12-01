@@ -16,16 +16,12 @@ from backend import errors
 from backend.capabilities.clock import SystemClock
 from backend.capabilities.contracts import (
     SCREEN_VIEWS,
-    ActionDecode,
     ActionRecord,
-    ActionResult,
     Capability,
     CapabilityStatus,
-    DecodeReply,
-    FastIntent,
+    DecisionResult,
     InvocationContext,
-    PreTurnResolution,
-    RoutingHints,
+    ToolCallResult,
     ToolOutcome,
     ToolSpec,
 )
@@ -36,7 +32,6 @@ from tests.unit.capabilities.fakes import (
     FakeCapability,
     FakeClock,
     RecordingEventSink,
-    ScriptedDecode,
     make_tool_spec,
 )
 
@@ -60,9 +55,6 @@ class _BareCapability(Capability):
 
     def tools(self) -> Sequence[ToolSpec]:
         return ()
-
-    def routing_hints(self) -> RoutingHints:
-        return RoutingHints(keywords=("bare",))
 
     async def start(self) -> None:
         return None
@@ -95,14 +87,7 @@ class TestDataclasses:
                 CapabilityStatus(name="x", state="degraded", reason="r", checked_at=DEFAULT_START),
                 id="capability-status",
             ),
-            pytest.param(RoutingHints(keywords=("a",)), id="routing-hints"),
             pytest.param(_context(), id="invocation-context"),
-            pytest.param(FastIntent(tool="x.do", args={}), id="fast-intent"),
-            pytest.param(
-                ActionDecode(messages=(), response_schema={}, max_tokens=256, temperature=0.0),
-                id="action-decode",
-            ),
-            pytest.param(DecodeReply(content="{}", finish_reason="stop"), id="decode-reply"),
             pytest.param(make_tool_spec("x.do"), id="tool-spec"),
         ],
     )
@@ -112,29 +97,6 @@ class TestDataclasses:
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(instance, field_name, None)
         assert not hasattr(instance, "__dict__")
-
-    def test_routing_hints_exemplars_default_to_empty(self):
-        assert RoutingHints(keywords=("lamp",)).exemplars == ()
-
-    def test_action_result_and_resolution_carry_records(self):
-        record = ActionRecord(
-            tool_call_id="c1",
-            tool="x.do",
-            capability="x",
-            risk="read",
-            args_summary="x",
-            outcome=ToolOutcome(status="ok", summary="done"),
-            duration_ms=3,
-        )
-
-        result = ActionResult(
-            records=(record,), also_reply=False, reply="done", block="", notices=(), events=()
-        )
-        resolution = PreTurnResolution(
-            handled=True, reply="done", remainder=None, records=(record,), events=()
-        )
-
-        assert result.records == resolution.records == (record,)
 
 
 class TestToolOutcomeJson:
@@ -154,7 +116,9 @@ class TestToolOutcomeJson:
         payload = json.loads(outcome.to_llm_json())
 
         assert payload["proposal_id"] == "p1"
-        assert "not run" in payload["note"]
+        assert payload["note"] == (
+            "not done: nothing has changed; it runs only if the user says yes"
+        )
 
     def test_reason_and_data_are_included_when_set(self):
         outcome = ToolOutcome(
@@ -180,13 +144,10 @@ class TestCapabilityBase:
         capability = _BareCapability()
         schema: dict[str, object] = {"type": "object"}
 
-        assert capability.dynamic_keywords() == ()
         assert capability.refine_allowance_tokens == 0
         assert capability.refine_schema("bare.do", schema) is schema
-        assert capability.match_intent("turn off the lights") is None
         assert capability.escalate("bare.do", EmptyArgs()) is False
         assert capability.active() is False
-        assert await capability.on_active_utterance("stop", "s1") is None
         assert capability.provider_tools() == ()
 
 
@@ -201,7 +162,6 @@ class TestErrors:
             pytest.param("CapabilityInvocationError", "CapabilityError", id="invocation"),
             pytest.param("CapabilityStoreError", "CapabilityError", id="store"),
             pytest.param("TimeParseError", "CapabilityError", id="time-parse"),
-            pytest.param("ActionDecodeError", "CapabilityError", id="action-decode"),
             pytest.param("SecretMissingError", "CapabilityError", id="secret-missing"),
             pytest.param("McpError", "CapabilityError", id="mcp"),
             pytest.param("McpTransportError", "McpError", id="mcp-transport"),
@@ -370,30 +330,7 @@ class TestRecordingEventSink:
         assert len(sink.payloads) == 2
 
 
-class TestScriptedDecode:
-    @pytest.mark.asyncio
-    async def test_returns_queued_replies_and_records_requests(self):
-        first = DecodeReply(content='{"calls":[],"also_reply":true}', finish_reason="stop")
-        decode = ScriptedDecode(first, errors.ActionDecodeError("bad json"))
-        request = ActionDecode(messages=(), response_schema={}, max_tokens=256, temperature=0.0)
-
-        reply = await decode(request)
-        with pytest.raises(errors.ActionDecodeError):
-            await decode(request)
-
-        assert reply is first
-        assert decode.requests == [request, request]
-
-
 class TestFakeCapability:
-    def test_match_intent_answers_from_its_script(self):
-        intent = FastIntent(tool="fake.do", args={})
-        capability = FakeCapability(intents={"do it now": intent})
-
-        assert capability.match_intent("do it now") is intent
-        assert capability.match_intent("something else") is None
-        assert capability.intent_queries == ["do it now", "something else"]
-
     @pytest.mark.asyncio
     async def test_invoke_records_the_call_and_returns_scripted_outcomes(self):
         capability = FakeCapability()
@@ -476,3 +413,51 @@ class TestVoiceContract:
         )
 
         assert (record.ack, record.view, record.source) == ("Starting it.", "timers", "fastpath")
+
+
+class TestToolSpecPinned:
+    """A pinned tool stays on the tool surface whatever the budget (the capability catalog)."""
+
+    def test_pinned_defaults_to_false(self):
+        assert make_tool_spec("x.do").pinned is False
+
+    def test_pinned_can_be_set(self):
+        assert dataclasses.replace(make_tool_spec("x.do"), pinned=True).pinned is True
+
+
+class TestToolCallPort:
+    """The types of the host's tool-call port, which the chat turn calls per tool call."""
+
+    def test_invocation_context_call_index_defaults_to_none(self):
+        assert _context().call_index is None
+
+    def test_invocation_context_carries_a_call_index(self):
+        assert dataclasses.replace(_context(), call_index=3).call_index == 3
+
+    def test_tool_call_result_is_frozen_and_slotted(self):
+        result = ToolCallResult(content="{}", records=(), events=())
+
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            result.content = "x"  # type: ignore[misc]
+        assert not hasattr(result, "__dict__")
+        assert [field.name for field in dataclasses.fields(result)] == [
+            "content",
+            "records",
+            "events",
+        ]
+
+    def test_decision_result_carries_the_four_fields_the_handler_reads(self):
+        result = DecisionResult(handled=True, records=(), reply="Okay.", events=())
+
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            result.handled = False  # type: ignore[misc]
+        assert not hasattr(result, "__dict__")
+        assert [field.name for field in dataclasses.fields(result)] == [
+            "handled",
+            "records",
+            "reply",
+            "events",
+        ]
+
+    def test_a_capability_has_no_turn_context_by_default(self):
+        assert FakeCapability("lights").turn_context("s1") == ()

@@ -161,8 +161,9 @@ class _InterleavingProvider(StreamingLLMProvider):
     between chunks so concurrent turns alternate at every chunk.
 
     The turn is identified by the last user message in the request: pass 1
-    (a request carrying tools) asks for one `query_knowledge_graph` call whose
-    query is that message; pass 2 answers in text.
+    (a request holding no `role: "tool"` message; every pass carries tools)
+    asks for one `query_knowledge_graph` call whose query is that message;
+    pass 2 answers in text.
     """
 
     model: str = "fake-interleaving-model"
@@ -171,7 +172,7 @@ class _InterleavingProvider(StreamingLLMProvider):
         self, request: LLMRequest, *, stream: bool = False
     ) -> AsyncGenerator[LLMResponse, None]:
         tag = next(m["content"] for m in reversed(request.messages) if m["role"] == "user")
-        if request.tools:
+        if not any(m["role"] == "tool" for m in request.messages):
             yield LLMResponse(content="Checking.", partial=True)
             await asyncio.sleep(0)
             yield LLMResponse(

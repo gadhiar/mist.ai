@@ -32,10 +32,8 @@ from backend.capabilities.action_log import ActionLog
 from backend.capabilities.alarms.records import ReportOutcome, ReportResult
 from backend.capabilities.contracts import ToolOutcome
 from backend.capabilities.db import CapabilitiesDb
-from backend.capabilities.decoder import ActionDecoder
 from backend.capabilities.host import CapabilityHost, HostSettings
 from backend.capabilities.policy import PolicyTable
-from backend.capabilities.router import RouterConfig, ToolRouter
 from backend.capabilities.secrets import Secret, SecretRegistry
 from backend.chat.context_budget import ApproximateTokenCounter
 from backend.errors import CapabilityStoreError, CapabilityUnavailableError
@@ -201,12 +199,8 @@ class Rig:
         capabilities = [self.alarms]
         self.host = CapabilityHost(
             capabilities,
-            router=ToolRouter(
-                capabilities, RouterConfig(token_budget=1200, reserved_tokens=100), counter, None
-            ),
             counter=counter,
             policy=PolicyTable.from_specs(list(self.alarms.tools()), None),
-            decoder=ActionDecoder(),
             secrets=self.secrets,
             action_log=ActionLog(CapabilitiesDb(":memory:")),
             event_sink=RecordingEventSink(),

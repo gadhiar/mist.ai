@@ -46,3 +46,19 @@ SELF_MODEL_TYPES: frozenset[str] = frozenset(
         "MistUncertainty",
     }
 )
+
+# The id prefix of the `MistCapability` nodes the capability skill fold owns
+# (`backend/knowledge/curation/capability_skills.py`), one per tool domain:
+# `mist-skill-alarms`. The fold recomputes them from the event store and
+# deletes any it no longer derives, so every other writer keeps off these ids:
+# Stage 9 leaves them out of its context and refuses an operation on one.
+MIST_SKILL_ID_PREFIX = "mist-skill-"
+
+
+def is_mist_skill_id(entity_id: str) -> bool:
+    """Whether `entity_id` names a node the capability skill fold owns.
+
+    One predicate rather than a `startswith` at each reader, so the fold and the
+    writers that must leave its nodes alone cannot disagree on the prefix.
+    """
+    return entity_id.startswith(MIST_SKILL_ID_PREFIX)

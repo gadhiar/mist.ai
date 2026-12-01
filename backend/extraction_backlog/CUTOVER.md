@@ -424,6 +424,21 @@ unstamped KNOWS and HAS_CAPABILITY edges `SkillDerivationJob` MERGEs:
 lacks `seed_version` when it is written, and the probe sees it. A reseed
 refuses to run over most such elements and can adopt the rest (below).
 
+The capability skill fold (`CapabilitySkillFold.run`) writes `:__SelfModel__`
+`mist-skill-*` nodes and stamped HAS_CAPABILITY edges from `mist-identity`, from
+two places: the `capability_skills` curation job on live
+(`grep -n 'name="capability_skills"' backend/factories.py`) and every rebuild on
+staging, after its replay, so a promoted graph carries them
+(`grep -n '_skill_fold.run(' backend/knowledge/regeneration/log_regenerator.py`).
+Each node holds `ontology_version` and no `seed_version` (`SET e = s.properties`
+replaces every property) and each edge carries `ontology_version`
+(`grep -nE 'SET e = s.properties|r\.ontology_version = ' backend/knowledge/curation/capability_skills.py`),
+so the probe sees every element it creates. It sets nothing on a seeded
+element: it matches only `mist-skill-*` ids, which the seed holds none of, and
+reads `mist-identity` only as the edges' source. [UNIT-TESTED:
+`tests/unit/knowledge/regeneration/test_rebuild_skill_fold.py`, the dev-instance
+seed; the live seed is checked there only where `mist-memory/` is present]
+
 It cannot see an unstamped SET on an existing SEEDED element:
 
 - nodes:
@@ -499,9 +514,12 @@ It cannot see an unstamped SET on an existing SEEDED element:
     (`status = 'archived'`) and `EmbeddingMaintenance` (`embedding`,
     `embedding_updated_at`; registered with `enabled=False`):
     `grep -n 'SET e\.' backend/knowledge/curation/confidence_decay.py backend/knowledge/curation/orphan_detector.py backend/knowledge/curation/embedding_maintenance.py`;
+  - `CapabilitySkillJob` (`capability_skills`, daily) needs a logged turn to
+    write a skill, but runs on its timer, and with the log emptied it deletes
+    every `mist-skill-*` node it no longer derives; its writes are above;
   - they, `SkillDerivationJob` and `SelfReflectionJob` are built by
     `build_curation_scheduler` (`backend/factories.py`:
-    `grep -nE 'name="(confidence_decay|orphan_detection|embedding_maintenance|skill_derivation|self_reflection)"' backend/factories.py`)
+    `grep -nE 'name="(confidence_decay|orphan_detection|embedding_maintenance|skill_derivation|self_reflection|capability_skills)"' backend/factories.py`)
     and started in the backend's lifespan (`backend/server.py`:
     `grep -nE 'build_curation_scheduler\(|curation_scheduler\.start\(' backend/server.py`).
     `CurationScheduler.start` skips them only under `MIST_HYDRATION_ISOLATION`
@@ -699,7 +717,12 @@ stays in `epoch_mismatch`.
   turns before it, which the swapped graph does not contain.
 - The self-model gate compares the live and rebuilt `:__SelfModel__` node counts.
   Stage 9 runs on the live path and never on rebuild, so live self-model nodes
-  written by Stage 9 make that gate fail.
+  written by Stage 9 make that gate fail. The capability skill fold's
+  `mist-skill-*` nodes are left out of that count and of `live_vs_rebuilt`:
+  the rebuild folds them from the log it read, and the live job may not have
+  run since (`grep -n '_is_fold_owned' backend/knowledge/regeneration/rebuild_gate.py`).
+  The rebuild-twice gate still compares them. [UNIT-TESTED:
+  `tests/unit/knowledge/regeneration/test_rebuild_gate_skill_ids.py`]
 - The seed-only probe and the promotion transaction are not atomic with each
   other: Neo4j and SQLite share no transaction. A live-graph write between the
   probe and the COMMIT is not seen. Keeping the backend stopped from the reseed
@@ -707,8 +730,9 @@ stays in `epoch_mismatch`.
   writers, including the curation scheduler; the transaction re-checks the
   SQLite side (state, source epoch, apply markers, empty log).
 - The probe requires EVERY node to carry `seed_version`, so a node any other
-  writer created (including Stage 9 self-model nodes) refuses the seed-only path
-  even if it carries no extraction stamp.
+  writer created (including Stage 9 self-model nodes and the capability skill
+  fold's `mist-skill-*` nodes) refuses the seed-only path even if it carries no
+  extraction stamp.
 - Seed-only promotion refuses any logged turn, of any session origin, including
   `test` and `seed` sessions that no extraction path would pick up. A log that
   holds turns goes through sections 4 to 6.
