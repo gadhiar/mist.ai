@@ -399,8 +399,10 @@ class ConfirmationCapability(Capability):
         """Return the waiting question for ACTIVE NOW, or nothing while none is live.
 
         The line says the user's next words answer it through `confirmation.decide`, and that
-        calling the waiting tool again only asks again: a model that repeats the held call to
-        answer a yes gets the question back, and the proposal does not run.
+        calling the waiting tool again does not answer it. A repeat of the held call from a
+        later turn gets `invalid_args` with the host's `REPEAT_SUMMARY` and reason `repeat`
+        (`CapabilityHost._propose`); the proposal stays live and unanswered, and only
+        `confirmation.decide` runs it.
         """
         live = self._proposals.live(session_id)
         if live is None:
