@@ -25,12 +25,13 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from backend.chat.conversation_handler import KNOWLEDGE_TOOL_SCHEMAS  # noqa: E402
 from backend.knowledge.config import (  # noqa: E402
     KnowledgeConfig,
     LLMEndpoint,
     SidecarIndexConfig,
 )
-from backend.llm.models import UsageMetadata  # noqa: E402
+from backend.llm.models import ToolCall, UsageMetadata  # noqa: E402
 from backend.vault.sidecar_index import VaultSidecarIndex  # noqa: E402
 from scripts.eval_harness.naturalness import runner  # noqa: E402
 from tests.mocks.config import build_test_config  # noqa: E402
@@ -215,6 +216,35 @@ class TestRun:
         meta = json.loads((live["base"] / "out" / "meta.json").read_text(encoding="utf-8"))
         assert meta["dry_run"] is True
         assert not (live["base"] / "out" / "turns.jsonl").exists()
+
+
+class TestCapabilityHost:
+    """The runner's silent host behind the merged handler's `CapabilityTurnPort`."""
+
+    def test_every_pass_offers_the_knowledge_tools_and_no_capability_tool(
+        self, live: dict[str, Path]
+    ) -> None:
+        tool = ToolCall(id="c1", name="query_knowledge_graph", arguments={"query": "tomatoes"})
+        asks = ScriptedPass(tool_calls=[tool], finish_reason="tool_calls")
+        provider = FakeStreamingLLMProvider([asks, *_passes()])
+        code = _run(live, "--label", "cand", "--conv", "S1", "--conv", "T1", provider=provider)
+        assert code == 0
+        records = _records(live)
+        assert [(r["conv"], r["turn"]) for r in records] == [
+            ("S1", 0), ("S1", 1), ("S1", 2), ("T1", 0), ("T1", 1), ("T1", 2),
+        ]  # fmt: skip
+        assert all(r["error"] is None for r in records)
+        # Six turns, seven passes: the first turn's tool call adds a pass that reads its result.
+        assert len(provider.calls) == 7
+        assert records[0]["tool_calls"] == ["query_knowledge_graph"]
+        assert [m["tool_call_id"] for m in provider.calls[1].messages if m["role"] == "tool"] == [
+            "c1"
+        ]
+        assert all(not r["tool_calls"] for r in records[1:])
+        for request in provider.calls:
+            assert request.tools == KNOWLEDGE_TOOL_SCHEMAS
+        meta = json.loads((live["base"] / "out" / "meta.json").read_text(encoding="utf-8"))
+        assert meta["capability_host"] == "silent"
 
 
 class TestRewrite:

@@ -11,8 +11,9 @@ The handler is the one `build_conversation_handler` wires, so a turn takes the p
 open, stream, commit. Only its edges are the runner's: the vault and the sidecar are copies in a
 temporary directory, deleted at the end; no event store; a null graph whose reads are empty and
 whose writes are dropped and counted; MIST's identity read from the vault copy's `seed/`
-documents rather than the graph; a capability host that answers nothing, so the prompt carries
-the action-honesty sentence production carries; and a timing shim around the provider.
+documents rather than the graph; a capability host that offers no tool and owns no call, so every
+pass sends the knowledge tools alone and the prompt carries the action-honesty sentence production
+carries; and a timing shim around the provider.
 
 The source sidecar is never opened with SQLite: its file and `-wal` are copied as bytes, the
 copy must pass `PRAGMA quick_check`, and the copy's absolute paths under `--source-root` are moved
@@ -36,6 +37,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import dataclasses
+import hashlib
 import json
 import os
 import re
@@ -51,6 +53,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from backend.capabilities.catalog import ToolSurface
 from backend.capabilities.host import STATIC_SENTENCE
 from backend.chat.mist_context import MistCapability, MistContext, MistPreference, MistTrait
 from backend.chat.turn_scope import TurnDelivery, TurnRequest, TurnScope
@@ -60,7 +63,7 @@ from backend.knowledge.config import KnowledgeConfig, SidecarIndexConfig
 from backend.knowledge.models import fact_ref
 from backend.knowledge.seed.loader import load_seed_documents
 from backend.knowledge.storage.graph_store import GraphStore
-from backend.llm.models import LLMRequest, LLMResponse
+from backend.llm.models import LLMRequest, LLMResponse, ToolCall
 from backend.llm.provider import StreamingLLMProvider
 from backend.vault.sidecar_index import VaultSidecarIndex
 
@@ -121,21 +124,40 @@ class _NullVectorStore:
         return True
 
 
-class _SilentCapabilityHost:
-    """A capability host with no capability: `pre_llm` answers nothing and nothing is routed.
+# A surface with no tool and no index. Its fingerprint is the one the catalog would give it: the
+# sha256 of the canonical JSON of both, as `ToolSurface` documents it.
+_NO_TOOLS = ToolSurface(
+    schemas=(),
+    index=None,
+    fingerprint=hashlib.sha256(
+        json.dumps({"schemas": [], "index": None}, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    ).hexdigest(),
+)
 
-    Attached without tiers, so the handler runs only `pre_llm` and never asks for a plan; the
-    prompt still gains the action-honesty sentence, as on the production instance.
+
+class _SilentCapabilityHost:
+    """A `CapabilityTurnPort` with no capability: it offers no tool and owns no call.
+
+    Its surface holds no schema and no discovery index, so every pass sends the knowledge tools
+    alone and the static prompt gains no tool index. `owns` and `owner` reject every name, so
+    any tool call the model makes runs through the knowledge dispatch. There is no ACTIVE NOW
+    text and no proposal to decide. The static prompt still gains the action-honesty sentence,
+    as on the production instance.
     """
 
-    async def pre_llm(self, session_id: str, turn_id: str, utterance: str, *, received_at=None):
+    def tool_surface(self) -> ToolSurface:
+        return _NO_TOOLS
+
+    def turn_context(self, session_id: str) -> str | None:
         return None
 
-    def plan_turn(self, *args: Any, **kwargs: Any):
-        raise HarnessError("the eval's capability host routes nothing")
+    def owns(self, tool_name: str) -> bool:
+        return False
 
-    async def run_actions(self, *args: Any, **kwargs: Any):
-        raise HarnessError("the eval's capability host runs no action")
+    def owner(self, call: ToolCall, session_id: str) -> str | None:
+        return None
 
     async def decide(self, *args: Any, **kwargs: Any):
         raise HarnessError("the eval's capability host holds no proposal")
@@ -145,9 +167,6 @@ class _SilentCapabilityHost:
 
     def redact(self, text: str) -> str:
         return text
-
-    def record_turn(self, session_id: str, used: Any) -> None:
-        return None
 
     def drain_events(self, session_id: str) -> list[dict[str, object]]:
         return []
