@@ -222,5 +222,5 @@ exclude_dirs = ["tests", "dependencies", ".venv", "venv", "scripts"]
 skips = ["B101"]  # Skip assert_used (we use asserts appropriately)
 
 [tool.codespell]
-skip = "*.git,*.venv,venv,*.pyc,*.egg-info,*.lock,dependencies,data/ingest/command-turns-2026-11-27.jsonl,scripts/model_bench/capability_tools/heldout_cases.jsonl,scripts/model_bench/capability_tools/heldout_cases_v3.jsonl,scripts/model_bench/capability_tools/heldout_cases_v4.jsonl"
+skip = "*.git,*.venv,venv,*.pyc,*.egg-info,*.lock,dependencies,data/ingest/command-turns-2026-11-27.jsonl,scripts/model_bench/capability_tools/heldout_cases.jsonl,scripts/model_bench/capability_tools/heldout_cases_v3.jsonl,scripts/model_bench/capability_tools/heldout_cases_v4.jsonl,scripts/model_bench/capability_tools/train_phrasings.jsonl"
 ignore-words-list = "crate,nd,te,thre,hass,bloc,lod,deriver,retuned,whats,expresso,isnt,wee"

@@ -590,6 +590,28 @@ class _Sink:
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class WorldNames:
+    """The names a fixture world gives its lights and the labels it seeds.
+
+    The gate's cases name today's lights and labels (`GATE_NAMES`); the training world takes
+    names the gate never uses, so an adapter cannot learn the gate's entities. Areas stay the
+    room words `SPEAKER_AREA` and the endpoints already use.
+    """
+
+    lights: tuple[tuple[str, str], ...]  # (name, area)
+    lit: str  # the one light on, at 80%
+    work_label: str  # the weekday alarm's label
+    saved_label: str  # the alarm set and then cancelled, so it is saved and not live
+    timer_label: str  # the running timer's label
+
+
+GATE_NAMES = WorldNames(
+    lights=LIGHTS, lit="desk lamp", work_label="work", saved_label="gym", timer_label="pasta"
+)
+"""Today's world: every case, the scorer and the gate read these names."""
+
+
 @dataclass
 class _Light:
     area: str
@@ -602,10 +624,10 @@ class _Light:
 class FixtureLights:
     """A `LightsProvider` over the world's lights: what a call changes, a status call reads."""
 
-    def __init__(self, clock: FixtureClock) -> None:
+    def __init__(self, clock: FixtureClock, names: WorldNames) -> None:
         self._clock = clock
-        self.lights = {name: _Light(area, on=name == "desk lamp") for name, area in LIGHTS}
-        self.lights["desk lamp"].brightness_pct = 80
+        self.lights = {name: _Light(area, on=name == names.lit) for name, area in names.lights}
+        self.lights[names.lit].brightness_pct = 80
         self.changes: list[tuple[str, str | None, dict]] = []
 
     async def start(self) -> None:
@@ -774,6 +796,7 @@ class World:
     music: FixtureSpotify
     specs: dict[str, ToolSpec]
     distractor_names: frozenset[str]
+    names: WorldNames = GATE_NAMES
     distractor_log: list[tuple[str, dict]] = field(default_factory=list)
     _calls: int = 0
 
@@ -795,12 +818,13 @@ class World:
         self.db.close()
 
 
-async def build_world(*, discovery: bool = False) -> World:
+async def build_world(*, discovery: bool = False, names: WorldNames = GATE_NAMES) -> World:
     """A started host over the production capabilities and the fixture providers.
 
     With `discovery`, the 62 distractors are registered after the production capabilities, so
     the host's catalog puts what its resident budget does not hold behind `find_tools` and
-    `use_tool`, as production would with that many tools.
+    `use_tool`, as production would with that many tools. `names` names the lights and the
+    labels `seed_world` sets; the default is today's world, which every case reads.
     """
     clock = FixtureClock(SEED_AT)
     db = CapabilitiesDb(":memory:")
@@ -815,7 +839,7 @@ async def build_world(*, discovery: bool = False) -> World:
         "endpoints": lambda: ENDPOINTS,
         "snooze_minutes": alarm_settings.snooze_minutes,
     }
-    lights = FixtureLights(clock)
+    lights = FixtureLights(clock, names)
     music = FixtureSpotify()
     log: list[tuple[str, dict]] = []
     capabilities: list[Capability] = [
@@ -861,6 +885,7 @@ async def build_world(*, discovery: bool = False) -> World:
         music=music,
         specs=specs,
         distractor_names=frozenset(s.name for d in distractors for s in d.tools()),
+        names=names,
         distractor_log=log,
     )
 
@@ -895,13 +920,18 @@ async def seed_world(world: World, state: str | None) -> None:
     80% and every other light is off; the player is idle. `alarm_ringing` adds a 2:05 pm alarm
     ringing now; `timer_ringing` starts the pasta timer so that it rings now; and
     `question_waiting` leaves a proposal to cancel every alarm waiting for a yes or no.
+
+    Those are `GATE_NAMES`'s labels and lit light; a world built with other names
+    (`world.names`) seeds the same alarms, timer and light under its own.
     """
+    names = world.names
+    work, saved = names.work_label, names.saved_label
     await _seed(world, ALARMS_SET, {"time": "7:00 am", "day": "tomorrow"})
-    await _seed(world, ALARMS_SET, {"time": "6:30 am", "repeat": "weekdays", "label": "work"})
-    await _seed(world, ALARMS_SET, {"time": "6:00 am", "day": "tomorrow", "label": "gym"})
-    await _seed(world, ALARMS_CANCEL, {"label": "gym"})
+    await _seed(world, ALARMS_SET, {"time": "6:30 am", "repeat": "weekdays", "label": work})
+    await _seed(world, ALARMS_SET, {"time": "6:00 am", "day": "tomorrow", "label": saved})
+    await _seed(world, ALARMS_CANCEL, {"label": saved})
     minutes = 10 if state == "timer_ringing" else 16
-    await _seed(world, TIMERS_START, {"minutes": minutes, "label": "pasta"})
+    await _seed(world, TIMERS_START, {"minutes": minutes, "label": names.timer_label})
     if state == "alarm_ringing":
         await _seed(world, ALARMS_SET, {"time": "2:05 pm", "day": "today"})
     world.clock.set(PROBE_NOW)
