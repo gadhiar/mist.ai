@@ -376,11 +376,12 @@ EXPECTED_TEXT: dict[str, tuple[str, dict[str, str | None]]] = {
         },
     ),
     "alarms.list": (
-        "List the alarms that are set, or the saved ones.",
+        "List the alarms that are set, or the saved ones: alarms set before that are not set now.",
         {"scope": "'live' for alarms that are set, 'saved' for saved ones."},
     ),
     "alarms.cancel": (
-        "Cancel one alarm by its time or label, or every alarm.",
+        "Cancel one alarm by its time or label, or every alarm. Cancelling every alarm asks the"
+        " user for a yes by itself, so call it rather than asking first.",
         {
             "alarm_id": "An alarm_id from alarms.list, to pick one alarm of several.",
             "label": "The alarm's label.",
@@ -389,8 +390,8 @@ EXPECTED_TEXT: dict[str, tuple[str, dict[str, str | None]]] = {
         },
     ),
     "alarms.ringing": (
-        "Stop or snooze an alarm that is ringing now. While an alarm rings, only words about it"
-        " stop or snooze it; other talk is answered without calling this.",
+        "Stop or snooze the alarm that is ringing now, when the user asks for that. Anything"
+        " else they say is answered with no call, and the alarm rings on.",
         {"action": None, "minutes": "Snooze length; leave out for the default."},
     ),
     "timers.start": (
@@ -403,9 +404,14 @@ EXPECTED_TEXT: dict[str, tuple[str, dict[str, str | None]]] = {
             "ring_on": RING_ON,
         },
     ),
-    "timers.list": ("List running timers and the time left on each.", {}),
+    "timers.list": (
+        "List running timers and the time left on each, including whether something on a timer"
+        " is nearly ready.",
+        {},
+    ),
     "timers.cancel": (
-        "Cancel one timer by its label, or every timer.",
+        "Cancel one timer by its label, or every timer. Cancelling every timer asks the user for"
+        " a yes by itself, so call it rather than asking first.",
         {
             "timer_id": "A timer_id from timers.list, to pick one timer of several.",
             "label": "The timer's label.",
@@ -413,8 +419,8 @@ EXPECTED_TEXT: dict[str, tuple[str, dict[str, str | None]]] = {
         },
     ),
     "timers.stop": (
-        "Stop a timer that is ringing now. While a timer rings, only words about it stop it;"
-        " other talk is answered without calling this.",
+        "Stop the timer that is ringing now, when the user asks for that. Anything else they say"
+        " is answered with no call, and the timer rings on.",
         {},
     ),
     "clock.now": ("Read the current local time and date.", {}),
@@ -450,10 +456,191 @@ class TestToolText:
         assert "set repeat instead" in set_params["day"]
         assert "Not with days" in set_params["day"]
         assert "With repeat none they set the repeat" in set_params["days"]
-        # F9: only words about a ringing item stop it.
+        # F9: only the user asking stops a ringing item; other talk gets no call.
         for tool in ("alarms.ringing", "timers.stop"):
-            assert "only words about it stop" in EXPECTED_TEXT[tool][0]
-            assert "other talk is answered without calling this." in EXPECTED_TEXT[tool][0]
+            assert "that is ringing now, when the user asks for that." in EXPECTED_TEXT[tool][0]
+            assert "Anything else they say is answered with no call" in EXPECTED_TEXT[tool][0]
+
+
+def _function(
+    name: str,
+    description: str,
+    properties: dict[str, dict[str, object]],
+    required: tuple[str, ...] = (),
+) -> dict[str, object]:
+    """A rendered function schema, in `to_function_schema`'s key order."""
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": list(required),
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+def _string(description: str) -> dict[str, object]:
+    return {"type": "string", "description": description}
+
+
+_RING_ON_SCHEMA = {
+    "type": "array",
+    "description": RING_ON,
+    "items": {"type": "string"},
+    "maxItems": 8,
+}
+
+# Each tool's rendered schema before the descriptions said when the tool applies: the texts are
+# the base's, pinned here rather than read from git, so the test needs no history.
+BASE_SCHEMA: dict[str, dict[str, object]] = {
+    "alarms.set": _function(
+        "alarms.set",
+        "Set an alarm for a clock time, or re-arm a saved alarm by its label. For a span of time"
+        " from now, use timers.start. Not for an alarm that is ringing now; alarms.ringing stops"
+        " or snoozes that.",
+        {
+            "time": _string(
+                "The clock time in digits, with am or pm unless it is 24-hour, on a repeating"
+                " alarm too, such as '9:20 am', '10 pm' or '22:40'. Leave out when re-arming a"
+                " saved alarm by label."
+            ),
+            "day": _string(
+                "'today', 'tomorrow', a weekday name or a YYYY-MM-DD date. Leave out for the next"
+                " time it comes round. 'weekdays', 'weekends', 'daily' or 'every day' here set"
+                " repeat instead, and a day the repeat already covers is dropped. Not with days."
+            ),
+            "label": _string("A short name for the alarm, only when the user gives one."),
+            "repeat": {
+                **_string("How it repeats; custom needs days, or one weekday as day."),
+                "enum": ["custom", "daily", "none", "weekdays", "weekends"],
+            },
+            "days": {
+                "type": "array",
+                "description": "The weekdays of a custom repeat. With repeat none they set the"
+                " repeat: all seven are daily, Monday to Friday weekdays, Saturday and Sunday"
+                " weekends, any others custom.",
+                "items": {
+                    "type": "string",
+                    "enum": [
+                        "friday",
+                        "monday",
+                        "saturday",
+                        "sunday",
+                        "thursday",
+                        "tuesday",
+                        "wednesday",
+                    ],
+                },
+                "maxItems": 7,
+            },
+            "ring_on": _RING_ON_SCHEMA,
+        },
+    ),
+    "alarms.list": _function(
+        "alarms.list",
+        "List the alarms that are set, or the saved ones.",
+        {
+            "scope": {
+                **_string("'live' for alarms that are set, 'saved' for saved ones."),
+                "enum": ["live", "saved"],
+            }
+        },
+    ),
+    "alarms.cancel": _function(
+        "alarms.cancel",
+        "Cancel one alarm by its time or label, or every alarm.",
+        {
+            "alarm_id": _string("An alarm_id from alarms.list, to pick one alarm of several."),
+            "label": _string("The alarm's label."),
+            "time": _string("The alarm's time in digits, such as '7 am'."),
+            "all": {"type": "boolean", "description": "True to cancel every alarm."},
+        },
+    ),
+    "alarms.ringing": _function(
+        "alarms.ringing",
+        "Stop or snooze an alarm that is ringing now. While an alarm rings, only words about it"
+        " stop or snooze it; other talk is answered without calling this.",
+        {
+            "action": {"type": "string", "enum": ["snooze", "stop"]},
+            "minutes": {
+                "type": "integer",
+                "description": "Snooze length; leave out for the default.",
+                "minimum": 1,
+                "maximum": 60,
+            },
+        },
+        required=("action",),
+    ),
+    "timers.start": _function(
+        "timers.start",
+        "Start a countdown for a span of time from now. It rings when the time is up.",
+        {
+            "hours": {"type": "integer", "minimum": 0, "maximum": 24},
+            "minutes": {"type": "integer", "minimum": 0, "maximum": 1440},
+            "seconds": {"type": "integer", "minimum": 0, "maximum": 86400},
+            "label": _string("A short name for the timer, only when the user gives one."),
+            "ring_on": _RING_ON_SCHEMA,
+        },
+    ),
+    "timers.list": _function("timers.list", "List running timers and the time left on each.", {}),
+    "timers.cancel": _function(
+        "timers.cancel",
+        "Cancel one timer by its label, or every timer.",
+        {
+            "timer_id": _string("A timer_id from timers.list, to pick one timer of several."),
+            "label": _string("The timer's label."),
+            "all": {"type": "boolean", "description": "True to cancel every timer."},
+        },
+    ),
+    "timers.stop": _function(
+        "timers.stop",
+        "Stop a timer that is ringing now. While a timer rings, only words about it stop it;"
+        " other talk is answered without calling this.",
+        {},
+    ),
+    "clock.now": _function("clock.now", "Read the current local time and date.", {}),
+}
+
+# The tools whose description now says when the tool applies; every other part of their schema,
+# and every other tool's whole schema, is the base's.
+DESCRIBED_WHEN = frozenset(
+    {
+        "alarms.list",
+        "alarms.cancel",
+        "alarms.ringing",
+        "timers.list",
+        "timers.cancel",
+        "timers.stop",
+    }
+)
+
+
+class TestSchemaAgainstBase:
+    @pytest.mark.asyncio
+    async def test_every_tool_has_a_base_schema(self, rig):
+        names = {s.name for c in _capabilities(rig) for s in c.tools()}  # type: ignore[attr-defined]
+
+        assert names == set(BASE_SCHEMA)
+
+    @pytest.mark.parametrize("tool", list(BASE_SCHEMA))
+    @pytest.mark.asyncio
+    async def test_only_the_described_when_texts_differ_from_the_base(self, rig, tool):
+        spec = next(s for c in _capabilities(rig) for s in c.tools() if s.name == tool)  # type: ignore[attr-defined]
+        rendered = to_function_schema(spec)
+        base = BASE_SCHEMA[tool]
+        base_description = base["function"]["description"]  # type: ignore[index]
+
+        if tool in DESCRIBED_WHEN:
+            assert rendered["function"]["description"] == EXPECTED_TEXT[tool][0]  # type: ignore[index]
+            assert EXPECTED_TEXT[tool][0] != base_description
+            rendered["function"]["description"] = base_description  # type: ignore[index]
+        # Serialised, so the key order the model reads is compared too.
+        assert json.dumps(rendered) == json.dumps(base)
 
 
 class TestValidationReasons:

@@ -844,7 +844,10 @@ class AlarmsCapability(_ScheduledCapability):
             ),
             ToolSpec(
                 name=ALARMS_LIST,
-                description="List the alarms that are set, or the saved ones.",
+                description=(
+                    "List the alarms that are set, or the saved ones: alarms set before that are"
+                    " not set now."
+                ),
                 args_model=AlarmListArgs,
                 risk="read",
                 default_policy="allow",
@@ -854,7 +857,10 @@ class AlarmsCapability(_ScheduledCapability):
             ),
             ToolSpec(
                 name=ALARMS_CANCEL,
-                description="Cancel one alarm by its time or label, or every alarm.",
+                description=(
+                    "Cancel one alarm by its time or label, or every alarm. Cancelling every alarm"
+                    " asks the user for a yes by itself, so call it rather than asking first."
+                ),
                 args_model=AlarmCancelArgs,
                 risk="reversible",
                 default_policy="allow",
@@ -865,9 +871,8 @@ class AlarmsCapability(_ScheduledCapability):
             ToolSpec(
                 name=ALARMS_RINGING,
                 description=(
-                    "Stop or snooze an alarm that is ringing now. While an alarm rings, only"
-                    " words about it stop or snooze it; other talk is answered without calling"
-                    " this."
+                    "Stop or snooze the alarm that is ringing now, when the user asks for that."
+                    " Anything else they say is answered with no call, and the alarm rings on."
                 ),
                 args_model=RingingArgs,
                 risk="reversible",
@@ -1102,7 +1107,10 @@ class TimersCapability(_ScheduledCapability):
             ),
             ToolSpec(
                 name=TIMERS_LIST,
-                description="List running timers and the time left on each.",
+                description=(
+                    "List running timers and the time left on each, including whether something"
+                    " on a timer is nearly ready."
+                ),
                 args_model=NoArgs,
                 risk="read",
                 default_policy="allow",
@@ -1112,7 +1120,10 @@ class TimersCapability(_ScheduledCapability):
             ),
             ToolSpec(
                 name=TIMERS_CANCEL,
-                description="Cancel one timer by its label, or every timer.",
+                description=(
+                    "Cancel one timer by its label, or every timer. Cancelling every timer asks"
+                    " the user for a yes by itself, so call it rather than asking first."
+                ),
                 args_model=TimerCancelArgs,
                 risk="reversible",
                 default_policy="allow",
@@ -1123,8 +1134,8 @@ class TimersCapability(_ScheduledCapability):
             ToolSpec(
                 name=TIMERS_STOP,
                 description=(
-                    "Stop a timer that is ringing now. While a timer rings, only words about it"
-                    " stop it; other talk is answered without calling this."
+                    "Stop the timer that is ringing now, when the user asks for that. Anything"
+                    " else they say is answered with no call, and the timer rings on."
                 ),
                 args_model=NoArgs,
                 risk="reversible",

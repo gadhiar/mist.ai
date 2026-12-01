@@ -299,7 +299,10 @@ class LightsCapability(Capability):
             ),
             ToolSpec(
                 name=ADJUST,
-                description="Change the brightness, color or color temperature of lights.",
+                description=(
+                    "Change the brightness, color or color temperature of lights, including when"
+                    " the user says how a light looks or feels."
+                ),
                 args_model=AdjustArgs,
                 risk="physical",
                 default_policy="allow",

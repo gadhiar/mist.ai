@@ -206,6 +206,70 @@ def _added_tokens(capability: LightsCapability) -> int:
     )
 
 
+def _function(
+    name: str,
+    description: str,
+    properties: dict[str, dict[str, object]],
+    required: tuple[str, ...] = (),
+) -> dict[str, object]:
+    """A rendered function schema, in `to_function_schema`'s key order."""
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": list(required),
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+# Each tool's rendered static schema before lights.adjust said it covers how a light looks or
+# feels: the texts are the base's, pinned here rather than read from git.
+BASE_SCHEMA: dict[str, dict[str, object]] = {
+    POWER: _function(
+        POWER,
+        "Turn lights on or off.",
+        {
+            "target": {"type": "string", "description": STATIC_TARGET},
+            "on": {"type": "boolean", "description": "True for on, false for off."},
+        },
+        required=("on",),
+    ),
+    ADJUST: _function(
+        ADJUST,
+        "Change the brightness, color or color temperature of lights.",
+        {
+            "target": {"type": "string", "description": STATIC_TARGET},
+            "brightness_pct": {
+                "type": "integer",
+                "description": "Brightness in percent, absolute: the level to set, not a step."
+                " With no amount given, 'dim' means 30 and 'brighter' means 80.",
+                "minimum": 0,
+                "maximum": 100,
+            },
+            "color": {"type": "string", "description": "A color name."},
+            "kelvin": {
+                "type": "integer",
+                "description": "Color temperature in kelvin; lower is warmer.",
+                "minimum": 1000,
+                "maximum": 10000,
+            },
+        },
+    ),
+    STATUS: _function(
+        STATUS,
+        "Report which lights are on, to answer a question about the lights. Never a step before"
+        " changing a light; lights.power and lights.adjust act directly.",
+        {"target": {"type": "string", "description": STATUS_TARGET}},
+    ),
+}
+
+
 class TestTools:
     def test_three_tools_with_their_risk_and_policy(self):
         specs = {spec.name: spec for spec in _capability().tools()}
@@ -257,7 +321,8 @@ class TestTools:
             (
                 ADJUST,
                 (
-                    "Change the brightness, color or color temperature of lights.",
+                    "Change the brightness, color or color temperature of lights, including when"
+                    " the user says how a light looks or feels.",
                     {
                         "target": STATIC_TARGET,
                         "brightness_pct": "Brightness in percent, absolute: the level to set, not"
@@ -298,6 +363,24 @@ class TestTools:
         # P3: status answers a question and is never a step before a change.
         assert "to answer a question about the lights" in status["description"]
         assert "Never a step before changing a light" in status["description"]
+
+    @pytest.mark.parametrize("tool", list(BASE_SCHEMA))
+    def test_only_the_adjust_description_differs_from_the_base(self, tool):
+        rendered = to_function_schema(_spec(_capability(), tool))
+        base = BASE_SCHEMA[tool]
+        base_description = base["function"]["description"]  # type: ignore[index]
+
+        if tool == ADJUST:
+            assert rendered["function"]["description"] == (  # type: ignore[index]
+                "Change the brightness, color or color temperature of lights, including when"
+                " the user says how a light looks or feels."
+            )
+            rendered["function"]["description"] = base_description  # type: ignore[index]
+        # Serialised, so the key order the model reads is compared too.
+        assert json.dumps(rendered) == json.dumps(base)
+
+    def test_every_tool_has_a_base_schema(self):
+        assert [spec.name for spec in _capability().tools()] == list(BASE_SCHEMA)
 
     def test_name_and_allowance(self):
         capability = _capability()
