@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from openai import DEFAULT_TIMEOUT
+from openai import DEFAULT_TIMEOUT, Timeout
 from pydantic import ValidationError
 
 from backend.errors import LLMResponseError
@@ -133,7 +133,7 @@ class TestClientTimeout:
             base_url="http://localhost:8080", model="test-model", timeout=900.0
         )
 
-        expected = httpx.Timeout(900.0, connect=5.0)
+        expected = Timeout(900.0, connect=5.0)
         assert provider._async_client.timeout == expected
         assert provider._sync_client.timeout == expected
 

@@ -213,6 +213,16 @@ CODE_REVISIONS: tuple[CodeRevision, ...] = (
             "New turns only."
         ),
     ),
+    CodeRevision(
+        extraction_version="2026-11-06-r6",
+        code_identity="ci1-8fed94c778e6afb0136916ecf8ee54fa1e792dfac6f0d2409b5dc97a4541142e",
+        date="2026-11-30",
+        reason=(
+            "The provider builds its client timeout with the openai SDK's own type "
+            "(mist-model-driven-capabilities T24); every request is sent as before. "
+            "New turns only."
+        ),
+    ),
 )
 
 
