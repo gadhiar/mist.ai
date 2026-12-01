@@ -448,6 +448,168 @@ def load_tokenizer(base: Path) -> ChatTokenizer:
     return tokenizer
 
 
+# --- host memory: the placement rule, the hooks and the spill verdict -------------------------
+
+
+HOST_MEMORY_MODULES = ("model.language_model.embed_tokens_per_layer",)
+"""Modules kept in host memory while training, by their name in the loaded model.
+
+E4B's per-layer embedding table is [262144, 10752], 5.25 GiB in bf16, and bitsandbytes quantises
+linear layers only, so on the GPU it alone takes about half the 12 GB card. It is a lookup at
+the model's input, outside the checkpointed decoder layers, so host memory serves it with one
+transfer of the looked-up rows per forward. `embed_tokens` stays on the GPU: the output head
+shares its weight.
+"""
+
+COMPUTE_DEVICE = 0
+"""The GPU every module not in host memory loads on."""
+
+DeviceMap = dict[str, int | str]
+
+
+class HostMemoryError(RuntimeError):
+    """A module meant for host memory whose weight is not a CPU tensor of the module's shape."""
+
+
+@dataclass(frozen=True, slots=True)
+class HostModule:
+    """A module held in host memory, as `smoke` prints it and `train.json` records it."""
+
+    name: str
+    device: str
+    dtype: str
+
+
+def host_memory_device_map(
+    tensor_names: Iterable[str],
+    *,
+    hosts: Sequence[str] = HOST_MEMORY_MODULES,
+    device: int = COMPUTE_DEVICE,
+) -> DeviceMap:
+    """The `device_map` that puts each host module the model has on the CPU, the rest on `device`.
+
+    `tensor_names` are the model's parameter and buffer names. A model without a host module
+    gets today's `{"": device}`. Otherwise the map has no root key: each module on the path to
+    a host module is split into its children and its own tensors, each child or tensor mapped
+    whole. accelerate's dispatch gives a root key that is not offloaded a hook that places every
+    submodule on its device (from memory, unverified for accelerate 1.8.1), which would copy the
+    table to the GPU at load, the copy this map exists to prevent.
+    """
+    names = list(tensor_names)
+    present = [h for h in hosts if any(n.startswith(h + ".") for n in names)]
+    if not present:
+        return {"": device}
+    device_map: DeviceMap = {}
+
+    def split(prefix: str) -> None:
+        dot = f"{prefix}." if prefix else ""
+        children: dict[str, bool] = {}
+        for name in names:
+            if not name.startswith(dot):
+                continue
+            head, sep, _ = name[len(dot) :].partition(".")
+            path = dot + head
+            children[path] = children.get(path, False) or bool(sep)
+        for path, is_module in children.items():
+            if path in present:
+                device_map[path] = "cpu"
+            elif is_module and any(h.startswith(path + ".") for h in present):
+                split(path)
+            else:
+                device_map[path] = device
+
+    split("")
+    return device_map
+
+
+def host_modules(device_map: DeviceMap) -> tuple[str, ...]:
+    """The modules a `device_map` puts in host memory."""
+    return tuple(name for name, place in device_map.items() if place == "cpu")
+
+
+def _move(value: object, device: object) -> object:
+    to = getattr(value, "to", None)
+    return to(device) if callable(to) else value
+
+
+def _ids_to_host(module: object, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+    """Forward pre-hook: the token ids go to the CPU, where the table is."""
+    return (
+        tuple(_move(a, "cpu") for a in args),
+        {k: _move(v, "cpu") for k, v in kwargs.items()},
+    )
+
+
+def _output_to(device: object) -> Callable[[object, tuple, object], object]:
+    """Forward hook: only the looked-up rows cross to the decoder's device."""
+
+    def hook(module: object, args: tuple, output: object) -> object:
+        return _move(output, device)
+
+    return hook
+
+
+def _hook_weights_map(hook: object) -> object:
+    """The data accelerate's offload hook keeps for its module, or None.
+
+    A `SequentialHook` holds its hooks in `hooks`; the offload hook among them carries the map.
+    """
+    for candidate in (hook, *getattr(hook, "hooks", ())):
+        weights_map = getattr(candidate, "weights_map", None)
+        if weights_map is not None:
+            return weights_map
+    return None
+
+
+def keep_in_host_memory(module: object, compute_device: object) -> None:
+    """Hold `module`'s weight in host memory in bf16 and move only its output to the GPU.
+
+    accelerate's offload hook would copy the whole table to `compute_device` on every forward,
+    so it is removed as accelerate's `remove_hook_from_module` does (`detach_hook`, the forward
+    restored, both attributes deleted), without importing accelerate, so the tests run without
+    it. An offloaded weight is left on `meta`; its data is in the hook's `weights_map` (from
+    memory, unverified for accelerate 1.8.1), so it is restored from there. The module is hooked
+    itself, not a call site, since the model calls it from more than one place.
+    """
+    import torch
+
+    weight = module.weight
+    shape = tuple(weight.shape)  # a meta weight keeps the shape the checkpoint loaded into
+    hook = getattr(module, "_hf_hook", None)
+    weights_map = _hook_weights_map(hook)
+    if hook is not None:
+        hook.detach_hook(module)
+        del module._hf_hook
+    if hasattr(module, "_old_forward"):
+        module.forward = module._old_forward
+        del module._old_forward
+    weight = module.weight
+    if weight.device.type == "meta":
+        data = weights_map.get("weight") if weights_map is not None else None
+        if data is None:
+            raise HostMemoryError("the weight is on meta and the offload hook kept no data for it")
+        module.weight = torch.nn.Parameter(data, requires_grad=weight.requires_grad)
+        weight = module.weight
+    if weight.device.type != "cpu" or tuple(weight.shape) != shape:
+        raise HostMemoryError(
+            f"the weight is a {weight.device.type} tensor of shape {tuple(weight.shape)}, "
+            f"not a CPU tensor of shape {shape}"
+        )
+    module.to(device="cpu", dtype=torch.bfloat16)
+    module.register_forward_pre_hook(_ids_to_host, with_kwargs=True)
+    module.register_forward_hook(_output_to(compute_device))
+
+
+def spills(*, peak_reserved_bytes: int, free_bytes: int) -> bool:
+    """Whether a step reserved more GPU memory than was free at load.
+
+    Past that, the Windows driver spills to shared system memory and a step slows many times
+    over; the allocator cap should turn that into an out-of-memory error first, and this check
+    shows it held.
+    """
+    return peak_reserved_bytes > free_bytes
+
+
 # --- the GPU path (the trainer stack is imported here) ---------------------------------------
 
 
@@ -460,27 +622,123 @@ class LoadInfo:
     weight_bytes: int
     free_bytes: int
     total_bytes: int
+    host_modules: tuple[HostModule, ...]
+    peak_allocated_at_load: int
+    peak_reserved_at_load: int
+    peak_host_bytes_at_load: int
+
+
+@dataclass(frozen=True, slots=True)
+class RunCounters:
+    """How far a `train` run got, whatever stopped it."""
+
+    steps: int
+    planned: int
+    stopped_by: str
+    gpu_hours: float
+    peak_allocated_bytes: int
+    peak_reserved_bytes: int
+
+
+def train_record(
+    *,
+    info: LoadInfo,
+    counters: RunCounters,
+    examples_read: int,
+    examples_trained: int,
+    refused: int,
+    max_seq: int,
+    max_hours: float,
+    data_file: str,
+    data_sha256: str,
+    hp: Hyperparameters = HYPERPARAMETERS,
+) -> dict:
+    """`train.json`: the same record for a finished run and one stopped by out-of-memory."""
+    return {
+        "hyperparameters": asdict(hp),
+        "load_mode": info.mode,
+        "architecture": info.architecture,
+        "weight_bytes": info.weight_bytes,
+        "free_bytes_at_load": info.free_bytes,
+        "host_memory_modules": [asdict(m) for m in info.host_modules],
+        "peak_gpu_bytes_allocated": counters.peak_allocated_bytes,
+        "peak_gpu_bytes_reserved": counters.peak_reserved_bytes,
+        "examples_read": examples_read,
+        "examples_trained": examples_trained,
+        "examples_refused_longer_than_max_seq": refused,
+        "max_seq": max_seq,
+        "data_file": data_file,
+        "data_sha256": data_sha256,
+        "optimizer_steps": counters.steps,
+        "planned_steps": counters.planned,
+        "stopped_by": counters.stopped_by,
+        "max_hours": max_hours,
+        "gpu_hours": round(counters.gpu_hours, 4),
+        "llama_cpp_commit": LLAMA_CPP_COMMIT,
+    }
 
 
 def _load_base(base: Path, hp: Hyperparameters) -> tuple[object, LoadInfo]:
-    """Load the base in bf16 or 4-bit as the free GPU memory allows, with LoRA attached."""
+    """Load the base in bf16 or 4-bit as the free GPU memory allows, with LoRA attached.
+
+    The allocator is capped at the memory free at load before any weight loads, so an
+    allocation past it raises out-of-memory instead of spilling to shared system memory.
+    """
+    import resource
+
     import torch
     import transformers
     from peft import LoraConfig, get_peft_model
 
     free, total = torch.cuda.mem_get_info()
+    torch.cuda.set_per_process_memory_fraction(free / total, COMPUTE_DEVICE)
     size = weight_bytes(base)
     mode = choose_load_mode(weight_bytes=size, free_bytes=free)
     name = architecture(base)
-    kwargs: dict = {"dtype": torch.bfloat16, "device_map": {"": 0}}
+    model_class = getattr(transformers, name)
+    # The placement rule needs every parameter and buffer name before any weight loads: a
+    # skeleton on `meta` has them and allocates nothing.
+    with torch.device("meta"):
+        skeleton = model_class(transformers.AutoConfig.from_pretrained(str(base)))
+    names = [n for n, _ in skeleton.named_parameters(remove_duplicate=False)]
+    names += [n for n, _ in skeleton.named_buffers(remove_duplicate=False)]
+    del skeleton
+    device_map = host_memory_device_map(names)
+    hosts = host_modules(device_map)
+    kwargs: dict = {"dtype": torch.bfloat16, "device_map": device_map}
     if mode == "4-bit":
         kwargs["quantization_config"] = transformers.BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_use_double_quant=True,
             bnb_4bit_compute_dtype=torch.bfloat16,
+            # bitsandbytes refuses a cpu entry without it; it loads that module in float32.
+            llm_int8_enable_fp32_cpu_offload=bool(hosts),
         )
-    model = getattr(transformers, name).from_pretrained(str(base), **kwargs)
+    model = model_class.from_pretrained(str(base), **kwargs)
+    modules = dict(model.named_modules())
+    held: list[HostModule] = []
+    for host in hosts:
+        module = modules.get(host)
+        if module is None:
+            raise HostMemoryError(f"{host} is mapped to the cpu but is not in the loaded model")
+        keep_in_host_memory(module, torch.device("cuda", COMPUTE_DEVICE))
+        held.append(
+            HostModule(
+                name=host,
+                device=str(module.weight.device),
+                dtype=str(module.weight.dtype).removeprefix("torch."),
+            )
+        )
+    # A tensor the map names on its own belongs to a module split around a host module, which
+    # no dispatch hook places; a buffer that is not in the checkpoint is not loaded there either.
+    for key, place in device_map.items():
+        owner, _, leaf = key.rpartition(".")
+        if place == "cpu" or key in modules or owner not in modules:
+            continue
+        buffer = dict(modules[owner].named_buffers(recurse=False)).get(leaf)
+        if buffer is not None:
+            setattr(modules[owner], leaf, buffer.to(place))
     # Frozen base in its load dtype: peft's prepare_model_for_kbit_training would cast every
     # unquantized tensor, the large embeddings included, to float32.
     for parameter in model.parameters():
@@ -497,8 +755,19 @@ def _load_base(base: Path, hp: Hyperparameters) -> tuple[object, LoadInfo]:
     torch.manual_seed(hp.seed)
     model = get_peft_model(model, config)
     info = LoadInfo(
-        mode=mode, architecture=name, weight_bytes=size, free_bytes=free, total_bytes=total
+        mode=mode,
+        architecture=name,
+        weight_bytes=size,
+        free_bytes=free,
+        total_bytes=total,
+        host_modules=tuple(held),
+        peak_allocated_at_load=torch.cuda.max_memory_allocated(),
+        peak_reserved_at_load=torch.cuda.max_memory_reserved(),
+        # KiB on Linux, where the trainer image runs.
+        peak_host_bytes_at_load=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
     )
+    # The step's peak is then its own, not the load's.
+    torch.cuda.reset_peak_memory_stats()
     return model, info
 
 
@@ -537,8 +806,34 @@ def _smoke(base: Path, tokens: int) -> int:
     if not torch.cuda.is_available():
         print("smoke: FAIL no CUDA device")
         return 1
+
+    def print_peaks(label: str) -> None:
+        print(
+            f"{label} {_gib(torch.cuda.max_memory_allocated())} allocated, "
+            f"{_gib(torch.cuda.max_memory_reserved())} reserved"
+        )
+
     tokenizer = load_tokenizer(base)
-    model, info = _load_base(base, HYPERPARAMETERS)
+    try:
+        model, info = _load_base(base, HYPERPARAMETERS)
+    except torch.cuda.OutOfMemoryError:
+        print("smoke: FAIL out of GPU memory while loading, capped at the memory free at load")
+        print_peaks("smoke: peak at load")
+        return 1
+    print(f"smoke: load {info.mode} ({info.architecture})")
+    print(
+        f"smoke: weights {_gib(info.weight_bytes)}, free at load {_gib(info.free_bytes)} "
+        f"of {_gib(info.total_bytes)}, allocator capped there"
+    )
+    for held in info.host_modules:
+        print(f"smoke: host memory {held.name} on {held.device}, {held.dtype}")
+    if not info.host_modules:
+        print("smoke: host memory none")
+    print(
+        f"smoke: peak at load {_gib(info.peak_allocated_at_load)} allocated, "
+        f"{_gib(info.peak_reserved_at_load)} reserved, "
+        f"host resident {_gib(info.peak_host_bytes_at_load)}"
+    )
     text = "The kitchen light is on and the alarm for work rings at seven. "
     ids = _encode(tokenizer, text)
     while len(ids) < tokens:
@@ -550,28 +845,37 @@ def _smoke(base: Path, tokens: int) -> int:
     optimizer = torch.optim.AdamW(
         [p for p in model.parameters() if p.requires_grad], lr=HYPERPARAMETERS.learning_rate
     )
-    loss = _example_loss(model, ids, mask)
-    loss.backward()
-    torch.nn.utils.clip_grad_norm_(
-        [p for p in model.parameters() if p.requires_grad], HYPERPARAMETERS.max_grad_norm
-    )
-    optimizer.step()
-    torch.cuda.synchronize()
+    started = time.monotonic()
+    try:
+        loss = _example_loss(model, ids, mask)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(
+            [p for p in model.parameters() if p.requires_grad], HYPERPARAMETERS.max_grad_norm
+        )
+        optimizer.step()
+        torch.cuda.synchronize()
+    except torch.cuda.OutOfMemoryError:
+        print(f"smoke: FAIL out of GPU memory in the step, capped at {_gib(info.free_bytes)}")
+        print_peaks("smoke: peak in the step")
+        return 1
+    seconds = time.monotonic() - started
     value = loss.item()
+    reserved = torch.cuda.max_memory_reserved()
+    print_peaks("smoke: peak in the step")
+    print(
+        f"smoke: {tokens} tokens, {targets} target positions, loss {value:.4f}, "
+        f"step {seconds:.1f} s"
+    )
     if not math.isfinite(value):
         print(f"smoke: FAIL loss is {value}")
         return 1
+    if spills(peak_reserved_bytes=reserved, free_bytes=info.free_bytes):
+        print(
+            f"smoke: FAIL peak reserved {_gib(reserved)} exceeds the "
+            f"{_gib(info.free_bytes)} free at load"
+        )
+        return 1
     print("smoke: ok")
-    print(f"smoke: load {info.mode} ({info.architecture})")
-    print(
-        f"smoke: weights {_gib(info.weight_bytes)}, free at load {_gib(info.free_bytes)} "
-        f"of {_gib(info.total_bytes)}"
-    )
-    print(
-        f"smoke: peak GPU memory {_gib(torch.cuda.max_memory_allocated())} allocated, "
-        f"{_gib(torch.cuda.max_memory_reserved())} reserved"
-    )
-    print(f"smoke: {tokens} tokens, {targets} target positions, loss {value:.4f}")
     return 0
 
 
@@ -602,6 +906,8 @@ def _train(
     deadline = started + max_hours * 3600
     model, info = _load_base(base, hp)
     print(f"train: load {info.mode} ({info.architecture})")
+    for held in info.host_modules:
+        print(f"train: host memory {held.name} on {held.device}, {held.dtype}")
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=hp.learning_rate, weight_decay=0.0)
     planned = math.ceil(len(kept) * hp.epochs / hp.gradient_accumulation)
@@ -629,49 +935,59 @@ def _train(
             print(f"train: step {steps}/{planned} loss {mean:.4f} at {hours:.2f} h", flush=True)
             window.clear()
 
-    for _epoch in range(hp.epochs):
-        order = list(kept)
-        rng.shuffle(order)
-        for item in order:
-            loss = _example_loss(model, item.input_ids, item.loss_mask)
-            (loss / hp.gradient_accumulation).backward()
-            window.append(loss.item())
-            micro += 1
-            if micro % hp.gradient_accumulation == 0:
-                optimizer_step()
-                if time.monotonic() >= deadline:
-                    stopped_by = "max-hours"
-                    break
-        if stopped_by == "max-hours":
-            break
-    if stopped_by == "epochs" and micro % hp.gradient_accumulation:
-        optimizer_step()
-    gpu_hours = (time.monotonic() - started) / 3600
+    loss = None
+    try:
+        for _epoch in range(hp.epochs):
+            order = list(kept)
+            rng.shuffle(order)
+            for item in order:
+                loss = _example_loss(model, item.input_ids, item.loss_mask)
+                (loss / hp.gradient_accumulation).backward()
+                window.append(loss.item())
+                micro += 1
+                if micro % hp.gradient_accumulation == 0:
+                    optimizer_step()
+                    if time.monotonic() >= deadline:
+                        stopped_by = "max-hours"
+                        break
+            if stopped_by == "max-hours":
+                break
+        if stopped_by == "epochs" and micro % hp.gradient_accumulation:
+            optimizer_step()
+    except torch.cuda.OutOfMemoryError:
+        # The allocator is capped at the memory free at load, so this is where a spill would
+        # have been. The steps done so far are saved, so the run still reports how far it got.
+        stopped_by = "out-of-memory"
+        print(f"train: FAIL out of GPU memory after {steps} of {planned} steps", flush=True)
+    if stopped_by == "out-of-memory":
+        loss = None
+        optimizer.zero_grad(set_to_none=True)
+        torch.cuda.empty_cache()
+    counters = RunCounters(
+        steps=steps,
+        planned=planned,
+        stopped_by=stopped_by,
+        gpu_hours=(time.monotonic() - started) / 3600,
+        peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+        peak_reserved_bytes=torch.cuda.max_memory_reserved(),
+    )
     out.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(out))
-    record = {
-        "hyperparameters": asdict(hp),
-        "load_mode": info.mode,
-        "architecture": info.architecture,
-        "weight_bytes": info.weight_bytes,
-        "free_bytes_at_load": info.free_bytes,
-        "peak_gpu_bytes_allocated": torch.cuda.max_memory_allocated(),
-        "examples_read": len(examples),
-        "examples_trained": len(kept),
-        "examples_refused_longer_than_max_seq": refused,
-        "max_seq": max_seq,
-        "data_file": data.name,
-        "data_sha256": hashlib.sha256(data.read_bytes()).hexdigest(),
-        "optimizer_steps": steps,
-        "planned_steps": planned,
-        "stopped_by": stopped_by,
-        "max_hours": max_hours,
-        "gpu_hours": round(gpu_hours, 4),
-        "llama_cpp_commit": LLAMA_CPP_COMMIT,
-    }
+    record = train_record(
+        info=info,
+        counters=counters,
+        examples_read=len(examples),
+        examples_trained=len(kept),
+        refused=refused,
+        max_seq=max_seq,
+        max_hours=max_hours,
+        data_file=data.name,
+        data_sha256=hashlib.sha256(data.read_bytes()).hexdigest(),
+        hp=hp,
+    )
     (out / "train.json").write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
-    print(f"train: saved {steps} steps to {out} ({stopped_by}, {gpu_hours:.2f} GPU hours)")
-    return 0
+    print(f"train: saved {steps} steps to {out} ({stopped_by}, {counters.gpu_hours:.2f} GPU hours)")
+    return 1 if stopped_by == "out-of-memory" else 0
 
 
 # --- the commands ---------------------------------------------------------------------------

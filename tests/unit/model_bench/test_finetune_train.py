@@ -6,10 +6,16 @@ loader, rendering over a fake tokenizer (the loss mask and the positions whose l
 computed), the `--max-seq` refusal, the `check` arithmetic, the bf16 or 4-bit choice, the LoRA
 target names and the converter's command line. Whether the pinned stack loads and trains E4B is
 H7 step 1's `smoke`.
+
+T14's host-memory parts run on torch alone: the placement rule, `keep_in_host_memory` on a small
+embedding with a `meta` compute device and a fake accelerate hook, the spill verdict and the
+out-of-memory record. Whether transformers accepts the `cpu` mapping, and the real peak, are H7
+step 1b's to show.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import subprocess
 import sys
@@ -600,6 +606,261 @@ def test_convert_refuses_a_directory_without_an_adapter(
     argv = ["convert", "--adapter", str(tmp_path), "--base", "/b", "--out", str(tmp_path / "x")]
     assert tl.main(argv) == 1
     assert "convert: FAIL" in capsys.readouterr().out
+
+
+# --- host memory: the placement rule --------------------------------------------------------
+
+TABLE = "model.language_model.embed_tokens_per_layer"
+
+E4B_TENSORS = [
+    "model.language_model.embed_tokens.weight",
+    "model.language_model.embed_tokens.embed_scale",
+    f"{TABLE}.weight",
+    f"{TABLE}.embed_scale",
+    "model.language_model.layers.0.self_attn.q_proj.weight",
+    "model.language_model.layers.1.mlp.down_proj.weight",
+    "model.language_model.norm.weight",
+    "model.language_model.rotary_emb.inv_freq",
+    "model.language_model.per_layer_projection_scale",
+    "model.vision_tower.encoder.layers.0.self_attn.q_proj.weight",
+    "model.audio_tower.conformer.0.attention.attn.q_proj.weight",
+    "lm_head.weight",
+]
+
+
+def test_placement_puts_the_table_on_the_cpu_and_every_other_module_on_gpu_0() -> None:
+    device_map = tl.host_memory_device_map(E4B_TENSORS)
+    assert device_map == {
+        "model.language_model.embed_tokens": 0,
+        TABLE: "cpu",
+        "model.language_model.layers": 0,
+        "model.language_model.norm": 0,
+        "model.language_model.rotary_emb": 0,
+        "model.language_model.per_layer_projection_scale": 0,
+        "model.vision_tower": 0,
+        "model.audio_tower": 0,
+        "lm_head": 0,
+    }
+    # No root key: every tensor is placed by exactly one entry, the table's by the cpu one.
+    assert "" not in device_map
+    for name in E4B_TENSORS:
+        owners = [k for k in device_map if name == k or name.startswith(k + ".")]
+        assert len(owners) == 1, name
+    assert tl.host_modules(device_map) == (TABLE,)
+
+
+def test_placement_of_a_base_without_the_table_is_todays() -> None:
+    names = [n for n in E4B_TENSORS if not n.startswith(TABLE + ".")]
+    # A module whose name only starts with the table's is not the table.
+    names.append(f"{TABLE}_gate.weight")
+    device_map = tl.host_memory_device_map(names)
+    assert device_map == {"": 0}
+    assert tl.host_modules(device_map) == ()
+
+
+# --- host memory: keep_in_host_memory ---------------------------------------------------------
+
+
+def test_keep_in_host_memory_keeps_the_weight_on_the_cpu_and_moves_the_output() -> None:
+    torch = pytest.importorskip("torch")
+    module = torch.nn.Embedding(16, 4)
+    tl.keep_in_host_memory(module, "meta")
+    assert module.weight.device.type == "cpu"
+    assert module.weight.dtype == torch.bfloat16
+    ids = torch.tensor([[1, 5, 15]])
+    out = module(ids)
+    assert out.device.type == "meta"
+    assert tuple(out.shape) == (1, 3, 4)
+    assert module.weight.device.type == "cpu"
+
+
+class Spy:
+    """A tensor stand-in that records each `.to()` call."""
+
+    def __init__(self) -> None:
+        self.moves: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def to(self, *args: object, **kwargs: object) -> Spy:
+        self.moves.append((args, kwargs))
+        return self
+
+
+def test_the_pre_hook_moves_the_token_ids_to_the_cpu() -> None:
+    ids = Spy()
+    args, kwargs = tl._ids_to_host(None, (ids,), {})
+    assert args == (ids,)
+    assert kwargs == {}
+    assert ids.moves == [(("cpu",), {})]
+
+
+class FakeHook:
+    """What `keep_in_host_memory` reads of accelerate's offload hook."""
+
+    def __init__(self, weights_map: dict) -> None:
+        self.weights_map = weights_map
+        self.detached: list[object] = []
+
+    def detach_hook(self, module: object) -> object:
+        self.detached.append(module)
+        return module
+
+
+def _offloaded(torch: object, weights_map: dict) -> tuple[object, FakeHook]:
+    """An embedding as accelerate's offload hook leaves it: weight on meta, forward wrapped."""
+    module = torch.nn.Embedding(16, 4, device="meta")
+    hook = FakeHook(weights_map)
+    module._hf_hook = hook
+    module._old_forward = module.forward
+
+    def wrapped(*args: object, **kwargs: object) -> object:
+        raise AssertionError("accelerate's forward wrapper ran")
+
+    module.forward = wrapped
+    return module, hook
+
+
+def test_hook_removal_restores_the_forward_and_a_meta_weight_from_the_map() -> None:
+    torch = pytest.importorskip("torch")
+    data = torch.randn(16, 4)
+    module, hook = _offloaded(torch, {"weight": data})
+    tl.keep_in_host_memory(module, "meta")
+    assert hook.detached == [module]
+    assert "_hf_hook" not in vars(module)
+    assert "_old_forward" not in vars(module)
+    assert module.weight.device.type == "cpu"
+    assert module.weight.dtype == torch.bfloat16
+    assert torch.equal(module.weight, data.to(torch.bfloat16))
+    out = module(torch.tensor([3, 4]))
+    assert out.device.type == "meta"
+
+
+def test_hook_removal_raises_when_no_data_is_left() -> None:
+    torch = pytest.importorskip("torch")
+    module, _ = _offloaded(torch, {})
+    with pytest.raises(tl.HostMemoryError, match="no data"):
+        tl.keep_in_host_memory(module, "meta")
+    bare = torch.nn.Embedding(16, 4, device="meta")
+    with pytest.raises(tl.HostMemoryError, match="no data"):
+        tl.keep_in_host_memory(bare, "meta")
+
+
+def test_hook_removal_raises_on_data_not_of_the_modules_shape() -> None:
+    torch = pytest.importorskip("torch")
+    module, _ = _offloaded(torch, {"weight": torch.randn(16, 3)})
+    with pytest.raises(tl.HostMemoryError, match="shape"):
+        tl.keep_in_host_memory(module, "meta")
+
+
+# --- the spill verdict and the out-of-memory record -------------------------------------------
+
+
+def test_spill_verdict_is_over_at_one_byte_above_the_free_memory_at_load() -> None:
+    free = 10 * GIB
+    assert tl.spills(peak_reserved_bytes=free - 1, free_bytes=free) is False
+    assert tl.spills(peak_reserved_bytes=free, free_bytes=free) is False
+    assert tl.spills(peak_reserved_bytes=free + 1, free_bytes=free) is True
+
+
+def load_info(**overrides: object) -> tl.LoadInfo:
+    fields: dict = {
+        "mode": "4-bit",
+        "architecture": "Gemma4ForConditionalGeneration",
+        "weight_bytes": 15 * GIB,
+        "free_bytes": 10 * GIB,
+        "total_bytes": 12 * GIB,
+        "host_modules": (tl.HostModule(name=TABLE, device="cpu", dtype="bfloat16"),),
+        "peak_allocated_at_load": 4 * GIB,
+        "peak_reserved_at_load": 5 * GIB,
+        "peak_host_bytes_at_load": 11 * GIB,
+    }
+    fields.update(overrides)
+    return tl.LoadInfo(**fields)
+
+
+def test_the_out_of_memory_record_carries_the_steps_done_and_the_peaks() -> None:
+    counters = tl.RunCounters(
+        steps=12,
+        planned=90,
+        stopped_by="out-of-memory",
+        gpu_hours=0.5,
+        peak_allocated_bytes=9 * GIB,
+        peak_reserved_bytes=10 * GIB,
+    )
+    record = tl.train_record(
+        info=load_info(),
+        counters=counters,
+        examples_read=400,
+        examples_trained=380,
+        refused=20,
+        max_seq=6144,
+        max_hours=4.0,
+        data_file="examples.jsonl",
+        data_sha256="ab" * 32,
+    )
+    assert record["stopped_by"] == "out-of-memory"
+    assert (record["optimizer_steps"], record["planned_steps"]) == (12, 90)
+    assert record["peak_gpu_bytes_allocated"] == 9 * GIB
+    assert record["peak_gpu_bytes_reserved"] == 10 * GIB
+    assert record["free_bytes_at_load"] == 10 * GIB
+    assert record["host_memory_modules"] == [{"name": TABLE, "device": "cpu", "dtype": "bfloat16"}]
+    assert record["gpu_hours"] == 0.5
+    assert record["examples_refused_longer_than_max_seq"] == 20
+    assert record["hyperparameters"] == dataclasses.asdict(tl.HYPERPARAMETERS)
+    json.dumps(record)
+
+
+def test_train_saves_the_adapter_and_records_an_out_of_memory_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    torch = pytest.importorskip("torch")
+
+    class Model(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lora = torch.nn.Parameter(torch.ones(2))
+            self.saved: list[str] = []
+
+        def save_pretrained(self, path: str) -> None:
+            self.saved.append(path)
+
+    model = Model()
+    micro = 0
+
+    def fake_loss(model: object, input_ids: object, loss_mask: object) -> object:
+        nonlocal micro
+        micro += 1
+        if micro > tl.HYPERPARAMETERS.gradient_accumulation:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        return model.lora.sum()
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    # With CUDA reported, AdamW asks whether a graph capture is underway; there is no driver.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *a, **k: 7)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda *a, **k: 8)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(tl, "_load_base", lambda base, hp: (model, load_info()))
+    monkeypatch.setattr(tl, "_example_loss", fake_loss)
+    data = write_jsonl(tmp_path / "e.jsonl", [example_object()])
+    kept = [tl.Rendered(id=f"e{n}", input_ids=(1, 2), prompt_len=1) for n in range(20)]
+    out = tmp_path / "adapter"
+    code = tl._train(
+        base=tmp_path,
+        data=data,
+        out=out,
+        max_hours=1.0,
+        max_seq=6144,
+        examples=[one_example()],
+        kept=kept,
+        refused=0,
+    )
+    assert code == 1
+    assert model.saved == [str(out)]
+    record = json.loads((out / "train.json").read_text(encoding="utf-8"))
+    assert record["stopped_by"] == "out-of-memory"
+    assert record["optimizer_steps"] == 1
+    assert record["peak_gpu_bytes_reserved"] == 8
+    assert "train: FAIL out of GPU memory" in capsys.readouterr().out
 
 
 # --- the import contract ----------------------------------------------------------------------
