@@ -1,6 +1,7 @@
 """The committed capability tool-call eval harness (`scripts/model_bench/capability_tools`).
 
-Every test runs on the scripted transport over the fixture world: no network, no model.
+Every test runs a production turn over the fixture world, against the scripted server: no
+network, no model.
 """
 
 from __future__ import annotations
@@ -13,12 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from backend.chat.conversation_handler import (
-    _STATIC_IDENTITY_HEADER,
-    _STATIC_SYSTEM_TEMPLATE_BODY,
-    KNOWLEDGE_TOOL_SCHEMAS,
-)
+from backend.chat.conversation_handler import KNOWLEDGE_TOOL_SCHEMAS
 from scripts.model_bench.capability_tools import harness as h
+from scripts.model_bench.capability_tools import production_turn as pt
 
 PACKAGE = Path(h.__file__).parent
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -44,14 +42,14 @@ def _authored() -> dict[str, h.Case]:
 
 
 def _flow(case: h.Case, replies: list[object], *, discovery: bool = False) -> h.Run:
-    send, _bodies, left = h.scripted(replies)
-    run = asyncio.run(h.run_case(send, case, arm="test", discovery=discovery))
-    assert left == [], "every scripted reply is used"
+    server = pt.ScriptedServer(replies)
+    run = asyncio.run(h.run_case(server, case, arm="test", discovery=discovery))
+    assert server.replies == [], "every scripted reply is used"
     return h.score(run, case, discovery=discovery)
 
 
 def _call(*pairs: tuple[str, object], text: str | None = None) -> dict:
-    return h.script_call(*pairs, text=text)
+    return pt.script_call(*pairs, text=text)
 
 
 # -- Case files and the loader -------------------------------------------------------------------
@@ -186,13 +184,11 @@ def test_a_kind_added_to_the_table_alone_is_matched(monkeypatch: pytest.MonkeyPa
 # -- The host, the world and the prompt ----------------------------------------------------------
 
 
-def test_tools_are_the_knowledge_tools_then_the_hosts_surface() -> None:
+def test_the_host_serves_the_production_tools_on_its_surface() -> None:
     async def check() -> None:
         world = await h.build_world()
         try:
-            tools = h.request_tools(world.host)
             surface = world.host.tool_surface()
-            assert tools == [*KNOWLEDGE_TOOL_SCHEMAS, *surface.schemas]
             names = {tool["function"]["name"] for tool in surface.schemas}
             assert {
                 "clock.now",
@@ -202,19 +198,6 @@ def test_tools_are_the_knowledge_tools_then_the_hosts_surface() -> None:
                 "music.play",
             } <= names
             assert "confirmation.decide" in names and surface.index is None
-        finally:
-            await world.close()
-
-    asyncio.run(check())
-
-
-def test_the_system_prompt_is_the_handlers_static_text() -> None:
-    async def check() -> None:
-        world = await h.build_world()
-        try:
-            text = h.system_prompt(world.host)
-            assert text.startswith(_STATIC_IDENTITY_HEADER + _STATIC_SYSTEM_TEMPLATE_BODY)
-            assert text.endswith("\n" + world.host.static_sentence())
         finally:
             await world.close()
 
@@ -276,10 +259,10 @@ def test_one_world_every_tool_reads_and_changes() -> None:
 def test_the_seeded_states_show_in_active_now() -> None:
     authored = _authored()
     for cid, words in (("r01", "ring"), ("r07", "ring"), ("p01", "confirmation.decide")):
-        send, bodies, _left = h.scripted(["Okay."])
-        asyncio.run(h.run_case(send, authored[cid], arm="test", discovery=False))
-        user = bodies[0]["messages"][-1]["content"]
-        assert h.ACTIVE_LABEL in user and words in user.casefold()
+        server = pt.ScriptedServer(["Okay."])
+        asyncio.run(h.run_case(server, authored[cid], arm="test", discovery=False))
+        delta = "\n".join(str(m["content"]) for m in server.bodies[0]["messages"][1:])
+        assert "=== ACTIVE NOW ===" in delta and words in delta.casefold()
 
 
 def test_a_failing_case_makes_every_validated_call_unavailable() -> None:
@@ -549,15 +532,14 @@ def test_python_dash_m_still_runs_the_harness() -> None:
     assert "--self-test" in result.stdout
 
 
-def test_the_self_test_runs_on_the_scripted_transport(capsys: pytest.CaptureFixture[str]) -> None:
+def test_the_self_test_runs_on_the_scripted_server(capsys: pytest.CaptureFixture[str]) -> None:
     assert h.main(["--self-test"]) == 0
     assert "self-test: PASS" in capsys.readouterr().out
 
 
 def test_a_run_writes_one_json_line_a_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    replies = ["It's five past two."] * 400
-    send, _bodies, _left = h.scripted(replies)
-    monkeypatch.setattr(h, "http_transport", lambda base_url: send)
+    server = pt.ScriptedServer(["It's five past two."] * 400)
+    monkeypatch.setattr(h, "server_target", lambda base_url: server)
     out = tmp_path / "runs.jsonl"
     code = h.main(["--base-url", "http://127.0.0.1:9", "--cases", "authored", "--out", str(out)])
     assert code == 0
@@ -580,13 +562,13 @@ def test_the_discovery_arm_reports_beside_the_bar(
         _call(("use_tool", {"tool": "climate.set_temperature", "arguments": {"temperature": 21}})),
         "The thermostat is at 21.",
     ]
-    send, _bodies, left = h.scripted(replies)
-    monkeypatch.setattr(h, "http_transport", lambda base_url: send)
+    server = pt.ScriptedServer(replies)
+    monkeypatch.setattr(h, "server_target", lambda base_url: server)
     monkeypatch.setattr(h, "load_named", lambda name: cases)
     out = tmp_path / "runs.jsonl"
     argv = ["--base-url", "http://127.0.0.1:9", "--cases", "authored", "--out", str(out)]
     assert h.main([*argv, "--arms", "standard", "discovery"]) == 0
-    assert left == []
+    assert server.replies == []
     rows = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
     summaries = {row["arm"]: row for row in rows if row["type"] == "summary"}
     assert set(summaries) == {"authored", "authored-discovery"}
