@@ -1,13 +1,16 @@
-"""Guard: the backend build context carries `docker/backend/models.lock` and nothing else new.
+"""Guard: the build context carries the files the Dockerfiles copy from `docker/`, and no others.
 
-The backend Dockerfile copies `docker/backend/models.lock` into the model layer (plan T12), but
-`.dockerignore` excludes the whole `docker/` tree. The lock comes back by the same chained
+The backend Dockerfile copies `docker/backend/models.lock` into the model layer (plan T12), and
+`docker/llm-finetune/train.Dockerfile` copies `docker/llm-finetune/requirements-train.txt`, but
+`.dockerignore` excludes the whole `docker/` tree. Each file comes back by the same chained
 re-include `docker/extraction/requirements.txt` uses: un-exclude the directory, re-exclude
 everything directly inside it, re-include the one file. These tests parse `.dockerignore` with
-Docker's matching rules and check that the lock is in the context while every other path under
-`docker/backend/` (the Dockerfile, a host `.env`, a nested directory) stays out.
+Docker's matching rules and check that the models lock and the trainer's requirements are in the
+context while every other path under `docker/backend/` and `docker/llm-finetune/` (the
+Dockerfile, a host `.env`, a nested directory) stays out, and that every `COPY` source of the
+trainer's Dockerfile is in the context.
 
-Hermetic: parses the file only; no docker build.
+Hermetic: parses the files only; no docker build.
 """
 
 from __future__ import annotations
@@ -23,6 +26,13 @@ DOCKERIGNORE_PATH = REPO_ROOT / ".dockerignore"
 LOCK = "docker/backend/models.lock"
 EXTRACTION_REQUIREMENTS = "docker/extraction/requirements.txt"
 CHAIN = ["!docker/backend/", "docker/backend/*", "!docker/backend/models.lock"]
+TRAIN_DOCKERFILE = REPO_ROOT / "docker" / "llm-finetune" / "train.Dockerfile"
+TRAIN_REQUIREMENTS = "docker/llm-finetune/requirements-train.txt"
+TRAIN_CHAIN = [
+    "!docker/llm-finetune/",
+    "docker/llm-finetune/*",
+    "!docker/llm-finetune/requirements-train.txt",
+]
 
 
 def _translate(pattern: str) -> re.Pattern[str]:
@@ -91,6 +101,44 @@ def _files_under(directory: str) -> list[str]:
     )
 
 
+def _rules() -> list[str]:
+    """`.dockerignore`'s rule lines, stripped, without blanks and comments, in order."""
+    return [
+        line.strip()
+        for line in DOCKERIGNORE_PATH.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+def _copy_sources(dockerfile: Path) -> list[str]:
+    """The context sources of every `COPY` in `dockerfile`, with continuations joined.
+
+    Flags (`--chown=...`) are dropped and the last argument, the destination, is not a source.
+    A `COPY --from=<stage>` reads another stage, not the context, so it contributes nothing.
+    """
+    joined: list[str] = []
+    pending = ""
+    for raw in dockerfile.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not pending and (not line or line.startswith("#")):
+            continue
+        if line.endswith("\\"):
+            pending += line[:-1].strip() + " "
+            continue
+        joined.append(pending + line)
+        pending = ""
+    sources = []
+    for instruction in joined:
+        words = instruction.split()
+        if words[0].upper() != "COPY":
+            continue
+        if any(word.startswith("--from=") for word in words[1:]):
+            continue
+        arguments = [word for word in words[1:] if not word.startswith("--")]
+        sources.extend(source.rstrip("/") for source in arguments[:-1])
+    return sources
+
+
 class TestMatcher:
     """The matcher reproduces the existing rules before it is trusted with the new ones."""
 
@@ -129,25 +177,73 @@ class TestModelsLockContext:
     def test_every_other_path_under_docker_backend_stays_out(self, path: str) -> None:
         assert _excluded(path)
 
-    def test_the_repository_docker_tree_contributes_only_the_two_files(self) -> None:
-        """Of every file under `docker/` in the checkout, only the two re-included ones ship."""
+    def test_the_repository_docker_tree_contributes_only_the_three_files(self) -> None:
+        """Of every file under `docker/` in the checkout, only the three re-included ones ship."""
         files = _files_under("docker")
         assert LOCK in files and "docker/backend/Dockerfile" in files
+        assert TRAIN_REQUIREMENTS in files
 
         included = {path for path in files if not _excluded(path)}
 
-        assert included == {EXTRACTION_REQUIREMENTS, LOCK}
+        assert included == {EXTRACTION_REQUIREMENTS, LOCK, TRAIN_REQUIREMENTS}
 
     def test_the_chain_is_the_only_rule_naming_docker_backend(self) -> None:
         """The three chained lines, in order and after `docker/`, and no other rule, so the
         re-include cannot widen beyond the lock and nothing outside `docker/backend/` moves.
         """
-        lines = [
-            line.strip()
-            for line in DOCKERIGNORE_PATH.read_text(encoding="utf-8").splitlines()
-            if line.strip() and not line.strip().startswith("#")
-        ]
+        lines = _rules()
         naming = [line for line in lines if "docker/backend" in line]
 
         assert naming == CHAIN
         assert lines.index("docker/") < lines.index(CHAIN[0])
+
+
+class TestTrainerRequirementsContext:
+    """`train.Dockerfile` builds from the repository root, so its `COPY` sources must survive
+    `.dockerignore`: the trainer's requirements come back by the chained re-include.
+    """
+
+    def test_requirements_are_in_the_build_context(self) -> None:
+        assert not _excluded(TRAIN_REQUIREMENTS)
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "docker/llm-finetune/train.Dockerfile",
+            "docker/llm-finetune/.env",
+            "docker/llm-finetune/requirements-train.txt.bak",
+            "docker/llm-finetune/README.md",
+            "docker/llm-finetune/sub/requirements-train.txt",
+            "docker/llm-finetune/sub/file.txt",
+        ],
+    )
+    def test_every_other_path_under_docker_llm_finetune_stays_out(self, path: str) -> None:
+        assert _excluded(path)
+
+    def test_the_chain_is_the_only_rule_naming_docker_llm_finetune(self) -> None:
+        """The three chained lines, in order and after `docker/`, and no other rule, so the
+        re-include cannot widen beyond the requirements file.
+        """
+        lines = _rules()
+        naming = [line for line in lines if "docker/llm-finetune" in line]
+
+        assert naming == TRAIN_CHAIN
+        assert lines.index("docker/") < lines.index(TRAIN_CHAIN[0])
+
+    def test_every_copy_source_of_the_trainer_dockerfile_is_in_the_build_context(self) -> None:
+        """A source directory's files ship too, so a later `COPY` of an excluded path fails here
+        rather than at the next `docker build`.
+        """
+        sources = _copy_sources(TRAIN_DOCKERFILE)
+        assert TRAIN_REQUIREMENTS in sources
+
+        missing = []
+        for source in sources:
+            path = REPO_ROOT / source
+            assert path.exists(), f"COPY source {source} is not in the checkout"
+            paths = [source]
+            if path.is_dir():
+                paths += [p for p in _files_under(source) if p.endswith(".py")]
+            missing += [p for p in paths if _excluded(p)]
+
+        assert missing == []

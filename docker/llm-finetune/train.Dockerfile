@@ -5,7 +5,7 @@
 #   docker build -f docker/llm-finetune/train.Dockerfile --build-arg GIT_SHA=<sha>
 #     -t mist-llm-finetune:<sha> .
 # and run with the GPU and no network, the worktree mounted at /work:
-#   docker run --rm --gpus all --network none -v <wt>:/work:ro -v <drafts>/finetune:/finetune
+#   docker run --rm --gpus all --network none -v <wt>:/work:ro -v <ftdir>:/finetune
 #     -w /work mist-llm-finetune:<sha> python -m scripts.model_bench.finetune.train_lora <command>
 #
 # One venv, /opt/venv-finetune, serves training and conversion. llama.cpp's own converter pins
