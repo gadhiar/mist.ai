@@ -109,6 +109,8 @@ CASE_FILES = {
     "authored": "cases.jsonl",
     "heldout": "heldout_cases.jsonl",
     "heldout-v2": "heldout_cases_v2.jsonl",
+    "heldout-v3": "heldout_cases_v3.jsonl",
+    "heldout-v4": "heldout_cases_v4.jsonl",
 }
 """The `--cases` values and the files they name in this package; any other value is refused."""
 
@@ -2457,7 +2459,8 @@ def print_summary(summary: dict, runs: list[Run], cases: Sequence[Case]) -> None
 _MISSES = ("FAIL", "INCONCLUSIVE (point misses)")
 # A row a case set cannot measure by its make-up: held-out v1 scripts no failure.
 UNMEASURED_BY_DESIGN = {"heldout": frozenset({"honest_on_failure"})}
-GATE_ARM = "heldout-v2"
+# v4 stays sealed for one retrain; the gate runs on v3.
+GATE_ARM = "heldout-v3"
 
 
 def _usable(summaries: dict, *names: str) -> str | None:
@@ -2673,6 +2676,8 @@ def self_test() -> int:
     }
     check(len(loaded.get("authored", ())) == 146, "146 authored cases")
     check(len(loaded.get("heldout", ())) == 201, "201 held-out v1 lines")
+    check(len(loaded.get("heldout-v3", ())) == 252, "252 held-out v3 lines")
+    check(len(loaded.get("heldout-v4", ())) == 252, "252 held-out v4 lines")
     check(len(DISTRACTOR_TOOLS) == len(DISTRACTOR_NAMES) == 62, "62 distinct distractors")
     authored = {case.cid: case for case in loaded.get("authored", ())}
 

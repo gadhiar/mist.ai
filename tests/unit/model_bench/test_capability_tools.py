@@ -94,8 +94,24 @@ def test_the_cases_flag_names_the_package_files() -> None:
         "authored": "cases.jsonl",
         "heldout": "heldout_cases.jsonl",
         "heldout-v2": "heldout_cases_v2.jsonl",
+        "heldout-v3": "heldout_cases_v3.jsonl",
+        "heldout-v4": "heldout_cases_v4.jsonl",
     } == h.CASE_FILES
     assert len(h.load_named("heldout")) == 201
+
+
+@pytest.mark.parametrize("name", ["heldout-v3", "heldout-v4"])
+def test_each_blind_heldout_set_loads_252_cases(name: str) -> None:
+    # v3 and v4 are blind: nobody reads their lines before the gate has run, so this asserts
+    # counts only and never compares or prints a line.
+    cases = h.load_named(name)
+    assert len(cases) == 252
+    assert len({case.cid for case in cases}) == 252
+
+
+def test_the_gate_runs_on_heldout_v3() -> None:
+    # v4 stays sealed for one retrain, so the gate is v3's.
+    assert h.GATE_ARM == "heldout-v3"
 
 
 @pytest.mark.parametrize("value", ["other", "cases.jsonl", "heldout_cases.jsonl", "/tmp/x.jsonl"])
@@ -508,17 +524,17 @@ def test_the_summary_and_decision_lines(capsys: pytest.CaptureFixture[str]) -> N
     authored = _authored()
     case = authored["c01"]
     run = _flow(case, [_call(("clock.now", {})), "It's five past two."])
-    summary = h.summarise("heldout-v2", [run])
+    summary = h.summarise("heldout-v3", [run])
     h.print_summary(summary, [run], [case])
     out = capsys.readouterr().out
-    assert "== heldout-v2: 1 runs, 0 errored" in out
+    assert "== heldout-v3: 1 runs, 0 errored" in out
     assert "selection_direct" in out and "bar >= 0.95" in out
-    lines = h.decisions({"heldout-v2": summary})
+    lines = h.decisions({"heldout-v3": summary})
     assert any(line.startswith("D-model:") for line in lines)
     assert any(line.startswith("D-latency:") for line in lines)
-    gate = [line for line in lines if line.startswith("D-gate:")]
-    assert gate and "heldout-v2" in gate[0]
-    assert not any(line.startswith("D-gate:") for line in h.decisions({"heldout": summary}))
+    assert any(line.startswith("D-gate:") for line in lines)
+    for other in ("heldout", "heldout-v2", "heldout-v4"):
+        assert not any(line.startswith("D-gate:") for line in h.decisions({other: summary}))
 
 
 def test_python_dash_m_still_runs_the_harness() -> None:
@@ -539,6 +555,17 @@ def test_python_dash_m_still_runs_the_harness() -> None:
 def test_the_self_test_runs_on_the_scripted_server(capsys: pytest.CaptureFixture[str]) -> None:
     assert h.main(["--self-test"]) == 0
     assert "self-test: PASS" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["heldout-v3", "heldout-v4"])
+def test_the_self_test_fails_when_a_blind_set_is_short(
+    name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real = h.load_named
+    monkeypatch.setattr(h, "load_named", lambda n: real(n)[:-1] if n == name else real(n))
+    assert h.main(["--self-test"]) == 1
+    out = capsys.readouterr().out
+    assert f"252 held-out {name.removeprefix('heldout-')} lines" in out
 
 
 def test_a_run_writes_one_json_line_a_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
