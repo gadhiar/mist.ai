@@ -1121,10 +1121,11 @@ _NON_ERROR_STATUSES = frozenset({"ok", "pending_confirmation"})
 
 # The user side of a decision made on screen, as it enters the session's history. A decision
 # arrives as a button press, not as words, so the entry says so rather than inventing speech;
-# and history keeps its user/assistant alternation, which chat templates require.
+# and history keeps its user/assistant alternation, which chat templates require. The note is
+# wrapped in the context tag, so the model reads it as injected context rather than speech.
 _DECISION_NOTES: dict[str, str] = {
-    "approve": "(Approved on screen.)",
-    "reject": "(Rejected on screen.)",
+    "approve": wrap_context("Approved on screen."),
+    "reject": wrap_context("Rejected on screen."),
 }
 
 
