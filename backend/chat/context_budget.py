@@ -3,12 +3,13 @@
 The conversation prompt is built from three ordered segments: the stable
 prefix (persona block, static system template, MIST.md, user profile; the
 tool schemas travel beside it), the conversation history, and the per-turn
-delta (interruption note, retrieval context, ACTIVE NOW) in the final
-user message. Before Cluster 6 every segment was dumped in full and
-trusted to fit the model's context window. Bug E (43% empty V6 responses)
-traced back to this — persona + retrieval + 30 turns of history consumed
-the model's usable attention past Gemma 4 E4B's effective 8K context, and
-responses went empty.
+delta (date line, interruption note, retrieval context, memory block, the
+`active` part that opens with `Active now:`, spoken register) in the final
+user message or one system message directly before it. Before Cluster 6
+every segment was dumped in full and trusted to fit the model's context
+window. Bug E (43% empty V6 responses) traced back to this — persona +
+retrieval + 30 turns of history consumed the model's usable attention
+past Gemma 4 E4B's effective 8K context, and responses went empty.
 
 Cluster 6 enforces a hard prompt-token budget. The stable prefix and tools
 consume from the top as fixed cost; a reserve of `turn_delta_max_tokens`
@@ -384,11 +385,14 @@ class TurnDeltaPart:
     system message directly before it), so a change in it never invalidates
     the cached prefix of the next prompt. `kind` orders the block inside the
     one `<context>` tag it is rendered in; it adds no label, so `text` says
-    what the block is. `prunable` marks a block the planner may shorten to
-    fit the delta budget (retrieval, memory); the others are charged whole.
-    No producer of `clock` or `memory` parts exists yet. `register` asks a
-    `tts` turn for a short spoken reply; it is in the delta rather than the
-    prefix so that typed and spoken turns share one cached prefix.
+    what the block is. `prunable` is True only for retrieval, the one block
+    the planner shortens to fit the delta budget. The `memory` part must be
+    `prunable=False` (the planner raises otherwise): it is charged to the
+    retrieval allowance, which its fetcher packs it to, and never shortened.
+    The other kinds are charged whole.
+    `register` asks a `tts` turn for a short spoken reply; it is in the
+    delta rather than the prefix so that typed and spoken turns share one
+    cached prefix.
     """
 
     kind: Literal["clock", "interruption", "retrieval", "memory", "active", "register"]
@@ -746,10 +750,11 @@ class ContextBudgetPlanner:
             max_history: Message cap handed to the history strategy as
                 `max_messages`, with `config.history_high_water_factor`.
             delta_parts: The delta parts, as rendered text. All but `memory`
-                are charged whole (interruption note, ACTIVE NOW, spoken
-                register, clock). At most one `memory` part, `prunable=False`,
-                is charged to `retrieval_budget` instead and reported in
-                `memory_used` and `memory_fits`; it is never pruned.
+                are charged whole (clock, interruption note, the `active`
+                part, spoken register). At most one `memory` part,
+                `prunable=False`, is charged to `retrieval_budget` instead
+                and reported in `memory_used` and `memory_fits`; it is never
+                pruned.
 
         Returns:
             BudgetPlan describing what survives the budget, what got pruned,
