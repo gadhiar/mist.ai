@@ -11,6 +11,7 @@ from backend.capabilities.contracts import ActionRecord, OutcomeStatus, ToolOutc
 from backend.capabilities.proposals import ProposalStore, ProposedCall
 from backend.capabilities.replies import (
     OK_TEMPLATES,
+    RAIL_REASONS,
     READ_ITEMS_SPOKEN,
     READ_TEMPLATES,
     SPOKEN_WORDS_MAX,
@@ -19,6 +20,7 @@ from backend.capabilities.replies import (
     ok_summary,
     render_read,
     reply_for,
+    round_end_reply,
     with_address,
 )
 from tests.unit.capabilities.fakes import EmptyArgs, FakeClock
@@ -151,6 +153,85 @@ class TestReplyFor:
 
     def test_byte_identical_for_the_same_records(self):
         assert reply_for(ALL) == reply_for(fresh_copies(ALL))
+
+
+# -- The round-end rail (R1) -------------------------------------------------------------------
+
+PASTA_CANCELLED = record(
+    "ok",
+    "Pasta timer cancelled.",
+    tool="timers.cancel",
+    capability="alarms",
+    args_summary="cancel the pasta timer",
+    call_id="call-4",
+)
+CANCEL_EVERY_ALARM = record(
+    "pending_confirmation",
+    "Waiting for confirmation.",
+    tool="alarms.cancel",
+    capability="alarms",
+    args_summary="cancel every alarm",
+    proposal_id="p-2",
+    call_id="call-5",
+)
+
+
+def rail(reason: str, status: OutcomeStatus = "invalid_args") -> ActionRecord:
+    """A rail's own model-facing outcome, which the round-end reply must not speak."""
+    return record(status, f"Rail summary for {reason}.", reason=reason, call_id=f"rail-{reason}")
+
+
+class TestRoundEndReply:
+    def test_the_rail_reasons_are_the_three_rails(self):
+        assert frozenset({"repeat", "check", "withheld"}) == RAIL_REASONS
+
+    def test_a_held_call_ends_the_round_with_the_question(self):
+        assert round_end_reply([PENDING]) == (
+            "Should I turn off the bedroom lights? Say yes or no."
+        )
+
+    @pytest.mark.parametrize("failed", [UNAVAILABLE, ERROR, DENIED], ids=lambda r: r.outcome.status)
+    def test_each_failure_status_ends_the_round_with_its_sentence(self, failed: ActionRecord):
+        assert round_end_reply([failed]) == reply_for([failed])
+
+    def test_the_failure_sentences_are_the_templates(self):
+        assert round_end_reply([UNAVAILABLE]) == "Lights is unavailable: unreachable."
+        assert round_end_reply([ERROR]) == "That didn't work: timed out after 8 s."
+        assert round_end_reply([DENIED]) == "That action is turned off."
+
+    def test_a_hold_beside_an_ok_call_speaks_both_with_the_question_last(self):
+        assert round_end_reply([CANCEL_EVERY_ALARM, PASTA_CANCELLED]) == (
+            "Pasta timer cancelled. Should I cancel every alarm? Say yes or no."
+        )
+
+    @pytest.mark.parametrize(
+        "records",
+        [[], [OK], [INVALID], [OK, INVALID, CLOCK]],
+        ids=["no records", "ok", "invalid_args", "ok and invalid_args"],
+    )
+    def test_a_round_with_no_hold_or_failure_gives_none(self, records: list[ActionRecord]):
+        assert round_end_reply(records) is None
+
+    @pytest.mark.parametrize("reason", sorted(RAIL_REASONS))
+    def test_a_rail_record_is_left_out_of_the_reply(self, reason: str):
+        assert round_end_reply([rail(reason), PENDING]) == (
+            "Should I turn off the bedroom lights? Say yes or no."
+        )
+
+    @pytest.mark.parametrize("reason", sorted(RAIL_REASONS))
+    def test_a_rail_record_alone_does_not_end_the_round(self, reason: str):
+        assert round_end_reply([rail(reason)]) is None
+        assert round_end_reply([rail(reason), OK]) is None
+
+    def test_a_rail_reason_drops_the_record_whatever_its_status(self):
+        assert round_end_reply([rail("check", "unavailable"), OK]) is None
+
+    def test_a_kept_invalid_args_sentence_stays_beside_a_failure(self):
+        assert round_end_reply([INVALID, ERROR]) == reply_for([INVALID, ERROR])
+
+    def test_byte_identical_for_the_same_records(self):
+        records = [PASTA_CANCELLED, rail("repeat"), ERROR, CANCEL_EVERY_ALARM]
+        assert round_end_reply(records) == round_end_reply(fresh_copies(records))
 
 
 # -- Brief by voice (T25) --------------------------------------------------------------------

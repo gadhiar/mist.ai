@@ -2,7 +2,8 @@
 
 The reply about an action is a template over its outcome rather than model text, so it cannot
 claim an action ran when it did not. It takes only `ActionRecord`s, so proposal decisions and
-the model path can both use it, and the same records always give the same text.
+the model path can both use it, and the same records always give the same text. On the model
+path, `round_end_reply` ends a turn whose tool round held or failed a call.
 
 Brief by voice, depth on request and on screen:
 
@@ -41,6 +42,31 @@ def reply_for(records: Sequence[ActionRecord]) -> str:
     if pending:
         sentences.append(f"Should I {pending}? Say yes or no.")
     return " ".join(sentences)
+
+
+RAIL_REASONS = frozenset({"repeat", "check", "withheld"})
+"""The `reason`s of the rails' own outcomes: repairs addressed to the model, never spoken."""
+
+_ROUND_ENDING = frozenset({_PENDING, "unavailable", "error", "denied"})
+
+
+def round_end_reply(records: Sequence[ActionRecord]) -> str | None:
+    """Render the reply that ends a turn after a tool round that held a call or had one fail.
+
+    Once a round holds a call for the user's yes or a call fails, the turn speaks this
+    template instead of sending the model another pass, so no model text can claim the held
+    or failed call ran. A record whose reason is in `RAIL_REASONS` is left out first: it is a
+    rail talking to the model (a repeat of the waiting call is told to record the answer
+    with `confirmation.decide`), so it neither ends the turn nor reaches the user.
+
+    Returns:
+        `reply_for` over the kept records when any of them is pending, unavailable, an error
+        or denied; None otherwise, and the turn goes on to its next pass.
+    """
+    kept = [r for r in records if r.outcome.reason not in RAIL_REASONS]
+    if not any(r.outcome.status in _ROUND_ENDING for r in kept):
+        return None
+    return reply_for(kept)
 
 
 def _sentence(record: ActionRecord) -> str:

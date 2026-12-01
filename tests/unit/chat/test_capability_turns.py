@@ -28,6 +28,7 @@ from backend.capabilities.contracts import (
     ToolCallResult,
     ToolOutcome,
 )
+from backend.capabilities.replies import reply_for, round_end_reply
 from backend.chat.context_budget import ContextBudgetPlanner, TurnDeltaPart
 from backend.chat.conversation_handler import (
     KNOWLEDGE_TOOL_SCHEMAS,
@@ -149,6 +150,7 @@ class FakeHost:
         self.surface_reads = 0
         self.context_reads: list[str] = []
         self.decide_calls: list[tuple[str, str, str]] = []
+        self.rounds: list[list[ActionRecord]] = []
         self._drain_script = list(drain_script)
 
     def tool_surface(self) -> ToolSurface:
@@ -214,6 +216,13 @@ class FakeHost:
 
     def drain_events(self, session_id: str) -> list[dict[str, object]]:
         return self._drain_script.pop(0) if self._drain_script else []
+
+    def round_reply(self, records: Sequence[ActionRecord]) -> str | None:
+        # The real rule, redacted as the host redacts it, so the handler meets the template
+        # it would meet in production. Each round's records are logged in `rounds`.
+        self.rounds.append(list(records))
+        text = round_end_reply(records)
+        return None if text is None else self.redact(text)
 
 
 class FakeEventStore:
@@ -796,6 +805,232 @@ class TestDispatch:
         assert [c["call"].name for c in host.calls] == ["timers.start"]
         assert complete(events).final_response == "Done."
         assert store.events == []
+
+
+# --- The round-end rail (R1) --------------------------------------------------
+
+CANCEL_OWNERS = {**OWNERS, "timers.cancel": "alarms"}
+HELD_CANCEL = "Should I cancel all timers? Say yes or no."
+
+
+def held_cancel(tool_call: LLMToolCall) -> Awaitable[ToolCallResult]:
+    async def _held() -> ToolCallResult:
+        return result(
+            record(
+                tool="timers.cancel",
+                status="pending_confirmation",
+                summary="Waiting for confirmation.",
+                args_summary="cancel all timers",
+                tool_call_id=tool_call.id,
+            )
+        )
+
+    return _held()
+
+
+def scripted(*records: ActionRecord) -> Script:
+    async def _script(tool_call: LLMToolCall) -> ToolCallResult:
+        return result(*records)
+
+    return _script
+
+
+class TestRoundEndRail:
+    """A round that held a call or had one fail ends the turn with the host's template."""
+
+    @pytest.mark.asyncio
+    async def test_a_held_cancel_streams_the_question_and_sends_one_request(self):
+        host = FakeHost(owners=CANCEL_OWNERS)
+        host.scripts["timers.cancel"] = held_cancel
+        handler, provider, store = make_handler(
+            [
+                ScriptedPass(tool_calls=[call("timers.cancel", all=True)]),
+                ScriptedPass(chunks=["All your timers are cancelled."]),
+            ],
+            host=host,
+        )
+
+        events = await collect(handler, "cancel all my timers")
+
+        assert len(provider.calls) == 1
+        assert "".join(t.text for t in tokens(events)) == HELD_CANCEL
+        assert {t.pass_num for t in tokens(events)} == {2}
+        assert complete(events).final_response == HELD_CANCEL
+        assert history(handler)[-1] == ("assistant", HELD_CANCEL)
+        assert [e.system_response for e in store.events] == [HELD_CANCEL]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["unavailable", "error", "denied"])
+    async def test_a_failed_call_streams_its_failure_sentence_and_sends_one_request(
+        self, status: Literal["unavailable", "error", "denied"]
+    ):
+        failed = record(status=status, summary="Nothing changed.", reason="hub offline")
+        host = FakeHost()
+        host.scripts["timers.start"] = scripted(failed)
+        handler, provider, _store = make_handler(
+            [
+                ScriptedPass(tool_calls=[call("timers.start", minutes=10)]),
+                ScriptedPass(chunks=["Your timer is set."]),
+            ],
+            host=host,
+        )
+
+        events = await collect(handler)
+
+        assert len(provider.calls) == 1
+        assert complete(events).final_response == reply_for([failed])
+        assert history(handler)[-1] == ("assistant", reply_for([failed]))
+
+    @pytest.mark.asyncio
+    async def test_the_template_is_the_hosts_redacted_text(self):
+        failed = record(status="error", summary="Nothing changed.", reason=f"bad {SECRET}")
+        host = FakeHost()
+        host.scripts["timers.start"] = scripted(failed)
+        handler, _provider, _store = make_handler(
+            [ScriptedPass(tool_calls=[call("timers.start")]), ScriptedPass(chunks=["Done."])],
+            host=host,
+        )
+
+        events = await collect(handler)
+
+        assert complete(events).final_response == "That didn't work: bad ***."
+
+    @pytest.mark.asyncio
+    async def test_text_streamed_before_the_calls_stays(self):
+        host = FakeHost(owners=CANCEL_OWNERS)
+        host.scripts["timers.cancel"] = held_cancel
+        handler, provider, _store = make_handler(
+            [
+                ScriptedPass(chunks=["One moment."], tool_calls=[call("timers.cancel", all=True)]),
+                ScriptedPass(chunks=["Cancelled."]),
+            ],
+            host=host,
+        )
+
+        events = await collect(handler, "cancel all my timers")
+
+        assert len(provider.calls) == 1
+        assert [t.pass_num for t in tokens(events)][0] == 1
+        assert complete(events).final_response == f"One moment. {HELD_CANCEL}"
+
+    @pytest.mark.asyncio
+    async def test_a_round_of_ok_calls_continues_to_the_next_pass(self):
+        host = FakeHost()
+        handler, provider, _store = make_handler(
+            [
+                ScriptedPass(
+                    tool_calls=[call("timers.start", "call-1"), call("lights.power", "call-2")]
+                ),
+                ScriptedPass(chunks=["Timer set and lights off."]),
+            ],
+            host=host,
+        )
+
+        events = await collect(handler)
+
+        assert len(provider.calls) == 2
+        assert complete(events).final_response == "Timer set and lights off."
+        assert [[r.tool_call_id for r in records] for records in host.rounds] == [
+            ["call-1", "call-2"]
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_repeat_of_the_waiting_call_alone_continues(self):
+        repeat = record(
+            tool="timers.cancel",
+            status="invalid_args",
+            summary="Not asked again: this question is already waiting.",
+            reason="repeat",
+        )
+        host = FakeHost(owners=CANCEL_OWNERS)
+        host.scripts["timers.cancel"] = scripted(repeat)
+        handler, provider, _store = make_handler(
+            [
+                ScriptedPass(tool_calls=[call("timers.cancel", all=True)]),
+                ScriptedPass(chunks=["Cancelling them now."]),
+            ],
+            host=host,
+        )
+
+        events = await collect(handler, "yes")
+
+        assert len(provider.calls) == 2
+        assert complete(events).final_response == "Cancelling them now."
+
+    @pytest.mark.asyncio
+    async def test_a_hold_in_a_later_round_ends_the_turn_after_that_round(self):
+        host = FakeHost(owners=CANCEL_OWNERS)
+        host.scripts["timers.cancel"] = held_cancel
+        handler, provider, _store = make_handler(
+            [
+                ScriptedPass(tool_calls=[call("timers.start", "call-1")]),
+                ScriptedPass(tool_calls=[call("timers.cancel", "call-2", all=True)]),
+                ScriptedPass(chunks=["Done."]),
+            ],
+            host=host,
+        )
+
+        events = await collect(handler)
+
+        assert len(provider.calls) == 2
+        assert {t.pass_num for t in tokens(events)} == {3}
+        assert complete(events).final_response == HELD_CANCEL
+        assert [len(records) for records in host.rounds] == [1, 1]
+
+    @pytest.mark.asyncio
+    async def test_the_host_sees_the_rounds_records_in_call_order(self):
+        slow_done = asyncio.Event()
+
+        async def _slow(tool_call: LLMToolCall) -> ToolCallResult:
+            await asyncio.sleep(0.01)
+            slow_done.set()
+            return result(record(tool_call_id=tool_call.id))
+
+        async def _fast(tool_call: LLMToolCall) -> ToolCallResult:
+            assert not slow_done.is_set()
+            return result(
+                record(tool="lights.power", capability="lights", tool_call_id=tool_call.id)
+            )
+
+        host = FakeHost()
+        host.scripts["timers.start"] = _slow
+        host.scripts["lights.power"] = _fast
+        handler, _provider, _store = make_handler(
+            [
+                ScriptedPass(
+                    tool_calls=[
+                        call("timers.start", "call-1"),
+                        call("query_vault", "call-2", query="keys"),
+                        call("lights.power", "call-3"),
+                    ]
+                ),
+                ScriptedPass(chunks=["Done."]),
+            ],
+            host=host,
+        )
+
+        await collect(handler)
+
+        assert [[r.tool_call_id for r in records] for records in host.rounds] == [
+            ["call-1", "call-3"]
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_knowledge_only_round_hands_the_host_no_records(self):
+        host = FakeHost()
+        handler, provider, _store = make_handler(
+            [
+                ScriptedPass(tool_calls=[call("query_vault", query="keys")]),
+                ScriptedPass(chunks=["On the hook."]),
+            ],
+            host=host,
+        )
+
+        events = await collect(handler, "where are my keys")
+
+        assert len(provider.calls) == 2
+        assert host.rounds == [[]]
+        assert complete(events).final_response == "On the hook."
 
 
 # --- Who answered the recorded turn -------------------------------------------

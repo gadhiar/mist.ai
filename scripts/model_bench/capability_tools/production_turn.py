@@ -638,6 +638,10 @@ class RecordingHost:
         """The world's host's in-turn events."""
         return self._host.drain_events(session_id)
 
+    def round_reply(self, records: Sequence[ActionRecord]) -> str | None:
+        """The world's host's round-end template, over records a `fail` case's calls included."""
+        return self._host.round_reply(records)
+
     async def call(
         self,
         session_id: str,
