@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -566,6 +567,41 @@ def test_the_self_test_fails_when_a_blind_set_is_short(
     assert h.main(["--self-test"]) == 1
     out = capsys.readouterr().out
     assert f"252 held-out {name.removeprefix('heldout-')} lines" in out
+
+
+# The numeric variables the turn's configuration parses with `int()` or `float()`.
+TURN_NUMBERS = (
+    "LLM_TEMPERATURE",
+    "LLM_CONVERSATION_TEMPERATURE",
+    "LLM_CONVERSATION_MAX_TOKENS",
+    "LLM_TYPED_MAX_TOKENS",
+    "MIST_TOOL_THINKING_BUDGET",
+    "MIST_VOICE_THINKING_BUDGET_TOKENS",
+    "MIST_VOICE_FIRST_SEGMENT_MIN_CHARS",
+    "LLM_CTX_SIZE",
+)
+
+
+def test_check_config_passes_with_the_turn_numbers_unset(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name in TURN_NUMBERS:
+        monkeypatch.delenv(name, raising=False)
+    assert h.main(["--check-config"]) == 0
+    assert capsys.readouterr().out.strip() == "config: ok"
+
+
+def test_check_config_names_the_failure_without_the_value(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # daily.env's values are private: a bad one reaches `int()` with the value in the
+    # message, so the check prints the exception type and where it was raised, never the text.
+    marker = "MARKER-c0nf1g-7f3a"
+    monkeypatch.setenv("LLM_CONVERSATION_MAX_TOKENS", f"{marker} tokens")
+    assert h.main(["--check-config"]) == 1
+    captured = capsys.readouterr()
+    assert marker not in captured.out + captured.err
+    assert re.fullmatch(r"config: FAIL ValueError \S+\.py:\d+", captured.out.strip())
 
 
 def test_a_run_writes_one_json_line_a_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

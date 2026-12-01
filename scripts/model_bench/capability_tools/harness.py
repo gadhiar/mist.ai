@@ -2739,6 +2739,36 @@ def _lights_ms(text: str) -> tuple[float, float]:
     return p50, p90
 
 
+def check_config() -> int:
+    """Build the turn's configuration and the persona's register line from the environment, as
+    a run does, and print `config: ok` or `config: FAIL <type> <file>:<line>`.
+
+    The environment is daily.env's, and a bad value there fails at `int()` or `float()` with
+    the value in the exception's message, so the failure line carries the exception's type and
+    the last traceback frame only, never the message.
+    """
+    import tempfile
+    import traceback
+
+    from .production_turn import SCRIPTED_URL, register_prompt, turn_config  # it imports this
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="capability-check-config-") as vault_root:
+            turn_config(Path(vault_root), SCRIPTED_URL)
+        register_prompt()
+    except Exception as exc:  # noqa: BLE001 -- any failure is one line that never shows a value
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        path = Path(frame.filename)
+        try:
+            shown = path.resolve().relative_to(PACKAGE_DIR.resolve().parents[2]).as_posix()
+        except ValueError:
+            shown = path.name
+        print(f"config: FAIL {type(exc).__name__} {shown}:{frame.lineno}")
+        return 1
+    print("config: ok")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m scripts.model_bench.capability_tools",
@@ -2757,11 +2787,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--repeats", type=int, default=1, help="runs of each case")
     parser.add_argument("--lights-ms", type=_lights_ms, help="the lights call's own P50,P90 ms")
     parser.add_argument("--self-test", action="store_true", help="scripted checks, no network")
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="build the turn's configuration from the environment; print ok or where it failed",
+    )
     args = parser.parse_args(argv)
     if args.self_test:
         return self_test()
+    if args.check_config:
+        return check_config()
     if not args.base_url or not args.out:
-        parser.error("--base-url and --out are required unless --self-test")
+        parser.error("--base-url and --out are required unless --self-test or --check-config")
     if args.repeats < 1:
         parser.error("--repeats is at least 1")
     global LIGHTS_MS
