@@ -68,9 +68,11 @@ TRAIN_NAMES = WorldNames(
     work_label="carpool",
     saved_label="rowing",
     timer_label="flapjack",
+    speakers=(("Parlour", "living room"), ("galley radio", "kitchen"), ("studio laptop", "office")),
 )
-"""The training world's names: no light name or label is one of `GATE_NAMES`'s, and none
-appears in a case file's text, so a memorised name cannot score on the gate."""
+"""The training world's names: no light name, speaker or label is one of `GATE_NAMES`'s, and
+no light name or label appears in a case file's text, so a memorised name cannot score on the
+gate. Three speakers against the gate's two, so the adapter does not learn a fixed count."""
 
 PHRASINGS = Path(__file__).parent / "train_phrasings.jsonl"
 PHRASING_KEYS = frozenset({"id", "text", "voice", "tier", "state", "history", "calls"})

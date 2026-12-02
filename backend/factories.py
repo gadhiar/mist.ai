@@ -65,6 +65,7 @@ from backend.capabilities.mcp.connection import BackoffPolicy, McpConnection
 from backend.capabilities.mcp.transport import McpTransport
 from backend.capabilities.music.capability import MusicCapability
 from backend.capabilities.music.spotify_api import SpotifyAccounts, SpotifyApi, SpotifyTokenManager
+from backend.capabilities.music.spotify_players import SpotifyConnectPlayers
 from backend.capabilities.music.token_store import SpotifyTokenStore
 from backend.capabilities.policy import PolicyTable
 from backend.capabilities.power import PowerState, TierProviders
@@ -1678,8 +1679,8 @@ def build_capability_host(
         clock: The host's and every capability's clock.
         embedder: For the host's `find_tools` ranking; None ranks `find_tools` by word
             overlap alone.
-        token_counter: Counts catalog tokens for the host's tool surface and the lights
-            target description.
+        token_counter: Counts catalog tokens for the host's tool surface and the lights and
+            music target descriptions.
         transport_factory: Builds a Home Assistant MCP transport from the URL and token; None
             uses the MCP SDK transport, imported here so a missing `mcp` package costs only
             lights.
@@ -1695,7 +1696,8 @@ def build_capability_host(
             `here` in an alarm or timer's `ring_on`. None leaves every call whose context names
             no endpoint on the default turn endpoint, `desktop`.
         area_of: A room device's area, for an untargeted lights power or adjust call from that
-            device; None leaves such a call on `MIST_LIGHTS_DEFAULT_TARGET`.
+            device, and for the speaker an untargeted music play from it uses; None leaves
+            such a call on `MIST_LIGHTS_DEFAULT_TARGET` or `MIST_SPOTIFY_DEVICE`.
 
     Returns:
         A build with a host and no reason, or no host and the reason.
@@ -1789,11 +1791,15 @@ def build_capability_host(
             tokens = SpotifyTokenManager(
                 store=token_store, accounts=accounts, registry=secret_registry, clock=clock
             )
+            api = SpotifyApi(http, tokens)
             capabilities.append(
                 MusicCapability(
-                    SpotifyApi(http, tokens),
-                    device_name=config.music.spotify_device,
+                    api,
+                    SpotifyConnectPlayers(api),
                     clock=clock,
+                    counter=token_counter,
+                    default_speaker=config.music.spotify_device,
+                    area_of=area_of,
                     token_store=token_store,
                 )
             )

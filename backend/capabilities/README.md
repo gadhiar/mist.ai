@@ -1,7 +1,7 @@
 # Capabilities
 
 This package is how MIST acts on the world: she keeps the time, sets alarms and timers, switches
-lights through Home Assistant, and controls music through Spotify. Each of these is a
+lights through Home Assistant, and plays music from Spotify on speakers. Each of these is a
 capability, and each capability offers a few tools. The model chooses every call: capability
 tools are native tool calls of the main chat pass, beside the knowledge tools. One
 `CapabilityHost` (`host.py`) admits, decides, runs and logs every call, so one validation step,
@@ -256,9 +256,10 @@ Every capability must degrade offline. While a capability is `unavailable` or `d
 host's status gate answers each of its calls `unavailable` with the status reason, before policy
 and without calling it. A capability whose provider fails during a call returns an
 `unavailable` outcome rather than raising: lights catches the MCP connection's errors
-(`lights/capability.py::LightsCapability.invoke`), and music marks Spotify `unreachable`,
-`unavailable` for 60 s and then `degraded` so the next call can find out whether it is back
-(`music/capability.py`). Alarms, timers and the clock need no network and keep working.
+(`lights/capability.py::LightsCapability.invoke`), and music marks a provider's `unreachable`
+(`music/players.py::MusicPlayers`, raised as `MusicPlayerError`) `unavailable` for 60 s and
+then `degraded` so the next call can find out whether it is back (`music/capability.py`).
+Alarms, timers and the clock need no network and keep working.
 `tests/unit/capabilities/test_offline_degradation.py` holds this for the assembled host.
 
 ### Tests with fakes
@@ -421,7 +422,7 @@ unset. `.env.example` documents each with its default.
 | `MIST_SPOTIFY_CLIENT_ID` | unset | Spotify PKCE client; music is built only with it. |
 | `MIST_SPOTIFY_REDIRECT_URI` | `http://127.0.0.1:8888/callback` | The authorization redirect. |
 | `MIST_SPOTIFY_TOKEN_PATH` | `data/secrets/spotify_token.json` | The token file. |
-| `MIST_SPOTIFY_DEVICE` | unset | Where playback goes when no device is active. |
+| `MIST_SPOTIFY_DEVICE` | unset | The speaker a call uses when nothing else names one. |
 
 Six variables configured the removed keyword router, decoder and fast path:
 `MIST_CAPABILITY_FAST_PATH`, `MIST_CAPABILITY_DECODE_TIMEOUT_S`, `MIST_CAPABILITY_WAKE_WORDS`,

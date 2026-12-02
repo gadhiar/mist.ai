@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from backend.capabilities.music.players import PlayerState, Speaker
 from backend.chat.context_tag import CONTEXT_OPEN
 from backend.chat.conversation_handler import KNOWLEDGE_TOOL_SCHEMAS, clock_part
 from scripts.model_bench.capability_tools import harness as h
@@ -220,6 +221,111 @@ def test_the_host_serves_the_production_tools_on_its_surface() -> None:
             await world.close()
 
     asyncio.run(check())
+
+
+GATE_PLAY_TARGET = (
+    'A speaker or room by name, only when the user names one: "desktop", "Living Room". Leave'
+    " out for the music playing now, or the room the user is speaking from."
+)
+
+
+def test_the_world_serves_the_frozen_music_tools() -> None:
+    async def check() -> dict[str, dict]:
+        world = await h.build_world()
+        try:
+            surface = world.host.tool_surface()
+            return {
+                tool["function"]["name"]: tool["function"]
+                for tool in surface.schemas
+                if tool["function"]["name"].startswith("music.")
+            }
+        finally:
+            await world.close()
+
+    music = asyncio.run(check())
+    assert list(music) == ["music.play", "music.control", "music.volume", "music.now_playing"]
+    play = music["music.play"]["parameters"]["properties"]
+    assert play["target"]["description"] == GATE_PLAY_TARGET
+    assert "device" not in play
+    assert music["music.volume"]["description"] == (
+        "Set the music volume to a level, or turn it up or down."
+    )
+    assert music["music.now_playing"]["description"] == (
+        "Report what music is playing now and where, or that nothing is."
+    )
+
+
+def test_the_gate_worlds_players_are_its_two_speakers() -> None:
+    players = h.FixturePlayers(h.GATE_NAMES)
+    assert h.GATE_NAMES.speakers == (("Living Room", "living room"), ("desktop", "office"))
+    assert players.speakers() == (
+        Speaker("Living Room", "living room"),
+        Speaker("desktop", "office"),
+    )
+    assert h.MUSIC_DEVICE == "desktop"
+
+
+def _music_after_seed(state: str | None) -> tuple[PlayerState | None, str, str]:
+    async def check() -> tuple[PlayerState | None, str, str]:
+        world = await h.build_world()
+        try:
+            await h.seed_world(world, state)
+            now = await world.call("music.now_playing", {})
+            return await world.music.state(), now, world.host.turn_context(h.SESSION) or ""
+        finally:
+            await world.close()
+
+    return asyncio.run(check())
+
+
+def test_with_no_state_the_music_is_paused_at_40_with_nothing_loaded() -> None:
+    player, now, active = _music_after_seed(None)
+    assert player == PlayerState(
+        speaker=Speaker("desktop", "office"),
+        is_playing=False,
+        item=None,
+        volume_pct=40,
+        progress_ms=0,
+    )
+    assert json.loads(now)["summary"] == "Nothing is playing."
+    assert "music" not in active.casefold() and "playing" not in active.casefold()
+
+
+def test_music_playing_plays_a_fixture_track_on_that_speaker_at_40() -> None:
+    assert "music_playing" in h.STATES
+    player, now, active = _music_after_seed("music_playing")
+    assert player is not None and player.item is not None
+    assert (player.speaker, player.is_playing, player.volume_pct) == (
+        Speaker("desktop", "office"),
+        True,
+        40,
+    )
+    assert json.loads(now)["status"] == "ok"
+    assert json.loads(now)["summary"].startswith("Playing ")
+    # Music adds no turn context: the model learns that music plays only by asking.
+    assert "music" not in active.casefold() and "playing" not in active.casefold()
+
+
+def test_a_world_plays_skips_and_turns_down_on_its_players() -> None:
+    async def check() -> tuple[list[str], PlayerState | None]:
+        world = await h.build_world()
+        try:
+            await h.seed_world(world, None)
+            statuses = []
+            for name, args in (
+                ("music.play", {"query": "so what", "target": "the living room"}),
+                ("music.control", {"action": "next"}),
+                ("music.volume", {"change": "down"}),
+            ):
+                statuses.append(json.loads(await world.call(name, args))["status"])
+            return statuses, await world.music.state()
+        finally:
+            await world.close()
+
+    statuses, player = asyncio.run(check())
+    assert statuses == ["ok", "ok", "ok"]
+    assert player is not None
+    assert (player.speaker.name, player.is_playing, player.volume_pct) == ("Living Room", True, 30)
 
 
 def test_the_seeded_question_is_answered_from_the_case_turn() -> None:

@@ -607,7 +607,7 @@ The `daily.env` rows, all commented out in `daily.env.example`:
 - `MIST_HA_MCP_URL` and `MIST_LIGHTS_DEFAULT_TARGET`: lights is built only with the URL; the
   target is the light or area a command that names none acts on.
 - `MIST_SPOTIFY_CLIENT_ID` and `MIST_SPOTIFY_DEVICE`: music is built only with the client ID;
-  the device is where playback goes when no Spotify device is active.
+  the device is the speaker a call uses when nothing else names one.
 - `MIST_RING_FALLBACK_AFTER_S`: how long past an alarm's time an endpoint that cannot reach the
   backend waits before it rings on its own; 30 when unset, 5 to 300.
 

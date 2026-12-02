@@ -1,28 +1,33 @@
-"""`MusicCapability`: MIST's music contract over the Spotify Web API client.
+"""`MusicCapability`: MIST's music contract over a search client and a `MusicPlayers` provider.
 
 The tools (`music.play`, `music.control`, `music.volume`, `music.now_playing`), their argument
-rules and the spoken summaries belong to MIST; `SpotifyApi` only carries the
-calls. Two Spotify behaviours shape the code here:
+rules and their results belong to MIST, and their text is frozen: a LoRA adapter trains on it,
+and the tool-call gate measures it. Playback goes through `MusicPlayers` (`players.py`), so a
+provider behind that seam (Spotify Connect today, a Sonos room later) changes nothing the model
+reads; search stays on the Spotify Web API.
 
-- A player command with no active device fails with `no_active_device`, which is the normal
-  state of an account whose apps are all idle. The capability then moves playback to
-  `MIST_SPOTIFY_DEVICE` once and retries, so "play some jazz" works from a cold start.
-- The host refuses every call while a capability's status is `unavailable`, and this capability
-  has no supervisor that could notice Spotify coming back. So `not_authorized`,
-  `premium_required` and `unreachable` read `unavailable` only for `RECHECK_AFTER_S` after the
-  failure, then `degraded` until a call succeeds: the next call is let through to find out.
+The capability decides which speaker a call uses. A named target matches a speaker by name,
+then by area. With no target, `music.play` with a query uses the speaker playing now, else the
+speaker in the speaking endpoint's area, else `default_speaker`; every other call passes None,
+the speaker the provider's state names.
+
+The host refuses every call while a capability's status is `unavailable`, and this capability
+has no supervisor that could notice the music service coming back. So `not_authorized`,
+`premium_required` and `unreachable` read `unavailable` only for `RECHECK_AFTER_S` after the
+failure, then `degraded` until a call succeeds: the next call is let through to find out.
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+import json
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal, TypeVar
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from backend.errors import SpotifyApiError, SpotifyAuthError, SpotifyError
+from backend.errors import MusicPlayerError, SpotifyAuthError, SpotifyError
 
 from ..clock import Clock
 from ..contracts import (
@@ -33,17 +38,14 @@ from ..contracts import (
     ToolSpec,
 )
 from ..replies import SPOKEN_WORDS_MAX, ok_summary, render_read
-from .spotify_api import (
-    SEARCH_KINDS,
-    PlaybackState,
-    SearchItem,
-    SearchKind,
-    SearchResults,
-    SpotifyApi,
-    SpotifyDevice,
-    SpotifyRateLimitedError,
-)
+from ..schema import quote_names, to_function_schema
+from .players import MusicPlayers, Speaker
+from .spotify_api import SEARCH_KINDS, SearchItem, SearchKind, SearchResults, SpotifyApi
+from .spotify_players import music_player_error
 from .token_store import NOT_AUTHORIZED, SpotifyTokenStore, not_authorized
+
+if TYPE_CHECKING:
+    from backend.chat.context_budget import TokenCounter
 
 PLAY = "music.play"
 CONTROL = "music.control"
@@ -51,39 +53,57 @@ VOLUME = "music.volume"
 NOW_PLAYING = "music.now_playing"
 
 RECHECK_AFTER_S = 60.0
-"""How long a Spotify outage keeps the status `unavailable` before a call may try again."""
+"""How long a music outage keeps the status `unavailable` before a call may try again."""
 
 VOLUME_STEP_PCT = 10
 """How far "volume up" or "volume down" moves the level, in percentage points."""
 
-KNOWN_DEVICES_NAMED = 10
-"""How many device names an unknown-device answer lists."""
+KNOWN_SPEAKERS_NAMED = 10
+"""How many speaker names an unknown-speaker answer lists."""
 
 SEARCH_LIMIT = 5
 """Hits asked for per kind; more than one, because Spotify returns null playlist entries."""
 
-NO_ACTIVE_DEVICE = "no_active_device"
+REFINE_ALLOWANCE_TOKENS = 80
+"""The most tokens the play target's speaker list may add, over `music.play`'s undescribed
+parameters."""
+
+NO_ACTIVE_PLAYER = "no_active_player"
 NO_RESULTS = "no_results"
-UNKNOWN_DEVICE = "unknown device"
+UNKNOWN_SPEAKER = "unknown_speaker"
+REJECTED = "rejected"
+RATE_LIMITED = "rate_limited"
+
+_TARGET_LEAD = "A speaker or room by name, only when the user names one"
+_PLAY_TARGET_TAIL = ". Leave out for the music playing now, or the room the user is speaking from."
+PLAY_TARGET_DESCRIPTION = f"{_TARGET_LEAD}{_PLAY_TARGET_TAIL}"
+"""The play target description until the speaker list loads; `refine_schema` then names them."""
+TARGET_DESCRIPTION = f"{_TARGET_LEAD}; leave out for the music playing now."
+"""The control and volume target description, which never lists the speakers."""
 
 # The reasons that mean no call can work until something outside MIST changes.
-_OUTAGE_REASONS = frozenset({"premium_required", "unreachable"})
 _OUTAGE_SUMMARIES = {
     "premium_required": "Spotify needs a Premium account for that.",
     "unreachable": "Spotify can't be reached right now.",
 }
 _NOT_AUTHORIZED_SUMMARY = "Spotify is not authorized yet."
+_NOTHING_PLAYING = "Nothing is playing, and no speaker was named."
+_CAUSE_UNKNOWN = " refused that or could not be reached; the cause is not known."
+_RATE_LIMITED_SUMMARY = "The music service asked for a pause between requests."
 
 _Action = Literal["pause", "resume", "next", "previous"]
 _Change = Literal["up", "down"]
 _Args = TypeVar("_Args", bound=BaseModel)
-_T = TypeVar("_T")
 
 
 def _clean(value: str | None) -> str | None:
     if value is None:
         return None
     return " ".join(value.split()) or None
+
+
+def _key(text: str) -> str:
+    return " ".join(text.casefold().split())
 
 
 class PlayArgs(BaseModel):
@@ -101,15 +121,9 @@ class PlayArgs(BaseModel):
     kind: SearchKind | None = Field(
         default=None, description="What the query names; leave out to search every kind."
     )
-    device: str | None = Field(
-        default=None,
-        description=(
-            "A Spotify device by name, only when the user names one. Leave out for the device"
-            " in use."
-        ),
-    )
+    target: str | None = Field(default=None, description=PLAY_TARGET_DESCRIPTION)
 
-    @field_validator("query", "device")
+    @field_validator("query", "target")
     @classmethod
     def clean_text(cls, value: str | None) -> str | None:
         """Collapse spacing; a blank value is no value."""
@@ -122,6 +136,13 @@ class ControlArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: _Action
+    target: str | None = Field(default=None, description=TARGET_DESCRIPTION)
+
+    @field_validator("target")
+    @classmethod
+    def clean_text(cls, value: str | None) -> str | None:
+        """Collapse spacing; a blank value is no value."""
+        return _clean(value)
 
 
 class VolumeArgs(BaseModel):
@@ -136,6 +157,13 @@ class VolumeArgs(BaseModel):
         default=None,
         description=f"Up or down by {VOLUME_STEP_PCT} points, when the user gives no level.",
     )
+    target: str | None = Field(default=None, description=TARGET_DESCRIPTION)
+
+    @field_validator("target")
+    @classmethod
+    def clean_text(cls, value: str | None) -> str | None:
+        """Collapse spacing; a blank value is no value."""
+        return _clean(value)
 
     @model_validator(mode="after")
     def require_exactly_one(self) -> VolumeArgs:
@@ -157,16 +185,16 @@ class _Failure:
     at: datetime
 
 
-class _NoFallbackDeviceError(SpotifyApiError):
-    """No device was active and `MIST_SPOTIFY_DEVICE` is unset or not among the devices."""
+@dataclass(slots=True)
+class _Call:
+    """What a failure's result names: the target the model gave, and the speaker it reached."""
 
-    def __init__(self, device_name: str | None) -> None:
-        super().__init__(404, NO_ACTIVE_DEVICE)
-        self.device_name = device_name
+    target: str | None
+    speaker: Speaker | None = None
 
 
 class MusicCapability(Capability):
-    """Plays, controls and reports Spotify playback through `SpotifyApi`.
+    """Plays, controls and reports music through a `MusicPlayers` provider.
 
     `music.play` runs without confirmation by default: starting playback is cheap to undo, and
     asking first made every request take two turns. A policy override can still set it to
@@ -175,30 +203,45 @@ class MusicCapability(Capability):
 
     name = "music"
     description = "Play and control music on Spotify"
+    refine_allowance_tokens = REFINE_ALLOWANCE_TOKENS
 
     def __init__(
         self,
-        api: SpotifyApi,
+        search: SpotifyApi,
+        players: MusicPlayers,
         *,
-        device_name: str | None,
         clock: Clock,
+        counter: TokenCounter,
+        default_speaker: str | None,
+        area_of: Callable[[str], str | None] | None = None,
         token_store: SpotifyTokenStore | None = None,
     ) -> None:
-        """Build the capability; nothing is sent until a call.
+        """Build the capability; nothing is sent until `start` or a call.
 
         Args:
-            api: The Web API client.
-            device_name: `MIST_SPOTIFY_DEVICE`, the device playback moves to when none is
-                active, matched ignoring case; None leaves such a call an error.
+            search: The Web API client, used for `search` only.
+            players: Plays and controls the music on the speakers.
             clock: Times status changes and the recheck window.
+            counter: The catalog's token counter, which measures the play target's speaker
+                list against `refine_allowance_tokens`.
+            default_speaker: `MIST_SPOTIFY_DEVICE`, the speaker a play uses when nothing else
+                names one, matched as a target is; None leaves such a call an error.
+            area_of: The area a room device was registered for, by device name
+                (`DeviceRegistry.area_of`), so a play said to a room device plays on the
+                speaker in that room. None skips that step.
             token_store: When given, `start` reads whether its file exists, so a missing
                 authorization shows in the status before the first call.
         """
-        self._api = api
-        self._device_name = _clean(device_name)
+        self._search = search
+        self._players = players
         self._clock = clock
+        self._counter = counter
+        self._default_speaker = _clean(default_speaker)
+        self._area_of = area_of
         self._token_store = token_store
         self._failure: _Failure | None = None
+        # The speaker names last measured and the target description they gave.
+        self._described: tuple[tuple[str, ...], str | None] = ((), None)
         self._tools = (
             ToolSpec(
                 name=PLAY,
@@ -229,7 +272,7 @@ class MusicCapability(Capability):
             ),
             ToolSpec(
                 name=VOLUME,
-                description="Set the Spotify volume to a level, or turn it up or down.",
+                description="Set the music volume to a level, or turn it up or down.",
                 args_model=VolumeArgs,
                 risk="reversible",
                 default_policy="allow",
@@ -239,7 +282,7 @@ class MusicCapability(Capability):
             ),
             ToolSpec(
                 name=NOW_PLAYING,
-                description="Report what is playing on Spotify now, or that nothing is.",
+                description="Report what music is playing now and where, or that nothing is.",
                 args_model=NowPlayingArgs,
                 risk="read",
                 default_policy="allow",
@@ -254,14 +297,16 @@ class MusicCapability(Capability):
         return self._tools
 
     async def start(self) -> None:
-        """Note a missing token file, so the status says so before any call."""
+        """Note a missing token file, then start the provider's speaker read."""
         store = self._token_store
         if store is not None and not store.path.exists():
             detail = str(not_authorized(f"no Spotify token file at {store.path}"))
             self._failure = _Failure(detail, self._clock.now())
+        await self._players.start()
 
     async def stop(self) -> None:
-        """Hold nothing to release; the HTTP client belongs to the caller."""
+        """Stop the provider; the HTTP client belongs to the caller."""
+        await self._players.stop()
 
     def status(self) -> CapabilityStatus:
         """Return the status from the last call's outcome, with no network call."""
@@ -273,56 +318,62 @@ class MusicCapability(Capability):
             return CapabilityStatus(self.name, "unavailable", failure.reason, now)
         return CapabilityStatus(self.name, "degraded", failure.reason, now)
 
+    def refine_schema(self, tool: str, schema: dict[str, object]) -> dict[str, object]:
+        """Write the known speakers into the `music.play` target description.
+
+        `target` stays a free string, so a speaker added later reaches the model with no schema
+        change. The names come from the provider, so they go through `quote_names`: one JSON
+        string each, without control characters or line breaks, capped at 64 characters. When
+        the whole list would add more than `refine_allowance_tokens` over the tool's
+        undescribed parameters, it names as many as fit and counts the rest ("and N more").
+        """
+        if tool != PLAY:
+            return schema
+        description = self._target_description(_sorted_names(self._players.speakers()))
+        if description is None:
+            return schema
+        return _with_target_description(schema, description)
+
     async def invoke(self, tool: str, args: BaseModel, ctx: InvocationContext) -> ToolOutcome:
-        """Run the call against Spotify and render the outcome.
+        """Run the call on the speakers and render the outcome.
 
         Raises:
             ValueError: `tool` is not one of this capability's tools.
         """
+        call = _Call(target=getattr(args, "target", None))
         try:
             if isinstance(args, PlayArgs) and tool == PLAY:
-                outcome = await self._play(args)
+                outcome = await self._play(args, ctx, call)
             elif isinstance(args, ControlArgs) and tool == CONTROL:
-                outcome = await self._control(args.action, None)
+                outcome = await self._control(args.action, call)
             elif isinstance(args, VolumeArgs) and tool == VOLUME:
-                outcome = await self._volume(args)
+                outcome = await self._volume(args, call)
             elif isinstance(args, NowPlayingArgs) and tool == NOW_PLAYING:
                 outcome = await self._now_playing()
             else:
                 raise ValueError(f"music has no tool {tool!r} taking {type(args).__name__}")
-        except SpotifyAuthError as exc:
-            # The error names the command that authorizes Spotify, which the status surface
-            # shows the user; the tool result carries the reason word alone, so no result
-            # reads as an instruction to the model.
-            return self._outage(str(exc), _NOT_AUTHORIZED_SUMMARY, outcome_reason=NOT_AUTHORIZED)
-        except SpotifyApiError as exc:
-            if exc.reason in _OUTAGE_REASONS:
-                return self._outage(exc.reason, _OUTAGE_SUMMARIES[exc.reason])
-            self._failure = None
-            return _error_outcome(exc)
-        except SpotifyError as exc:
-            self._failure = None
-            return ToolOutcome(
-                status="error",
-                summary="Spotify did not accept that.",
-                reason=str(exc) or type(exc).__name__,
-            )
+        except MusicPlayerError as exc:
+            return self._failed(exc, call)
         self._failure = None
         return outcome
 
     # -- Tools -----------------------------------------------------------------------------
 
-    async def _play(self, args: PlayArgs) -> ToolOutcome:
-        device_id: str | None = None
-        if args.device is not None:
-            resolved = await self._resolve_device(args.device)
-            if isinstance(resolved, ToolOutcome):
-                return resolved
-            device_id = resolved
+    async def _play(self, args: PlayArgs, ctx: InvocationContext, call: _Call) -> ToolOutcome:
+        named: Speaker | None = None
+        if args.target is not None:
+            found = await self._resolve(args.target)
+            if isinstance(found, ToolOutcome):
+                return found
+            named = found
         if args.query is None:
-            return await self._control("resume", device_id)
+            return await self._control("resume", call, named)
         kinds: tuple[SearchKind, ...] = SEARCH_KINDS if args.kind is None else (args.kind,)
-        results = await self._api.search(args.query, kinds=kinds, limit=SEARCH_LIMIT)
+        try:
+            results = await self._search.search(args.query, kinds=kinds, limit=SEARCH_LIMIT)
+        except SpotifyError as exc:
+            # No speaker was asked anything yet, so the result names none.
+            raise music_player_error(exc) from exc
         item = _first_hit(results, kinds)
         if item is None:
             return ToolOutcome(
@@ -330,14 +381,11 @@ class MusicCapability(Capability):
                 summary=f"Nothing on Spotify matches {args.query}.",
                 reason=NO_RESULTS,
             )
-
-        async def play(target: str | None) -> None:
-            if item.kind == "track":
-                await self._api.play(uris=[item.uri], device_id=target)
-            else:
-                await self._api.play(context_uri=item.uri, device_id=target)
-
-        await self._on_device(play, device_id)
+        speaker = named or await self._untargeted(ctx)
+        if speaker is None:
+            raise MusicPlayerError(NO_ACTIVE_PLAYER)
+        call.speaker = speaker
+        await self._players.play(speaker, item)
         return ToolOutcome(
             status="ok",
             summary=_play_summary(item),
@@ -346,17 +394,27 @@ class MusicCapability(Capability):
                 "uri": item.uri,
                 "name": item.name,
                 "artists": list(item.artists),
+                "speaker": speaker.name,
             },
         )
 
-    async def _control(self, action: _Action, device_id: str | None) -> ToolOutcome:
-        calls: dict[str, Callable[[str | None], Awaitable[None]]] = {
-            "pause": lambda target: self._api.pause(device_id=target),
-            "resume": lambda target: self._api.play(device_id=target),
-            "next": lambda target: self._api.next(device_id=target),
-            "previous": lambda target: self._api.previous(device_id=target),
+    async def _control(
+        self, action: _Action, call: _Call, speaker: Speaker | None = None
+    ) -> ToolOutcome:
+        if speaker is None and call.target is not None:
+            found = await self._resolve(call.target)
+            if isinstance(found, ToolOutcome):
+                return found
+            speaker = found
+        call.speaker = speaker
+        players = self._players
+        commands = {
+            "pause": players.pause,
+            "resume": players.resume,
+            "next": players.next,
+            "previous": players.previous,
         }
-        await self._on_device(calls[action], device_id)
+        await commands[action](speaker)
         summaries = {
             "pause": ok_summary("music.pause"),
             "resume": ok_summary("music.resume"),
@@ -365,28 +423,33 @@ class MusicCapability(Capability):
         }
         return ToolOutcome(status="ok", summary=summaries[action], data={"action": action})
 
-    async def _volume(self, args: VolumeArgs) -> ToolOutcome:
-        change = args.change
-
-        async def set_volume(target: str | None) -> int | None:
-            if args.level_pct is not None:
-                level = args.level_pct
-            else:
-                current = _current_volume(await self._api.playback_state())
-                if current is None:
-                    return None
-                step = VOLUME_STEP_PCT if change == "up" else -VOLUME_STEP_PCT
-                level = min(100, max(0, current + step))
-            await self._api.set_volume(level, device_id=target)
-            return level
-
-        level = await self._on_device(set_volume, None)
-        if level is None:
-            return ToolOutcome(
-                status="error",
-                summary="Spotify does not report this device's volume.",
-                reason="volume_unknown",
-            )
+    async def _volume(self, args: VolumeArgs, call: _Call) -> ToolOutcome:
+        speaker: Speaker | None = None
+        if args.target is not None:
+            found = await self._resolve(args.target)
+            if isinstance(found, ToolOutcome):
+                return found
+            speaker = found
+        call.speaker = speaker
+        if args.level_pct is not None:
+            level = args.level_pct
+        else:
+            state = await self._players.state()
+            # A change steps the level of the speaker playing now; a named speaker that is not
+            # the one `state` reports has nothing playing to turn up or down.
+            if state is None or (
+                speaker is not None and _key(state.speaker.name) != _key(speaker.name)
+            ):
+                raise MusicPlayerError(NO_ACTIVE_PLAYER)
+            if state.volume_pct is None:
+                return ToolOutcome(
+                    status="error",
+                    summary=f"{state.speaker.name} does not report its volume.",
+                    reason="volume_unknown",
+                )
+            step = VOLUME_STEP_PCT if args.change == "up" else -VOLUME_STEP_PCT
+            level = min(100, max(0, state.volume_pct + step))
+        await self._players.set_volume(speaker, level)
         return ToolOutcome(
             status="ok",
             summary=ok_summary("music.volume", percent=level),
@@ -394,24 +457,29 @@ class MusicCapability(Capability):
         )
 
     async def _now_playing(self) -> ToolOutcome:
-        state = await self._api.playback_state()
+        state = await self._players.state()
         if state is None or state.item is None:
             return ToolOutcome(
                 status="ok", summary=ok_summary("music.idle"), data={"is_playing": False}
             )
         item = state.item
         artist = item.artists[0] if item.artists else None
+        # With more than one speaker, the summary says which one ("... on desktop.").
+        where = _speakable(state.speaker.name) if len(self._players.speakers()) > 1 else ""
+        where_words = len(where.split()) + 1 if where else 0
         if state.is_playing:
-            title, fitted_artist = _fit(item.name, artist, prefix_words=1)
+            title, fitted_artist = _fit(item.name, artist, prefix_words=1 + where_words)
             summary = (
                 render_read(NOW_PLAYING, [], title=title, artist=fitted_artist)
                 if fitted_artist
                 else f"Playing {title}."
             )
         else:
-            title, fitted_artist = _fit(item.name, artist, prefix_words=2)
+            title, fitted_artist = _fit(item.name, artist, prefix_words=2 + where_words)
             by = f" by {fitted_artist}" if fitted_artist else ""
             summary = f"Paused on {title}{by}."
+        if where:
+            summary = f"{summary.removesuffix('.')} on {where}."
         return ToolOutcome(
             status="ok",
             summary=summary,
@@ -421,56 +489,95 @@ class MusicCapability(Capability):
                 "artists": list(item.artists),
                 "album": item.album,
                 "uri": item.uri,
-                "device": state.device.name if state.device else None,
+                "speaker": state.speaker.name,
                 "progress_ms": state.progress_ms,
             },
         )
 
-    # -- Devices ---------------------------------------------------------------------------
+    # -- Speakers --------------------------------------------------------------------------
 
-    async def _on_device(
-        self, call: Callable[[str | None], Awaitable[_T]], device_id: str | None
-    ) -> _T:
-        """Run `call`; on `no_active_device`, move playback to the fallback device once.
+    async def _resolve(self, target: str) -> Speaker | ToolOutcome:
+        """Return the speaker a named target means, reading the list once more if needed."""
+        found = _match(self._players.speakers(), target)
+        if found is not None:
+            return found
+        found = _match(await self._players.refresh(), target)
+        if found is not None:
+            return found
+        return self._unknown(target)
 
-        A call that named its device is not moved, because the user chose that device.
+    async def _untargeted(self, ctx: InvocationContext) -> Speaker | None:
+        """Return the speaker a play with a query and no target uses, or None for none.
 
-        Raises:
-            SpotifyApiError: The call failed in another way, the fallback device is unset or
-                missing (`_NoFallbackDeviceError`), or the retry failed too.
+        The speaker playing now comes first, so "play some jazz" does not move the music; then
+        the speaker in the room the user spoke from; then `default_speaker`.
         """
-        try:
-            return await call(device_id)
-        except SpotifyApiError as exc:
-            if exc.reason != NO_ACTIVE_DEVICE or device_id is not None:
-                raise
-        fallback = await self._fallback_device()
-        await self._api.transfer(fallback, play=False)
-        return await call(fallback)
+        state = await self._players.state()
+        if state is not None and state.is_playing:
+            return state.speaker
+        if self._area_of is not None and ctx.endpoint is not None:
+            area = _clean(self._area_of(ctx.endpoint))
+            if area is not None:
+                in_area = await self._known_match(area, by_name=False)
+                if in_area is not None:
+                    return in_area
+        if self._default_speaker is not None:
+            return await self._known_match(self._default_speaker, by_name=True)
+        return None
 
-    async def _fallback_device(self) -> str:
-        if self._device_name is None:
-            raise _NoFallbackDeviceError(None)
-        device = _named(await self._api.devices(), self._device_name)
-        if device is None or device.id is None:
-            raise _NoFallbackDeviceError(self._device_name)
-        return device.id
+    async def _known_match(self, text: str, *, by_name: bool) -> Speaker | None:
+        """Match `text` to a speaker's name (or area), reading the list once more if needed."""
+        pick = _named if by_name else _in_area
+        found = pick(self._players.speakers(), text)
+        if found is None:
+            found = pick(await self._players.refresh(), text)
+        return found
 
-    async def _resolve_device(self, name: str) -> str | ToolOutcome:
-        devices = await self._api.devices()
-        device = _named(devices, name)
-        if device is not None and device.id is not None:
-            return device.id
-        known = [d.name for d in devices if d.id is not None][:KNOWN_DEVICES_NAMED]
+    def _unknown(self, target: str) -> ToolOutcome:
+        known = list(_sorted_names(self._players.speakers())[:KNOWN_SPEAKERS_NAMED])
         listed = ", ".join(known) if known else "none"
         return ToolOutcome(
             status="invalid_args",
-            summary=f"There is no Spotify device called {name}; known ones are {listed}.",
-            reason=UNKNOWN_DEVICE,
-            data={"known_devices": known},
+            summary=f"There is no speaker called {target}; known ones are {listed}.",
+            reason=UNKNOWN_SPEAKER,
+            data={"known_speakers": known},
         )
 
     # -- Failures --------------------------------------------------------------------------
+
+    def _failed(self, exc: MusicPlayerError, call: _Call) -> ToolOutcome:
+        reason = exc.reason
+        if reason == "not_authorized":
+            # The status names the command that authorizes Spotify, which the status surface
+            # shows the user; the tool result carries the reason word alone, so no result
+            # reads as an instruction to the model.
+            cause = exc.__cause__
+            detail = str(cause) if isinstance(cause, SpotifyAuthError) else NOT_AUTHORIZED
+            return self._outage(detail, _NOT_AUTHORIZED_SUMMARY, outcome_reason=NOT_AUTHORIZED)
+        if reason in _OUTAGE_SUMMARIES:
+            return self._outage(reason, _OUTAGE_SUMMARIES[reason])
+        self._failure = None
+        speaker = call.speaker
+        if reason == UNKNOWN_SPEAKER:
+            named = call.target or (speaker.name if speaker is not None else "that")
+            return self._unknown(named)
+        if reason == NO_ACTIVE_PLAYER:
+            summary = (
+                f"Nothing is playing on {speaker.name}."
+                if call.target is not None and speaker is not None
+                else _NOTHING_PLAYING
+            )
+            return ToolOutcome(status="error", summary=summary, reason=NO_ACTIVE_PLAYER)
+        if reason == RATE_LIMITED:
+            retry = exc.retry_after_s
+            return ToolOutcome(
+                status="error",
+                summary=_RATE_LIMITED_SUMMARY,
+                reason=RATE_LIMITED,
+                data=None if retry is None else {"retry_after_s": retry},
+            )
+        who = speaker.name if speaker is not None else "The speaker"
+        return ToolOutcome(status="error", summary=f"{who}{_CAUSE_UNKNOWN}", reason=REJECTED)
 
     def _outage(
         self, reason: str, summary: str, *, outcome_reason: str | None = None
@@ -482,26 +589,48 @@ class MusicCapability(Capability):
             reason=reason if outcome_reason is None else outcome_reason,
         )
 
+    # -- Target description ----------------------------------------------------------------
 
-def _error_outcome(exc: SpotifyApiError) -> ToolOutcome:
-    if isinstance(exc, _NoFallbackDeviceError):
-        if exc.device_name is None:
-            summary = "No Spotify device is active."
+    def _target_description(self, names: tuple[str, ...]) -> str | None:
+        """Return the description naming as many of `names` as the allowance holds.
+
+        None when there are no names, or not even one fits.
+        """
+        cached_names, cached = self._described
+        if cached_names == names and names:
+            return cached
+        quoted = [quote_names([name]) for name in names]
+        description: str | None = None
+        if quoted and self._added_tokens(_described(quoted, len(quoted))) <= (
+            self.refine_allowance_tokens
+        ):
+            description = _described(quoted, len(quoted))
         else:
-            summary = f"No Spotify device is active, and {exc.device_name} was not found."
-        return ToolOutcome(status="error", summary=summary, reason=NO_ACTIVE_DEVICE)
-    if exc.reason == NO_ACTIVE_DEVICE:
-        return ToolOutcome(
-            status="error", summary="No Spotify device is active.", reason=NO_ACTIVE_DEVICE
-        )
-    if isinstance(exc, SpotifyRateLimitedError):
-        return ToolOutcome(
-            status="error",
-            summary="Spotify asked for a pause between requests.",
-            reason=exc.reason,
-            data=None if exc.retry_after_s is None else {"retry_after_s": exc.retry_after_s},
-        )
-    return ToolOutcome(status="error", summary="Spotify did not accept that.", reason=exc.reason)
+            # The cost grows with the names listed, so the most that fit is a binary search.
+            low, high = 0, len(quoted) - 1
+            while low < high:
+                middle = (low + high + 1) // 2
+                if self._added_tokens(_described(quoted, middle)) <= self.refine_allowance_tokens:
+                    low = middle
+                else:
+                    high = middle - 1
+            if low > 0:
+                description = _described(quoted, low)
+        self._described = (names, description)
+        return description
+
+    def _added_tokens(self, description: str) -> int:
+        """The tokens `description` adds over `music.play`'s parameters, undescribed.
+
+        The measure is the lights capability's: every description left out, then the target's
+        appended.
+        """
+        spec = next(spec for spec in self._tools if spec.name == PLAY)
+        parameters = to_function_schema(spec)["function"]["parameters"]  # type: ignore[index]
+        static = _without_descriptions(parameters)
+        assert isinstance(static, dict)
+        refined = _with_target_description(static, description)
+        return self._counter.count(json.dumps(refined)) - self._counter.count(json.dumps(static))
 
 
 def _first_hit(results: SearchResults, kinds: Sequence[SearchKind]) -> SearchItem | None:
@@ -517,20 +646,70 @@ def _first_hit(results: SearchResults, kinds: Sequence[SearchKind]) -> SearchIte
     return None
 
 
-def _named(devices: Sequence[SpotifyDevice], name: str) -> SpotifyDevice | None:
-    wanted = name.casefold()
-    return next((d for d in devices if d.name.casefold() == wanted), None)
+def _keys(text: str) -> tuple[str, ...]:
+    """The forms a target may match: as given, and without a leading "the"."""
+    key = _key(text)
+    bare = key.removeprefix("the ")
+    return (key, bare) if bare != key else (key,)
 
 
-def _current_volume(state: PlaybackState | None) -> int | None:
-    """Return the active device's volume.
+def _named(speakers: Sequence[Speaker], text: str) -> Speaker | None:
+    keys = _keys(text)
+    return next((s for s in speakers if _key(s.name) in keys), None)
 
-    Raises:
-        SpotifyApiError: No device is active, so `_on_device` can move playback and retry.
+
+def _in_area(speakers: Sequence[Speaker], text: str) -> Speaker | None:
+    keys = _keys(text)
+    return next((s for s in speakers if s.area is not None and _key(s.area) in keys), None)
+
+
+def _match(speakers: Sequence[Speaker], text: str) -> Speaker | None:
+    """Match a target to a speaker by name, ignoring case and spacing, then by area."""
+    return _named(speakers, text) or _in_area(speakers, text)
+
+
+def _sorted_names(speakers: Sequence[Speaker]) -> tuple[str, ...]:
+    """The speakers' names sorted ignoring case, without case duplicates."""
+    seen: dict[str, str] = {}
+    for speaker in speakers:
+        seen.setdefault(_key(speaker.name), speaker.name)
+    return tuple(sorted(seen.values(), key=lambda name: (_key(name), name)))
+
+
+def _described(quoted: Sequence[str], listed: int) -> str:
+    names = ", ".join(quoted[:listed])
+    if listed < len(quoted):
+        names += f", and {len(quoted) - listed} more"
+    return f"{_TARGET_LEAD}: {names}{_PLAY_TARGET_TAIL}"
+
+
+def _without_descriptions(node: object) -> object:
+    """Return `node` with every `description` keyword dropped, in its own key order.
+
+    A property that is itself named `description` is kept: under `properties` the keys are
+    field names, not keywords.
     """
-    if state is None or state.device is None:
-        raise SpotifyApiError(404, NO_ACTIVE_DEVICE)
-    return state.device.volume_percent
+    if isinstance(node, list):
+        return [_without_descriptions(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    kept: dict[str, object] = {}
+    for key, value in node.items():
+        if key == "description":
+            continue
+        if key == "properties" and isinstance(value, dict):
+            kept[key] = {name: _without_descriptions(prop) for name, prop in value.items()}
+        else:
+            kept[key] = _without_descriptions(value)
+    return kept
+
+
+def _with_target_description(schema: dict[str, object], description: str) -> dict[str, object]:
+    properties = schema.get("properties")
+    if not isinstance(properties, dict) or not isinstance(properties.get("target"), dict):
+        return schema
+    target = {**properties["target"], "description": description}
+    return {**schema, "properties": {**properties, "target": target}}
 
 
 # -- Summaries ---------------------------------------------------------------------------------
@@ -550,7 +729,7 @@ def _fit(title: str, artist: str | None, *, prefix_words: int) -> tuple[str, str
     still would is cut, since the full name is in the outcome's data for the screen.
     """
     words = (_speakable(title) or "that").split()
-    budget = SPOKEN_WORDS_MAX - prefix_words
+    budget = max(1, SPOKEN_WORDS_MAX - prefix_words)
     spoken_artist = _speakable(artist) if artist else ""
     if spoken_artist and len(words) + 1 + len(spoken_artist.split()) <= budget:
         return " ".join(words), spoken_artist
@@ -575,29 +754,34 @@ def _expect(args: BaseModel, model: type[_Args]) -> _Args:
     return args
 
 
+def _on(target: str | None) -> str:
+    return f" on {target}" if target else ""
+
+
 def _summarize_play(args: BaseModel) -> str:
     play = _expect(args, PlayArgs)
-    on = f" on {play.device}" if play.device else ""
     if play.query is None:
-        return f"resume the music{on}"
+        return f"resume the music{_on(play.target)}"
     kind = f"the {play.kind} " if play.kind else ""
-    return f"play {kind}{play.query}{on}"
+    return f"play {kind}{play.query}{_on(play.target)}"
 
 
 def _summarize_control(args: BaseModel) -> str:
-    return {
+    control = _expect(args, ControlArgs)
+    action = {
         "pause": "pause the music",
         "resume": "resume the music",
         "next": "skip to the next track",
         "previous": "go back a track",
-    }[_expect(args, ControlArgs).action]
+    }[control.action]
+    return f"{action}{_on(control.target)}"
 
 
 def _summarize_volume(args: BaseModel) -> str:
     volume = _expect(args, VolumeArgs)
     if volume.level_pct is not None:
-        return f"set the volume to {volume.level_pct} percent"
-    return f"turn the volume {volume.change}"
+        return f"set the volume to {volume.level_pct} percent{_on(volume.target)}"
+    return f"turn the volume {volume.change}{_on(volume.target)}"
 
 
 def _summarize_now_playing(args: BaseModel) -> str:

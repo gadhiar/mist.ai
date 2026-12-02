@@ -30,7 +30,7 @@ import math
 import random
 import re
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -87,13 +87,8 @@ from backend.capabilities.music.capability import (
     VOLUME,
     MusicCapability,
 )
-from backend.capabilities.music.spotify_api import (
-    PlayableItem,
-    PlaybackState,
-    SearchItem,
-    SearchResults,
-    SpotifyDevice,
-)
+from backend.capabilities.music.players import PlayerState, Speaker
+from backend.capabilities.music.spotify_api import PlayableItem, SearchItem, SearchResults
 from backend.capabilities.policy import PolicyTable
 from backend.capabilities.proposals import CONFIRM_TOOL
 from backend.capabilities.secrets import SecretRegistry
@@ -127,7 +122,7 @@ ZONE = UserZone(name="UTC", tz=dt.UTC, reason=None)
 SESSION = "eval-session"
 ENDPOINTS = ("bedroom", "desktop", "kitchen", "office")
 SPEAKER_AREA = "office"  # the room of the desktop endpoint every turn speaks from
-MUSIC_DEVICE = "desktop"
+MUSIC_DEVICE = "desktop"  # the gate world's speaker in `SPEAKER_AREA`, and its default speaker
 LIGHTS = (
     ("bedroom ceiling", "bedroom"),
     ("bedside lamp", "bedroom"),
@@ -592,7 +587,7 @@ class _Sink:
 
 @dataclass(frozen=True, slots=True)
 class WorldNames:
-    """The names a fixture world gives its lights and the labels it seeds.
+    """The names a fixture world gives its lights and speakers and the labels it seeds.
 
     The gate's cases name today's lights and labels (`GATE_NAMES`); the training world takes
     names the gate never uses, so an adapter cannot learn the gate's entities. Areas stay the
@@ -604,10 +599,17 @@ class WorldNames:
     work_label: str  # the weekday alarm's label
     saved_label: str  # the alarm set and then cancelled, so it is saved and not live
     timer_label: str  # the running timer's label
+    # (name, area); one is in `SPEAKER_AREA`, and that one played last
+    speakers: tuple[tuple[str, str], ...]
 
 
 GATE_NAMES = WorldNames(
-    lights=LIGHTS, lit="desk lamp", work_label="work", saved_label="gym", timer_label="pasta"
+    lights=LIGHTS,
+    lit="desk lamp",
+    work_label="work",
+    saved_label="gym",
+    timer_label="pasta",
+    speakers=(("Living Room", "living room"), (MUSIC_DEVICE, SPEAKER_AREA)),
 )
 """Today's world: every case, the scorer and the gate read these names."""
 
@@ -711,20 +713,11 @@ class FixtureLights:
         return holding[0] if len(holding) == 1 else " ".join(text.casefold().split())
 
 
-class FixtureSpotify:
-    """The `SpotifyApi` calls `MusicCapability` makes, over one player in the world."""
+class FixtureSearch:
+    """`SpotifyApi.search`, the one Web API call `MusicCapability` makes.
 
-    def __init__(self) -> None:
-        self.device = SpotifyDevice(
-            id="device-desktop",
-            name=MUSIC_DEVICE,
-            type="Computer",
-            is_active=True,
-            volume_percent=40,
-        )
-        self.item: PlayableItem | None = None
-        self.playing = False
-        self.volume = 40
+    Any query finds one item of each kind, named by the query.
+    """
 
     async def search(
         self, query: str, *, kinds: Sequence[str] = (), limit: int = 5
@@ -740,47 +733,78 @@ class FixtureSpotify:
             artists=hit("artist"),
         )
 
-    async def play(
-        self,
-        *,
-        context_uri: str | None = None,
-        uris: Sequence[str] | None = None,
-        device_id: str | None = None,
-    ) -> None:
-        if context_uri is not None or uris:
-            uri = context_uri or uris[0]  # type: ignore[index]
-            self.item = PlayableItem(
-                uri=uri, name="Fixture Song", artists=("The Fixtures",), album=None
-            )
+
+class FixturePlayers:
+    """A `MusicPlayers` over the world's speakers and its one player.
+
+    With no state, the speaker in `SPEAKER_AREA` is the last one that played: paused, with
+    nothing loaded, at volume 40. A play or a named control moves the player to its speaker.
+    """
+
+    # What a speaker plays once a play has started there, whatever the search found.
+    TRACK = PlayableItem(
+        uri="spotify:track:fixture", name="Fixture Song", artists=("The Fixtures",), album=None
+    )
+
+    def __init__(self, names: WorldNames) -> None:
+        self._speakers = tuple(Speaker(name=name, area=area) for name, area in names.speakers)
+        self.speaker = next(s for s in self._speakers if s.area == SPEAKER_AREA)
+        self.item: PlayableItem | None = None
+        self.playing = False
+        self.volume = 40
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+    def speakers(self) -> tuple[Speaker, ...]:
+        return self._speakers
+
+    async def refresh(self) -> tuple[Speaker, ...]:
+        return self._speakers
+
+    async def state(self) -> PlayerState | None:
+        return PlayerState(
+            speaker=self.speaker,
+            is_playing=self.playing,
+            item=self.item,
+            volume_pct=self.volume,
+            progress_ms=0,
+        )
+
+    def _on(self, speaker: Speaker | None) -> None:
+        if speaker is not None:
+            self.speaker = speaker
+
+    async def play(self, speaker: Speaker, item: SearchItem) -> None:
+        self._on(speaker)
+        self.item = replace(self.TRACK, uri=item.uri)
         self.playing = True
 
-    async def pause(self, *, device_id: str | None = None) -> None:
+    async def resume(self, speaker: Speaker | None) -> None:
+        self._on(speaker)
+        self.playing = True
+
+    async def pause(self, speaker: Speaker | None) -> None:
+        self._on(speaker)
         self.playing = False
 
-    async def next(self, *, device_id: str | None = None) -> None:
-        return None
+    async def next(self, speaker: Speaker | None) -> None:
+        self._on(speaker)
 
-    async def previous(self, *, device_id: str | None = None) -> None:
-        return None
+    async def previous(self, speaker: Speaker | None) -> None:
+        self._on(speaker)
 
-    async def set_volume(self, level_pct: int, *, device_id: str | None = None) -> None:
+    async def set_volume(self, speaker: Speaker | None, level_pct: int) -> None:
+        self._on(speaker)
         self.volume = level_pct
 
-    async def transfer(self, device_id: str, *, play: bool = True) -> None:
-        return None
-
-    async def devices(self) -> list[SpotifyDevice]:
-        return [self.device]
-
-    async def playback_state(self) -> PlaybackState | None:
-        device = SpotifyDevice(
-            id=self.device.id,
-            name=self.device.name,
-            type=self.device.type,
-            is_active=True,
-            volume_percent=self.volume,
-        )
-        return PlaybackState(is_playing=self.playing, device=device, item=self.item, progress_ms=0)
+    def play_fixture_track(self) -> None:
+        """Start the fixture track on the last speaker, for the `music_playing` state."""
+        self.item = self.TRACK
+        self.playing = True
 
 
 @dataclass
@@ -793,7 +817,7 @@ class World:
     records: AlarmRecords
     tracker: RingingTracker
     lights: FixtureLights
-    music: FixtureSpotify
+    music: FixturePlayers
     specs: dict[str, ToolSpec]
     distractor_names: frozenset[str]
     names: WorldNames = GATE_NAMES
@@ -823,8 +847,9 @@ async def build_world(*, discovery: bool = False, names: WorldNames = GATE_NAMES
 
     With `discovery`, the 62 distractors are registered after the production capabilities, so
     the host's catalog puts what its resident budget does not hold behind `find_tools` and
-    `use_tool`, as production would with that many tools. `names` names the lights and the
-    labels `seed_world` sets; the default is today's world, which every case reads.
+    `use_tool`, as production would with that many tools. `names` names the lights, the
+    speakers and the labels `seed_world` sets; the default is today's world, which every case
+    reads.
     """
     clock = FixtureClock(SEED_AT)
     db = CapabilitiesDb(":memory:")
@@ -840,7 +865,7 @@ async def build_world(*, discovery: bool = False, names: WorldNames = GATE_NAMES
         "snooze_minutes": alarm_settings.snooze_minutes,
     }
     lights = FixtureLights(clock, names)
-    music = FixtureSpotify()
+    music = FixturePlayers(names)
     log: list[tuple[str, dict]] = []
     capabilities: list[Capability] = [
         ClockCapability(clock=clock, zone=ZONE),  # type: ignore[arg-type]
@@ -852,7 +877,14 @@ async def build_world(*, discovery: bool = False, names: WorldNames = GATE_NAMES
             counter=COUNTER,
             area_of=lambda _endpoint: SPEAKER_AREA,
         ),
-        MusicCapability(music, device_name=MUSIC_DEVICE, clock=clock),  # type: ignore[arg-type]
+        MusicCapability(
+            FixtureSearch(),  # type: ignore[arg-type]
+            music,
+            clock=clock,  # type: ignore[arg-type]
+            counter=COUNTER,
+            default_speaker=music.speaker.name,
+            area_of=lambda _endpoint: SPEAKER_AREA,
+        ),
     ]
     distractors = distractor_capabilities(log) if discovery else []
     capabilities += distractors
@@ -917,12 +949,14 @@ async def seed_world(world: World, state: str | None) -> None:
 
     Live: a 7:00 am alarm tomorrow, a 6:30 am weekday alarm labelled work, and a pasta timer
     with 6 minutes left. Saved: the gym alarm, set and then cancelled. The desk lamp is on at
-    80% and every other light is off; the player is idle. `alarm_ringing` adds a 2:05 pm alarm
-    ringing now; `timer_ringing` starts the pasta timer so that it rings now; and
-    `question_waiting` leaves a proposal to cancel every alarm waiting for a yes or no.
+    80% and every other light is off; the desktop speaker played last and is paused with
+    nothing loaded, at volume 40. `alarm_ringing` adds a 2:05 pm alarm ringing now;
+    `timer_ringing` starts the pasta timer so that it rings now; `question_waiting` leaves a
+    proposal to cancel every alarm waiting for a yes or no; and `music_playing` starts a
+    fixture track on the desktop speaker, which music's empty turn context does not mention.
 
-    Those are `GATE_NAMES`'s labels and lit light; a world built with other names
-    (`world.names`) seeds the same alarms, timer and light under its own.
+    Those are `GATE_NAMES`'s labels, lit light and speaker; a world built with other names
+    (`world.names`) seeds the same alarms, timer, light and player under its own.
     """
     names = world.names
     work, saved = names.work_label, names.saved_label
@@ -941,6 +975,8 @@ async def seed_world(world: World, state: str | None) -> None:
         await _ring(world, "timer")
     elif state == "question_waiting":
         await _seed(world, ALARMS_CANCEL, {"all": True}, statuses=("pending_confirmation",))
+    elif state == "music_playing":
+        world.music.play_fixture_track()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1593,7 +1629,7 @@ TIERS = {
     "unsupported": "unsupported",
     "invalid": "invalid",
 }
-STATES = (None, "alarm_ringing", "timer_ringing", "question_waiting")
+STATES = (None, "alarm_ringing", "timer_ringing", "question_waiting", "music_playing")
 
 
 @dataclass(frozen=True)

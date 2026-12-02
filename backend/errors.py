@@ -284,3 +284,31 @@ class SpotifyApiError(SpotifyError):
         super().__init__(f"Spotify API error {status}: {reason}")
         self.status = status
         self.reason = reason
+
+
+class MusicPlayerError(CapabilityError):
+    """A music provider could not do what was asked of a speaker.
+
+    `reason` is one of `REASONS`; the music capability gives each its own result, so a provider
+    behind `MusicPlayers` changes nothing the model reads. A provider raises `rejected` for any
+    failure it cannot name more exactly. `retry_after_s` goes with `rate_limited`, when known.
+    """
+
+    REASONS = frozenset(
+        {
+            "no_active_player",
+            "unknown_speaker",
+            "unreachable",
+            "not_authorized",
+            "premium_required",
+            "rate_limited",
+            "rejected",
+        }
+    )
+
+    def __init__(self, reason: str, *, retry_after_s: float | None = None) -> None:
+        if reason not in self.REASONS:
+            raise ValueError(f"a music player error has no reason {reason!r}")
+        super().__init__(reason)
+        self.reason = reason
+        self.retry_after_s = retry_after_s
