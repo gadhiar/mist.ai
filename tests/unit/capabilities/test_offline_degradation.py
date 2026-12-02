@@ -358,7 +358,10 @@ class TestOfflineDegradation:
         ]
         assert json.loads(music.content)["reason"] == MUSIC_REASON
         assert reply_for(music.records) == f"Music is unavailable: {MUSIC_REASON}."
-        assert rig.spotify_requests, "the pause reached the Spotify transport"
+        assert any(
+            request.method == "PUT" and request.url.path.endswith("/me/player/pause")
+            for request in rig.spotify_requests
+        ), "the pause reached the Spotify transport"
         assert rig.home_assistant.calls == []
         reasons = {
             entry["name"]: (entry["state"], entry["reason"]) for entry in status["capabilities"]
