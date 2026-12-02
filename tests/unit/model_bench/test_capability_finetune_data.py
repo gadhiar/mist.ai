@@ -23,6 +23,14 @@ from scripts.model_bench.capability_tools import harness as h
 from scripts.model_bench.capability_tools import production_turn as pt
 from scripts.model_bench.finetune.train_lora import example_from_object, load_examples
 
+from .test_capability_tools import (  # noqa: F401 -- hide_locals is an autouse fixture
+    hide_locals,
+    run_sealed_scenarios,
+    sealed_counts,
+    sealed_marker,
+    sealed_verdict,
+)
+
 BASE_URL = "http://scripted.invalid"
 TODAYS_LIGHTS = {
     "bedroom ceiling": "bedroom",
@@ -571,8 +579,10 @@ def _gate_speaker_targets(train: list[dict]) -> int:
 def _overlap_counts() -> tuple[int, int, int, int]:
     """The four overlap counts, computed in a frame of their own.
 
-    pytest shows a failing test's local variables, so the test's own frame holds these ints
-    and nothing read from a case file or a training file.
+    pytest's `--showlocals` prints the local variables of every frame in a failing test's
+    traceback. The test runs this through `sealed_counts`, so its own frame holds these ints
+    alone, and an exception raised here reaches the test as an `AssertionError` that names
+    its type and carries neither this frame nor its variables.
     """
     train = [
         json.loads(line)
@@ -634,7 +644,7 @@ def test_the_gate_speaker_check_reads_music_call_targets() -> None:
 
 def test_no_training_phrasing_overlaps_a_case_file() -> None:
     """Counts only: a case file's lines never reach an assertion message or the output."""
-    equal, named, gate_named, gate_speakers = _overlap_counts()
+    equal, named, gate_named, gate_speakers = sealed_counts(_overlap_counts)
     print(
         f"overlap: {equal} equal texts, {named} case lines name a training name,"
         f" {gate_named} training lines name a gate light,"
@@ -668,3 +678,42 @@ def test_a_light_named_beside_a_room_is_in_that_room() -> None:
                 offending.append(f"{phrasing.pid}: {target} named {sorted(rooms)}")
     print(f"room check: {lines} lines name a room, {targets} light targets checked")
     assert not offending, "\n".join(offending)
+
+
+# -- Sealed text stays out of a failing test's output --------------------------------------------
+
+OVERLAP_SCENARIOS = ("overlap_error",)
+OVERLAP_INNER = """
+from pathlib import Path
+
+from scripts.model_bench.capability_tools import harness as h
+from tests.unit.model_bench import test_capability_finetune_data as tfd
+
+DIRS = {dirs!r}
+
+
+def test_overlap_error(monkeypatch):
+    monkeypatch.setattr(h, "PACKAGE_DIR", Path(DIRS["overlap_error"]))
+    tfd.test_no_training_phrasing_overlaps_a_case_file()
+"""
+
+
+def _overlap_files(folder: Path, scenario: str) -> None:
+    """Every case file, empty but held-out v3's one line, which has no history, so the overlap
+    count raises while it holds that line.
+    """
+    for file_name in CASE_FILES:
+        (folder / file_name).write_text("", encoding="utf-8")
+    line = {"id": "v3h001", "text": sealed_marker(scenario)}
+    (folder / "heldout_cases_v3.jsonl").write_text(json.dumps(line) + "\n", encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def overlap_output(tmp_path_factory: pytest.TempPathFactory) -> str:
+    root = tmp_path_factory.mktemp("overlap")
+    return run_sealed_scenarios(root, OVERLAP_INNER, OVERLAP_SCENARIOS, _overlap_files)
+
+
+@pytest.mark.parametrize("scenario", OVERLAP_SCENARIOS)
+def test_a_failing_overlap_check_prints_no_case_line(scenario: str, overlap_output: str) -> None:
+    assert sealed_verdict(overlap_output, scenario) == (True, False)
