@@ -135,6 +135,7 @@ def test_gate_names_are_todays_names() -> None:
     assert dict(h.GATE_NAMES.lights) == TODAYS_LIGHTS and h.GATE_NAMES.lights == h.LIGHTS
     assert (h.GATE_NAMES.lit, h.GATE_NAMES.work_label) == ("desk lamp", "work")
     assert (h.GATE_NAMES.saved_label, h.GATE_NAMES.timer_label) == ("gym", "pasta")
+    assert h.GATE_NAMES.speakers == (("Living Room", "living room"), ("desktop", "office"))
 
 
 def test_a_world_takes_the_training_names() -> None:
@@ -154,6 +155,37 @@ def test_training_names_share_no_light_name_or_label_with_the_gate() -> None:
 
     assert words(fd.TRAIN_NAMES) & words(h.GATE_NAMES) == set()
     assert {area for _, area in fd.TRAIN_NAMES.lights} <= set(h.AREAS)
+
+
+def test_the_training_speakers_are_three_and_share_no_name_with_the_gate() -> None:
+    assert fd.TRAIN_NAMES.speakers == (
+        ("Parlour", "living room"),
+        ("galley radio", "kitchen"),
+        ("studio laptop", "office"),
+    )
+
+    def names(world: h.WorldNames) -> set[str]:
+        return {name.casefold() for name, _ in world.speakers}
+
+    assert names(fd.TRAIN_NAMES) & names(h.GATE_NAMES) == set()
+    assert {area for _, area in fd.TRAIN_NAMES.speakers} <= set(h.AREAS)
+
+
+def test_the_training_worlds_last_speaker_is_the_one_in_the_speaking_room() -> None:
+    async def check() -> object:
+        world = await h.build_world(names=fd.TRAIN_NAMES)
+        try:
+            await h.seed_world(world, "music_playing")
+            return await world.music.state()
+        finally:
+            await world.close()
+
+    player = asyncio.run(check())
+    assert (player.speaker.name, player.is_playing, player.volume_pct) == (  # type: ignore[attr-defined]
+        "studio laptop",
+        True,
+        40,
+    )
 
 
 # -- Examples ------------------------------------------------------------------------------------

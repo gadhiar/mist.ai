@@ -686,11 +686,17 @@ class TestAssembly:
 
         assert [s.name for s in result.host.statuses()] == ["clock"]
 
-    def test_music_gets_the_device_the_clock_and_the_token_store(
-        self, enabled, build, monkeypatch, tmp_path
+    @pytest.mark.parametrize("given", [True, False])
+    def test_music_gets_spotify_connect_players_and_the_default_speaker(
+        self, enabled, build, monkeypatch, tmp_path, given
     ):
         music = _recording(monkeypatch, "MusicCapability")
+        players = _recording(monkeypatch, "SpotifyConnectPlayers")
+        apis = _recording(monkeypatch, "SpotifyApi")
         token_path = tmp_path / "secrets" / "spotify_token.json"
+
+        def area_of(name: str) -> str | None:
+            return "kitchen"
 
         result, rig = build(
             {
@@ -698,13 +704,21 @@ class TestAssembly:
                 "MIST_SPOTIFY_CLIENT_ID": "spotify-client-id",
                 "MIST_SPOTIFY_DEVICE": "Kitchen Speaker",
                 "MIST_SPOTIFY_TOKEN_PATH": str(token_path),
-            }
+            },
+            area_of=area_of if given else None,
         )
 
-        (_, kwargs, _) = music[0]
-        assert kwargs["device_name"] == "Kitchen Speaker"
+        ((args, kwargs, _),) = music
+        ((api,), _, _) = players[0]
+        (_, _, built_api) = apis[0]
+        assert args == (built_api, players[0][2])
+        assert api is built_api
+        assert kwargs["default_speaker"] == "Kitchen Speaker"
+        assert kwargs["counter"] is COUNTER
+        assert kwargs["area_of"] is (area_of if given else None)
         assert kwargs["clock"] is rig.clock
         assert kwargs["token_store"].path == token_path
+        assert "device_name" not in kwargs
 
     def test_the_host_gets_its_settings_and_ports(self, enabled, build, monkeypatch, tmp_path):
         hosts = _recording(monkeypatch, "CapabilityHost")
