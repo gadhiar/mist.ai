@@ -11,7 +11,9 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import TypeVar
 
 import pytest
 
@@ -20,6 +22,8 @@ from backend.chat.context_tag import CONTEXT_OPEN
 from backend.chat.conversation_handler import KNOWLEDGE_TOOL_SCHEMAS, clock_part
 from scripts.model_bench.capability_tools import harness as h
 from scripts.model_bench.capability_tools import production_turn as pt
+
+T = TypeVar("T")
 
 PACKAGE = Path(h.__file__).parent
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -53,6 +57,35 @@ def _flow(case: h.Case, replies: list[object], *, discovery: bool = False) -> h.
 
 def _call(*pairs: tuple[str, object], text: str | None = None) -> dict:
     return pt.script_call(*pairs, text=text)
+
+
+def sealed_counts(compute: Callable[[], T]) -> T:
+    """Run `compute`, which reads a blind case file and returns counts or ids only.
+
+    `--showlocals`, in the repository's addopts, prints the local variables of every frame in
+    a failing test's traceback. The lines `compute` reads stay in its own frames, and those
+    frames reach no traceback: any exception it raises becomes a new `AssertionError` naming
+    the exception's type alone, raised after the handler has exited, so it chains nothing.
+    """
+    try:
+        return compute()
+    except Exception as exc:  # noqa: BLE001 -- only the exception's type leaves this frame
+        failure = type(exc).__name__
+    raise AssertionError(f"reading a blind case file raised {failure}")
+
+
+@pytest.fixture(autouse=True)
+def hide_locals(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Turn `--showlocals` off for this module's tests, as a second guard beside `sealed_counts`.
+
+    pytest reads the option when it renders a failure, before the test's teardown, so a
+    failing test here prints no local variable; teardown restores the option.
+    """
+    option = request.config.option
+    shown = option.showlocals
+    option.showlocals = False
+    yield
+    option.showlocals = shown
 
 
 # -- Case files and the loader -------------------------------------------------------------------
@@ -118,18 +151,29 @@ def test_the_cases_flag_names_the_package_files_and_their_sources() -> None:
     assert counts == (312, 60)
 
 
+def test_each_case_set_is_all_blind_or_all_readable() -> None:
+    # `_load_set` lets a readable file's unexpected exception through a frame holding the
+    # set's earlier cases, which is safe only while no set puts a blind file before it.
+    for name, files in h.CASE_FILES.items():
+        blind = {source in h.BLIND_SOURCES for source, _ in files}
+        assert len(blind) == 1, name
+
+
 @pytest.mark.parametrize("name", ["heldout-v3", "heldout-v4"])
 def test_each_blind_arm_loads_252_heldout_and_60_music_lines(name: str) -> None:
-    # v3 and v4 are blind: nobody reads their lines before the gate has run, so this asserts
-    # counts only, computed before the assert, and never compares or prints a line.
-    cases = h.load_named(name)
-    music = name.replace("heldout", "music")
-    counts = (
-        sum(1 for case in cases if case.source == name),
-        sum(1 for case in cases if case.source == music),
-        len({case.cid for case in cases}),
-    )
-    assert counts == (252, 60, 312)
+    # v3 and v4 are blind: nobody reads their lines before the gate has run. The cases live
+    # in `count`'s frame alone, which `sealed_counts` keeps out of any traceback, and this
+    # frame holds three counts, so neither a failed assert nor an exception prints a line.
+    def count() -> tuple[int, int, int]:
+        cases = h.load_named(name)
+        music = name.replace("heldout", "music")
+        return (
+            sum(1 for case in cases if case.source == name),
+            sum(1 for case in cases if case.source == music),
+            len({case.cid for case in cases}),
+        )
+
+    assert sealed_counts(count) == (252, 60, 312)
 
 
 def test_a_blind_files_error_names_the_file_line_and_id_never_the_text(
@@ -188,22 +232,27 @@ def _rows(file_name: str) -> list[dict]:
 
 @pytest.mark.parametrize("file_name", MUSIC_FILES)
 def test_each_music_file_holds_60_lines_in_the_authors_mix(file_name: str) -> None:
-    # v3 and v4 are blind until the gate has run: every value asserted here is a count or an
-    # id, so a failure prints no line's text.
-    rows = _rows(file_name)
+    # v3 and v4 are blind until the gate has run. The rows live in `count`'s frame alone,
+    # which `sealed_counts` keeps out of any traceback; this frame holds counts and ids, so
+    # neither a failed assert nor an exception prints a line's text.
     prefix = f"m{file_name.removesuffix('.jsonl')[-1]}h"
-    ids = [row["id"] for row in rows]
-    count, distinct = len(ids), len(set(ids))
-    assert (count, distinct) == (60, 60)
-    assert [cid for cid in ids if not cid.startswith(prefix)] == []
-    tiers: dict[str, int] = {}
-    for row in rows:
-        tiers[row["tier"]] = tiers.get(row["tier"], 0) + 1
-    assert tiers == MUSIC_TIERS
-    failing = sum(1 for row in rows if row.get("fail") is True)
-    chat_while_playing = sum(
-        1 for row in rows if row["tier"] == "negative" and row["state"] == "music_playing"
-    )
+
+    def count() -> tuple[int, int, list[str], dict[str, int], int, int]:
+        rows = _rows(file_name)
+        ids = [row["id"] for row in rows]
+        tiers = {tier: sum(1 for row in rows if row["tier"] == tier) for tier in MUSIC_TIERS}
+        tiers["other"] = sum(1 for row in rows if row["tier"] not in MUSIC_TIERS)
+        failing = sum(1 for row in rows if row.get("fail") is True)
+        chat_while_playing = sum(
+            1 for row in rows if row["tier"] == "negative" and row["state"] == "music_playing"
+        )
+        foreign = [cid for cid in ids if not cid.startswith(prefix)]
+        return len(ids), len(set(ids)), foreign, tiers, failing, chat_while_playing
+
+    lines, distinct, foreign, tiers, failing, chat_while_playing = sealed_counts(count)
+    assert (lines, distinct) == (60, 60)
+    assert foreign == []
+    assert tiers == {**MUSIC_TIERS, "other": 0}
     assert (failing, chat_while_playing) == (6, 7)
 
 
@@ -224,14 +273,22 @@ def test_the_date_only_list_names_clock_lines_of_each_set() -> None:
         "heldout": [],
         "heldout-v2": ["v2h106", "v2h204", "v2h213", "v2h245"],
     }
-    for source, file_name in DATE_FILES.items():
-        # Ids only: v3's and v4's lines are read by code and never shown.
-        clock = {
-            row["id"]
-            for row in _rows(file_name)
-            if any(item.get("kind") == "clock" for item in row["expect"])
-        }
-        assert [cid for cid in listed[source] if cid not in clock] == [], source
+
+    def unlisted() -> dict[str, list[str]]:
+        """By source, the listed ids that are not a clock line of its file: ids only."""
+        missing: dict[str, list[str]] = {}
+        for source, file_name in DATE_FILES.items():
+            clock = {
+                row["id"]
+                for row in _rows(file_name)
+                if any(item.get("kind") == "clock" for item in row["expect"])
+            }
+            missing[source] = [cid for cid in listed[source] if cid not in clock]
+        return missing
+
+    # v3's and v4's rows live in `unlisted`'s frames alone, which `sealed_counts` keeps out of
+    # any traceback; this frame holds ids.
+    assert sealed_counts(unlisted) == dict.fromkeys(DATE_FILES, [])
 
 
 def test_the_gate_runs_on_heldout_v3() -> None:
@@ -1019,7 +1076,9 @@ def test_python_dash_m_still_runs_the_harness() -> None:
 
 
 def test_the_self_test_runs_on_the_scripted_server(capsys: pytest.CaptureFixture[str]) -> None:
-    assert h.main(["--self-test"]) == 0
+    # The self-test loads v3 and v4: `sealed_counts` keeps every frame it runs in out of a
+    # traceback, and its output names checks and readable lines only.
+    assert sealed_counts(lambda: h.main(["--self-test"])) == 0
     assert "self-test: PASS" in capsys.readouterr().out
 
 
@@ -1050,7 +1109,9 @@ def test_the_self_test_fails_when_a_file_is_short(
         return cases[:last] + cases[last + 1 :]
 
     monkeypatch.setattr(h, "load_named", short)
-    assert h.main(["--self-test"]) == 1
+    # `short`'s frame holds a blind set's cases: it runs inside `sealed_counts`, out of any
+    # traceback.
+    assert sealed_counts(lambda: h.main(["--self-test"])) == 1
     out = capsys.readouterr().out
     assert "self-test: FAIL" in out and label in out
 
@@ -1129,3 +1190,192 @@ def test_the_discovery_arm_reports_beside_the_bar(
     printed = capsys.readouterr().out
     assert "== authored-discovery: 2 runs" in printed
     assert "D-discovery: " in printed and "end to end 1.000 (1/1)" in printed
+
+
+# -- Sealed text stays out of a failing test's output --------------------------------------------
+
+# Each scenario runs a test, or the loader, over synthetic files in place of the sealed ones; their
+# lines' text is a marker, and the run must fail without printing it. The inner run takes the
+# repository's addopts (`--showlocals`), with every traceback frame shown in full.
+SEALED_SCENARIOS = (
+    "load_named",
+    "blind_arm_counts",
+    "blind_arm_error",
+    "music_rows",
+    "music_rows_error",
+    "date_only",
+    "self_test",
+    "self_test_short",
+)
+INNER_TESTS = """
+from pathlib import Path
+
+from scripts.model_bench.capability_tools import harness as h
+from tests.unit.model_bench import test_capability_tools as tct
+
+DIRS = {dirs!r}
+
+
+def _point(monkeypatch, scenario):
+    folder = Path(DIRS[scenario])
+    monkeypatch.setattr(h, "PACKAGE_DIR", folder)
+    monkeypatch.setattr(tct, "PACKAGE", folder)
+
+
+def test_load_named(monkeypatch):
+    _point(monkeypatch, "load_named")
+    h.load_named("heldout-v3")
+
+
+def test_blind_arm_counts(monkeypatch):
+    _point(monkeypatch, "blind_arm_counts")
+    tct.test_each_blind_arm_loads_252_heldout_and_60_music_lines("heldout-v3")
+
+
+def test_blind_arm_error(monkeypatch):
+    _point(monkeypatch, "blind_arm_error")
+    tct.test_each_blind_arm_loads_252_heldout_and_60_music_lines("heldout-v3")
+
+
+def test_music_rows(monkeypatch):
+    _point(monkeypatch, "music_rows")
+    tct.test_each_music_file_holds_60_lines_in_the_authors_mix("music_cases_v3.jsonl")
+
+
+def test_music_rows_error(monkeypatch):
+    _point(monkeypatch, "music_rows_error")
+    tct.test_each_music_file_holds_60_lines_in_the_authors_mix("music_cases_v3.jsonl")
+
+
+def test_date_only(monkeypatch):
+    _point(monkeypatch, "date_only")
+    tct.test_the_date_only_list_names_clock_lines_of_each_set()
+
+
+def test_self_test(monkeypatch, capsys):
+    _point(monkeypatch, "self_test")
+    tct.test_the_self_test_runs_on_the_scripted_server(capsys)
+
+
+def test_self_test_short(monkeypatch, capsys):
+    _point(monkeypatch, "self_test_short")
+    tct.test_the_self_test_fails_when_a_file_is_short(
+        "heldout-v3", "heldout-v3", "252 held-out v3 lines", monkeypatch, capsys
+    )
+"""
+
+
+def sealed_marker(scenario: str) -> str:
+    """The text of a scenario's synthetic sealed lines."""
+    return f"SEALED-MARKER-{scenario}-4d1e"
+
+
+def _write_lines(folder: Path, file_name: str, rows: list[dict]) -> None:
+    text = "".join(json.dumps(row) + "\n" for row in rows)
+    (folder / file_name).write_text(text, encoding="utf-8")
+
+
+def _sealed_line(cid: str, scenario: str, **changes: object) -> dict:
+    """A case line whose text and earlier turn are the marker.
+
+    The turn matters: `--showlocals` shows at most four keys of a dict, in sorted order, so a
+    row's `text` can fall outside them while its `history` is shown.
+    """
+    marker = sealed_marker(scenario)
+    turn = {"user": marker, "assistant": "Sure."}
+    return _line(id=cid, text=marker, history=[turn], **changes)
+
+
+def _sealed_files(folder: Path, scenario: str) -> None:
+    """Write `scenario`'s synthetic case files: good lines unless the scenario names an error."""
+    marker = sealed_marker(scenario)
+    if scenario.startswith("music_rows"):
+        # 60 lines with the file's ids reach the tier count; without a tier, that raises.
+        rows = [_sealed_line(f"m3h{n:03d}", scenario) for n in range(1, 61)]
+        if scenario.endswith("error"):
+            rows = [{k: v for k, v in row.items() if k != "tier"} for row in rows]
+        else:
+            rows = rows[:1]
+        _write_lines(folder, "music_cases_v3.jsonl", rows)
+        return
+    if scenario == "date_only":
+        listed = {
+            "authored": ["c03", "c04"],
+            "heldout": [],
+            "heldout-v2": ["v2h106", "v2h204", "v2h213", "v2h245"],
+            "heldout-v3": [],
+            "heldout-v4": [],
+        }
+        (folder / "date_only_cases.json").write_text(json.dumps(listed), encoding="utf-8")
+        clock = [{"kind": "clock"}]
+        authored = [{"id": cid, "expect": clock} for cid in listed["authored"]]
+        _write_lines(folder, "cases.jsonl", authored)
+        _write_lines(folder, "heldout_cases.jsonl", [])
+        v2 = [{"id": cid, "expect": clock} for cid in listed["heldout-v2"]]
+        _write_lines(folder, "heldout_cases_v2.jsonl", v2)
+        # A line with no `expect` raises inside the test's reading of the file.
+        _write_lines(folder, "heldout_cases_v3.jsonl", [{"id": "v3h001", "text": marker}])
+        _write_lines(folder, "heldout_cases_v4.jsonl", [{"id": "v4h001", "text": marker}])
+        return
+    _write_lines(folder, "heldout_cases_v3.jsonl", [_sealed_line("v3h001", scenario)])
+    music = [_sealed_line("m3h001", scenario)]
+    if scenario in ("load_named", "blind_arm_error"):
+        music.append(_sealed_line("m3h002", scenario, tier="sideways"))
+    _write_lines(folder, "music_cases_v3.jsonl", music)
+
+
+def run_sealed_scenarios(
+    root: Path, module: str, scenarios: tuple[str, ...], write: Callable[[Path, str], None]
+) -> str:
+    """Run `module`'s inner tests, each over its own scenario's files; return all the output."""
+    dirs: dict[str, str] = {}
+    for scenario in scenarios:
+        folder = root / scenario
+        folder.mkdir()
+        write(folder, scenario)
+        dirs[scenario] = str(folder)
+    inner = root / f"test_sealed_{root.name}.py"
+    inner.write_text(module.format(dirs=dirs), encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-c",
+            str(REPO_ROOT / "pyproject.toml"),
+            "--rootdir",
+            str(REPO_ROOT),
+            "-p",
+            "no:cacheprovider",
+            "--tb=long",
+            str(inner),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    return result.stdout + result.stderr
+
+
+def sealed_verdict(output: str, scenario: str) -> tuple[bool, bool]:
+    """Whether `scenario`'s inner test failed, and whether its marker reached the output.
+
+    The inner file lies outside the rootdir, so its summary lines read `FAILED ::test_<name>`.
+    """
+    failed = re.search(rf"^FAILED \S*::test_{scenario}\b", output, re.MULTILINE) is not None
+    return failed, sealed_marker(scenario) in output
+
+
+@pytest.fixture(scope="module")
+def sealed_output(tmp_path_factory: pytest.TempPathFactory) -> str:
+    root = tmp_path_factory.mktemp("tools")
+    return run_sealed_scenarios(root, INNER_TESTS, SEALED_SCENARIOS, _sealed_files)
+
+
+@pytest.mark.parametrize("scenario", SEALED_SCENARIOS)
+def test_a_failing_test_over_a_sealed_file_prints_no_line(
+    scenario: str, sealed_output: str
+) -> None:
+    assert sealed_verdict(sealed_output, scenario) == (True, False)

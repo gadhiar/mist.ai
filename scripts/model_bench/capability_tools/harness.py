@@ -30,6 +30,7 @@ import json
 import math
 import random
 import re
+from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -87,10 +88,8 @@ from backend.capabilities.music.capability import (
     PLAY,
     VOLUME,
     MusicCapability,
+    match_speaker,  # the capability's own target match: a case's speaker resolves as a call's
 )
-
-# The capability's own target match, so a case's speaker resolves as a call's does.
-from backend.capabilities.music.capability import _match as match_speaker
 from backend.capabilities.music.players import PlayerState, Speaker
 from backend.capabilities.music.spotify_api import (
     SEARCH_KINDS,
@@ -1898,55 +1897,97 @@ def load_case_file(path: Path, source: str) -> list[Case]:
     return cases
 
 
+BLIND_SOURCES = frozenset({"heldout-v3", "heldout-v4", "music-v3", "music-v4"})
+"""The sources nobody reads a line of before the gate has run."""
+
+
 def load_named(name: str) -> list[Case]:
     """The case set `--cases` names: each of its files in order, from this package's directory.
 
-    Ids are unique across the set. Nobody reads a blind file's lines before the gate has run,
-    so an error in one names the file, the line number and the id, never the line's text or
-    the reason, which can quote it.
+    Ids are unique across the set. An error in a blind file names the file, the line number
+    and the id, never the line's text or the reason, which can quote it; an error in a
+    readable file keeps its reason.
+
+    pytest's `--showlocals` prints the local variables of every frame in a failing test's
+    traceback, so this function raises `CaseError` from a frame that holds the set's name and
+    the message alone, never a `Case` or a line, and outside any handler, so no traceback
+    chains an earlier error. `_load_set` builds the cases and returns the message instead of
+    raising it.
     """
     if name not in CASE_FILES:
         raise CaseError(f"--cases is one of {sorted(CASE_FILES)}, not {name!r}")
-    blind = frozenset({"heldout-v3", "heldout-v4", "music-v3", "music-v4"})
+    loaded = _load_set(name)
+    if isinstance(loaded, str):
+        raise CaseError(loaded)
+    return loaded
 
-    def locate(path: Path, source: str, earlier: frozenset[str]) -> str:
-        """The first line of `path` that does not load, by number and id alone."""
-        ids: set[str] = set()
-        with path.open(encoding="utf-8") as handle:
-            for number, line in enumerate(handle, 1):
-                if not line.strip():
-                    continue
-                try:
-                    obj = json.loads(line)
-                except ValueError:
-                    return f"{path.name} line {number}: not JSON"
-                cid = obj.get("id") if isinstance(obj, dict) else None
-                plain = isinstance(cid, str) and re.fullmatch(r"[\w-]{1,40}", cid)
-                where = f"{path.name} line {number}, id {cid if plain else '?'}"
-                try:
-                    parse_case(obj, source)
-                except (ValueError, KeyError, TypeError):
-                    return f"{where}: not in the case format"
-                if cid in ids or cid in earlier:
-                    return f"{where}: the id repeats"
-                ids.add(cid)
-        return f"{path.name}: does not load"
 
+def _load_set(name: str) -> list[Case] | str:
+    """`name`'s cases, or the first error's message.
+
+    An exception other than `CaseError` from a readable file propagates through this frame
+    with its own traceback; every set in `CASE_FILES` is all blind or all readable, so the
+    cases this frame holds then are readable ones.
+    """
     cases: list[Case] = []
     for source, file_name in CASE_FILES[name]:
         path = PACKAGE_DIR / file_name
         earlier = frozenset(case.cid for case in cases)
-        try:
-            loaded = load_case_file(path, source)
-        except CaseError:
-            if source not in blind:
-                raise
-            loaded = None
+        if source in BLIND_SOURCES:
+            loaded = _load_blind(path, source)
+        else:
+            try:
+                loaded = load_case_file(path, source)
+            except CaseError as exc:
+                return str(exc)
         if loaded is None or any(case.cid in earlier for case in loaded):
-            # Raised outside the handler, so no traceback chains a message that quotes a line.
-            raise CaseError(locate(path, source, earlier))
+            return _locate(path, source, earlier)
         cases += loaded
     return cases
+
+
+def _load_blind(path: Path, source: str) -> list[Case] | None:
+    """A blind file's cases, or None when it does not load for any reason.
+
+    Any exception is dropped here, where its traceback would hold the file's lines; `_locate`
+    then names where the file fails from line numbers and ids alone.
+    """
+    try:
+        return load_case_file(path, source)
+    except Exception:  # noqa: BLE001 -- a blind file's error never leaves with its frames
+        return None
+
+
+def _locate(path: Path, source: str, earlier: frozenset[str]) -> str:
+    """The first line of `path` that does not load, by number and id alone."""
+    try:
+        return _first_failing_line(path, source, earlier)
+    except Exception as exc:  # noqa: BLE001 -- the exception's type alone leaves this frame
+        failure = type(exc).__name__
+    return f"{path.name}: does not load ({failure})"
+
+
+def _first_failing_line(path: Path, source: str, earlier: frozenset[str]) -> str:
+    ids: set[str] = set()
+    with path.open(encoding="utf-8") as handle:
+        for number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                return f"{path.name} line {number}: not JSON"
+            cid = obj.get("id") if isinstance(obj, dict) else None
+            plain = isinstance(cid, str) and re.fullmatch(r"[\w-]{1,40}", cid)
+            where = f"{path.name} line {number}, id {cid if plain else '?'}"
+            try:
+                parse_case(obj, source)
+            except Exception:  # noqa: BLE001 -- any failure is the line's, named by position
+                return f"{where}: not in the case format"
+            if cid in ids or cid in earlier:
+                return f"{where}: the id repeats"
+            ids.add(cid)
+    return f"{path.name}: does not load"
 
 
 def turn_type(case: Case) -> str:
@@ -2798,7 +2839,7 @@ def print_summary(summary: dict, runs: list[Run], cases: Sequence[Case]) -> None
 
 
 # ---------------------------------------------------------------------------------------------
-# Decisions: H1's rules for the arms this run has, and the D-gate on held-out v2
+# Decisions: H1's rules for the arms this run has, and the D-gate on the gate arm (`GATE_ARM`)
 # ---------------------------------------------------------------------------------------------
 
 _MISSES = ("FAIL", "INCONCLUSIVE (point misses)")
@@ -3013,6 +3054,22 @@ class _Checks:
             self.failed.append(label)
 
 
+def _set_counts(name: str) -> tuple[Counter[str], set[tuple[str, str]]]:
+    """`name`'s line count by source, and its date-only clock lines as `(source, id)` pairs.
+
+    The set's cases live in this frame only while they are counted, so `self_test`'s frame
+    holds counts and ids alone.
+    """
+    cases = load_named(name)
+    by_source = Counter(case.source for case in cases)
+    dated = {
+        (case.source, case.cid)
+        for case in cases
+        if case.date_only and any(want.names == {CLOCK_NOW} for want in case.wants)
+    }
+    return by_source, dated
+
+
 def self_test() -> int:
     """Load every case file, then drive scripted turns through the production turn, the world,
     the scorer and the summary, with no network. Prints `self-test: PASS` or the failed checks.
@@ -3020,17 +3077,24 @@ def self_test() -> int:
     from .production_turn import ScriptedServer, script_call  # it imports this module
 
     check = _Checks()
-    loaded = {
-        name: load_named(name)
+    present = [
+        name
         for name, files in CASE_FILES.items()
         if all((PACKAGE_DIR / file_name).exists() for _, file_name in files)
-    }
+    ]
+    # Counts and ids only: this frame never holds a blind file's Case, so an exception raised
+    # anywhere below shows none of its lines among a test's local variables.
+    counts: dict[str, Counter[str]] = {}
+    dated: set[tuple[str, str]] = set()
+    for name in present:
+        counts[name], dated_ids = _set_counts(name)
+        dated |= dated_ids
 
     def count(arm: str, source: str) -> int:
-        return sum(1 for case in loaded.get(arm, ()) if case.source == source)
+        return counts.get(arm, Counter())[source]
 
-    check(len(loaded.get("authored", ())) == 146, "146 authored cases")
-    check(len(loaded.get("heldout", ())) == 201, "201 held-out v1 lines")
+    check(sum(counts.get("authored", Counter()).values()) == 146, "146 authored cases")
+    check(sum(counts.get("heldout", Counter()).values()) == 201, "201 held-out v1 lines")
     check(count("heldout-v3", "heldout-v3") == 252, "252 held-out v3 lines")
     check(count("heldout-v3", "music-v3") == 60, "60 music v3 lines")
     check(count("heldout-v4", "heldout-v4") == 252, "252 held-out v4 lines")
@@ -3038,16 +3102,10 @@ def self_test() -> int:
     check(count("music-v2", "music-v2") == 60, "60 music v2 lines")
     check(len(DISTRACTOR_TOOLS) == len(DISTRACTOR_NAMES) == 62, "62 distinct distractors")
     # Ids only: every listed id is a clock line of its set, and no other line is date-only.
-    dated = {
-        (case.source, case.cid)
-        for cases in loaded.values()
-        for case in cases
-        if case.date_only and any(want.names == {CLOCK_NOW} for want in case.wants)
-    }
     listed = {(source, cid) for source, ids in date_only_ids().items() for cid in ids}
     check(dated == listed, "every date-only id names a clock line of its set")
-    authored = {case.cid: case for case in loaded.get("authored", ())}
-    music = {case.cid: case for case in loaded.get("music-v2", ())}
+    authored = {case.cid: case for case in load_named("authored")} if "authored" in present else {}
+    music = {case.cid: case for case in load_named("music-v2")} if "music-v2" in present else {}
 
     def flow(cid: str, replies: list[object], discovery: bool = False) -> Run:
         server = ScriptedServer(replies)
