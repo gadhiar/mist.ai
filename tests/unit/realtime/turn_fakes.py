@@ -24,6 +24,10 @@ does not start with `test_`, so pytest does not collect it. Each test file impor
   denial carries a winner's score.
 - `FakeCallLater`: the loop's `call_later` for a real `WakeArbiter`: it records each timer, and
   a test fires it by hand.
+- `RecordingTelemetrySink`: a telemetry sink that keeps every record and, strict by default,
+  raises `AssertionError` on a malformed one, so a capture bug fails the test that made it.
+  `RaisingTelemetrySink` raises `TelemetryUnavailableError` on every call, as a sink in trouble
+  would. `RecordingReplyAudio` is an attached reply audio sink that keeps every clip.
 - `Harness` and `make_harness`: a controller wired to all of the above.
 """
 
@@ -31,10 +35,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import heapq
 import itertools
+import json
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from backend.chat.stream_events import StreamEvent, Token, WSEvent
 from backend.chat.turn_scope import CommitResult, TurnDelivery, TurnRequest, TurnScope
@@ -81,6 +88,19 @@ from backend.realtime.turn import (
     WakeArbitration,
     WakeRank,
 )
+from backend.telemetry.records import (
+    TURN_OUTCOMES,
+    WAKE_SPOTTERS,
+    BargeInRecord,
+    SessionClosed,
+    SessionOpened,
+    TelemetryRecord,
+    ToolOutcome,
+    TurnRecord,
+    UtteranceDropRecord,
+    WakeRecord,
+)
+from backend.telemetry.writer import TelemetryUnavailableError
 from tests.fakes.speech import FakeSynthesizer, ScriptedWakeVerifier
 
 # -- Clock and ids -------------------------------------------------------------
@@ -406,6 +426,8 @@ class RecordingIngress:
         self.emitted = 0
         self.holding = False
         self.close_result: UtteranceDropped | None = None
+        self.drop_text: str | None = None
+        self.returns_drops = False
         self.first_pos: dict[str, int] = {}
 
     def _next_seq(self) -> int:
@@ -436,8 +458,25 @@ class RecordingIngress:
         self.calls.append(("expect_endpoint_wake", args, kwargs))
 
     def drop(self, utterance_id: str, reason: str) -> UtteranceDropped | None:
+        """None, as for an id ingress no longer holds; with `returns_drops`, the drop it returns.
+
+        A returned drop carries `drop_text` as its transcript and the last emitted `event_seq`,
+        as the real lever's does, so nothing counts as emitted.
+        """
         self.calls.append(("drop", utterance_id, reason))
-        return None
+        if not self.returns_drops:
+            return None
+        return UtteranceDropped(
+            epoch=self.epoch,
+            event_seq=self.emitted,
+            utterance_id=utterance_id,
+            first_pos=self._pos(utterance_id),
+            reason=reason,  # type: ignore[arg-type]
+            text=self.drop_text,
+            duration_ms=300,
+            no_speech_prob=None,
+            avg_logprob=None,
+        )
 
     def close(self) -> UtteranceDropped | None:
         self.calls.append(("close",))
@@ -702,6 +741,146 @@ class FakeAlarm:
         self.ringing = False
 
 
+# -- Telemetry -------------------------------------------------------------------------------
+
+_SEGMENT_KEYS = {"i", "text", "samples", "sent_ms", "play_ms", "played"}
+
+
+def _check_time(value: object) -> None:
+    assert isinstance(value, str), value
+    assert datetime.fromisoformat(value).utcoffset() is not None, value
+
+
+def _check_fields(record: object) -> None:
+    """Every field holds a value of its annotated type: str, int, bool, or None where allowed."""
+    for spec in dataclasses.fields(record):  # type: ignore[arg-type]
+        value = getattr(record, spec.name)
+        kind = str(spec.type)
+        if value is None:
+            assert "None" in kind, f"{type(record).__name__}.{spec.name} is None"
+            continue
+        if kind.startswith("bool"):
+            assert isinstance(value, bool), (spec.name, value)
+        elif kind.startswith("int"):
+            assert isinstance(value, int) and not isinstance(value, bool), (spec.name, value)
+        elif kind.startswith(("str", "TurnOutcome")):
+            assert isinstance(value, str), (spec.name, value)
+
+
+def check_record(record: object) -> None:
+    """Raise `AssertionError` unless `record` is a well-formed telemetry record."""
+    assert isinstance(
+        record,
+        SessionOpened
+        | SessionClosed
+        | TurnRecord
+        | ToolOutcome
+        | WakeRecord
+        | BargeInRecord
+        | UtteranceDropRecord,
+    ), f"unexpected record {type(record).__name__}"
+    _check_fields(record)
+    if isinstance(record, SessionOpened):
+        _check_time(record.connected_at)
+        assert record.endpoint_kind in ("desktop", "room"), record.endpoint_kind
+    elif isinstance(record, SessionClosed):
+        _check_time(record.disconnected_at)
+    elif isinstance(record, TurnRecord):
+        _check_time(record.started_at)
+        _check_time(record.ended_at)
+        assert record.outcome in TURN_OUTCOMES, record.outcome
+        assert record.modality in ("voice", "text"), record.modality
+        assert (record.request_text is None) == (record.event_id is not None), record
+        assert (record.merged_into is not None) == (record.outcome == "merged"), record
+        stamps = json.loads(record.stamps_json)
+        assert all(isinstance(v, int) for v in stamps.values()), stamps
+        assert isinstance(json.loads(record.metrics_json), dict)
+        segments = json.loads(record.segments_json)
+        assert all(set(s) == _SEGMENT_KEYS for s in segments), segments
+        assert record.played_samples >= 0 and record.played_words >= 0
+        assert (record.tts_engine is None) == (segments == []), record
+    elif isinstance(record, ToolOutcome):
+        assert record.status, record
+        if record.data_json is not None:
+            json.loads(record.data_json)
+    elif isinstance(record, WakeRecord):
+        _check_time(record.at)
+        assert record.wake_id and record.outcome, record
+        assert record.spotter in WAKE_SPOTTERS, record.spotter
+        # Only an accepted name has a screen time; only one that opened a turn names it.
+        settled = record.outcome in ("accepted", "no_request")
+        assert (record.wake_screen_ms is not None) == settled, record
+        assert (record.turn_id is not None) == (record.outcome == "accepted"), record
+        assert record.wake_screen_ms is None or record.wake_screen_ms >= 0, record
+    elif isinstance(record, BargeInRecord):
+        _check_time(record.at)
+        assert record.barge_id and record.turn_id and record.source and record.verdict, record
+        assert record.reaction_ms is None or record.reaction_ms >= 0, record
+        assert record.self_interruption == (record.verdict == "echo_guard"), record
+        assert record.overlap_words >= 0, record
+    elif isinstance(record, UtteranceDropRecord):
+        _check_time(record.at)
+        assert record.drop_id and record.reason and record.gpu_state, record
+        assert record.duration_ms is None or record.duration_ms >= 0, record
+
+
+class RecordingTelemetrySink:
+    """A `TelemetrySink` that keeps what it is given; strict, it refuses a malformed record."""
+
+    def __init__(self, *, strict: bool = True) -> None:
+        self.strict = strict
+        self.records: list[TelemetryRecord] = []
+
+    def submit(self, record: TelemetryRecord) -> None:
+        if self.strict:
+            check_record(record)
+        self.records.append(record)
+
+    async def write_now(self, record: TelemetryRecord) -> None:
+        self.submit(record)
+
+    def of(self, kind: type) -> list:
+        return [r for r in self.records if isinstance(r, kind)]
+
+    @property
+    def turns(self) -> list[TurnRecord]:
+        return self.of(TurnRecord)
+
+
+class RaisingTelemetrySink:
+    """A sink that fails every call with a `MistError`, as one in trouble would."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def submit(self, record: TelemetryRecord) -> None:
+        self.calls += 1
+        raise TelemetryUnavailableError("the sink is down")
+
+    async def write_now(self, record: TelemetryRecord) -> None:
+        self.calls += 1
+        raise TelemetryUnavailableError("the sink is down")
+
+
+@dataclass
+class KeptClip:
+    turn_id: str
+    pcm16: bytes
+    sample_rate: int
+    played_samples: int
+
+
+class RecordingReplyAudio:
+    """An attached `ReplyAudioSink` that keeps every clip it is handed."""
+
+    def __init__(self, *, attached: bool = True) -> None:
+        self.attached = attached
+        self.clips: list[KeptClip] = []
+
+    def keep(self, turn_id: str, pcm16: bytes, sample_rate: int, played_samples: int) -> None:
+        self.clips.append(KeptClip(turn_id, pcm16, sample_rate, played_samples))
+
+
 # -- Host and arbiter ------------------------------------------------------------------------
 
 
@@ -913,6 +1092,10 @@ def make_harness(
     aec: AecMode = "headset",
     alarm_ringing: Callable[[], bool] | None = None,
     verifier: ScriptedWakeVerifier | None | bool = True,
+    telemetry: object | None = None,
+    reply_audio: object | None = None,
+    gpu_state: Callable[[], str] | None = None,
+    wrap_responder: Callable[[FakeResponder], object] | None = None,
 ) -> Harness:
     """A controller wired to every fake; `synthesizer=False` builds one with no TTS.
 
@@ -923,6 +1106,10 @@ def make_harness(
     thresholds the gate and the controller read: by default a `ScriptedWakeVerifier`, 0.5 for
     every cutoff; `verifier=None` wires none, so every wake fails closed. Its scores are never
     read here: a test posts each `WakeVerified` itself.
+
+    `telemetry`, `reply_audio` and `gpu_state` are passed to the controller only when given, so
+    every other test builds it with their defaults; `wrap_responder` puts a responder (a
+    `PowerGatedResponder`) in front of the fake one, which `Harness.responder` still names.
     """
     clock = FakeClock()
     ids = IdCounter(id_prefix)
@@ -960,7 +1147,7 @@ def make_harness(
     )
     kwargs: dict[str, object] = {
         "session_id": session_id,
-        "responder": responder,
+        "responder": responder if wrap_responder is None else wrap_responder(responder),
         "outbound": outbound,
         "host": host,
         "placement": placement or floor_placement,
@@ -984,6 +1171,13 @@ def make_harness(
     }
     if alarm_ringing is not None:
         kwargs["alarm_ringing"] = alarm_ringing
+    for name, value in (
+        ("telemetry", telemetry),
+        ("reply_audio", reply_audio),
+        ("gpu_state", gpu_state),
+    ):
+        if value is not None:
+            kwargs[name] = value
     controller = TurnController(**kwargs)  # type: ignore[arg-type]
     built.append(controller)
     if start:

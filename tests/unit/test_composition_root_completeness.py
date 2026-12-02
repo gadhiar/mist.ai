@@ -74,6 +74,7 @@ from pathlib import Path
 import pytest
 
 from backend import server
+from backend.telemetry import NullReplyAudioSink, NullTelemetrySink, TelemetryWriter
 from tests.unit.devices.test_listener import entry, secret_for, write_registry
 from tests.unit.test_server_health_wiring import (  # noqa: F401 -- the fixture
     _free_port,
@@ -153,6 +154,7 @@ EXPECTED_BUILDER_CALL_SITES: frozenset[str] = frozenset(
         "_build_gpu_yield",
         "_build_power",
         "_build_power_gate",
+        "_build_telemetry_writer",
         "_build_runtime",
         "_build_uptime_recorder",
         "build_capability_host",
@@ -429,3 +431,63 @@ class TestCapabilityHostRouting:
         assert (unbound, bound, other) == (None, self.DEVICE, None)
         assert area_of(self.DEVICE) == self.AREA
         assert area_of("desktop") is None
+
+
+class RecordingWriter(TelemetryWriter):
+    """A `TelemetryWriter` that records its start and stop and opens nothing."""
+
+    def __init__(self, db_path: Path) -> None:
+        super().__init__(db_path)
+        self.events: list[str] = []
+
+    async def start(self) -> None:
+        self.events.append("start")
+
+    async def stop(self) -> None:
+        self.events.append("stop")
+
+
+class TestTelemetryWiring:
+    """The guard proves `lifespan` names `telemetry`; these prove what the runtime is given and
+    that the writer runs for the runtime's whole life.
+    """
+
+    @pytest.mark.asyncio
+    async def test_lifespan_starts_the_writer_before_the_build_and_stops_it_at_shutdown(
+        self, lifespan_harness, monkeypatch, tmp_path  # noqa: F811 -- the imported fixture
+    ):
+        writer = RecordingWriter(tmp_path / "event_store.db")
+        environs: list[object] = []
+
+        def build_writer(knowledge_config, environ):
+            environs.append(environ)
+            return writer
+
+        monkeypatch.setattr(server, "_build_telemetry_writer", build_writer)
+        monkeypatch.setenv("MIST_SESSION_ORIGIN", "test")
+        lifespan_harness.configure(tts_enabled=False)
+        await lifespan_harness.start()
+
+        async with server.lifespan(server.app):
+            during = list(writer.events)
+            (call,) = lifespan_harness.factory.calls
+
+        assert environs == [server.os.environ]
+        assert during == ["start"]
+        assert writer.events == ["start", "stop"]
+        assert call["telemetry"] is writer
+        assert isinstance(call["reply_audio"], NullReplyAudioSink)
+        assert call["session_origin"] == "test", "eval traffic must not read as real use"
+
+    @pytest.mark.asyncio
+    async def test_with_telemetry_off_the_runtime_gets_the_null_sink(
+        self, lifespan_harness, monkeypatch  # noqa: F811 -- the imported fixture
+    ):
+        monkeypatch.setenv("MIST_TELEMETRY", "off")
+        lifespan_harness.configure(tts_enabled=False)
+        await lifespan_harness.start()
+
+        async with server.lifespan(server.app):
+            (call,) = lifespan_harness.factory.calls
+
+        assert isinstance(call["telemetry"], NullTelemetrySink)

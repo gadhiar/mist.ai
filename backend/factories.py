@@ -116,6 +116,7 @@ if TYPE_CHECKING:
     from backend.realtime.protocol import PowerLevel
     from backend.realtime.runtime import EngineLoaders, GpuMeter, MistRuntime
     from backend.realtime.session import CapabilityMessage, InferenceLanes, SpeechEngines
+    from backend.telemetry.sink import ReplyAudioSink, TelemetrySink
 
 logger = logging.getLogger(__name__)
 
@@ -1912,6 +1913,35 @@ def _real_engine_loaders() -> "EngineLoaders":
     )
 
 
+TELEMETRY_ENV = "MIST_TELEMETRY"
+"""`on` (the default) captures telemetry into the event store; `off` captures nothing."""
+
+
+def build_telemetry_sink(config: KnowledgeConfig, *, environ: Mapping[str, str]) -> "TelemetrySink":
+    """The telemetry sink: a `TelemetryWriter` on the event store, or `NullTelemetrySink`.
+
+    The records live in the event store's file, so there is nothing to write to when the
+    event store is off or in memory, and capture is off then too. A value of `MIST_TELEMETRY`
+    other than `on` or `off` turns capture off with a warning, because capture records Raj's
+    turns and an unclear switch must not be read as consent. The writer is returned stopped;
+    the caller starts and stops it.
+    """
+    from backend.telemetry import NullTelemetrySink, TelemetryWriter
+
+    switch = environ.get(TELEMETRY_ENV, "on").strip().lower()
+    if switch not in ("on", "off"):
+        logger.warning("%s=%r is neither on nor off: telemetry is off", TELEMETRY_ENV, switch)
+        return NullTelemetrySink()
+    if switch == "off":
+        logger.info("Telemetry is off (%s=off)", TELEMETRY_ENV)
+        return NullTelemetrySink()
+    db_path = config.event_store.db_path or str(Path.home() / ".mist" / "event_store.db")
+    if not config.event_store.enabled or db_path == ":memory:":
+        logger.info("Telemetry is off: the event store it writes to is off or in memory")
+        return NullTelemetrySink()
+    return TelemetryWriter(db_path)
+
+
 def build_mist_runtime(
     config: KnowledgeConfig,
     *,
@@ -1931,6 +1961,9 @@ def build_mist_runtime(
     on_capability_message: "Callable[[str, CapabilityMessage], None] | None" = None,
     register_prompt: str | None = None,
     torch_loader: Callable[[], object] | None = None,
+    telemetry: "TelemetrySink | None" = None,
+    reply_audio: "ReplyAudioSink | None" = None,
+    session_origin: str = "real",
 ) -> "MistRuntime":
     """Compose what every realtime session shares: responder, speech engines, lanes, settings.
 
@@ -1967,6 +2000,11 @@ def build_mist_runtime(
             `alarm_report`.
         register_prompt: The persona's register sentence, passed to the handler build.
         torch_loader: Imports torch for the GPU control's cache release; torch itself when None.
+        telemetry: Where every session's and turn's telemetry goes; `NullTelemetrySink` when
+            None, so a caller that does not capture writes nothing.
+        reply_audio: Keeps each turn's played reply audio; `NullReplyAudioSink` when None.
+        session_origin: The origin every telemetry record names, the event store's
+            `session_origin` (`MIST_SESSION_ORIGIN`); `lifespan` passes it.
     """
     import importlib
 
@@ -1976,6 +2014,7 @@ def build_mist_runtime(
     from backend.realtime.lanes import InferenceLane
     from backend.realtime.runtime import GpuEngines, MistRuntime, TorchGpuMeter, primary_placement
     from backend.realtime.session import InferenceLanes, SessionServices
+    from backend.telemetry.sink import NullReplyAudioSink, NullTelemetrySink
 
     provider = llm_provider if llm_provider is not None else build_llm_provider(config)
     level: Callable[[], PowerLevel] = power_level or (
@@ -2050,6 +2089,9 @@ def build_mist_runtime(
         power_level=level,
         tts_enabled=tts_enabled,
         power_gate=power_gate,
+        telemetry=telemetry if telemetry is not None else NullTelemetrySink(),
+        reply_audio=reply_audio if reply_audio is not None else NullReplyAudioSink(),
+        session_origin=session_origin,
         **extra,  # type: ignore[arg-type]
     )
     return MistRuntime(

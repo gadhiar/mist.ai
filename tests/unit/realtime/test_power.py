@@ -22,7 +22,8 @@ import pytest_asyncio
 
 from backend.capabilities.power import FixedTiers, GpuYieldPower, PowerLevel, SingleModelTiers
 from backend.chat.stream_events import Token
-from backend.gpu_yield import GpuYield
+from backend.chat.turn_scope import TurnRequest, TurnScope
+from backend.gpu_yield import YIELDED_MESSAGE, GpuYield
 from backend.realtime import runtime as runtime_module
 from backend.realtime.budget import EngineOption, PlacementConfig, VoiceSettings
 from backend.realtime.errors import RealtimeError, SpeechEngineError
@@ -30,9 +31,12 @@ from backend.realtime.lanes import LaneJobCancelled
 from backend.realtime.power import (
     NO_MODEL_MESSAGE,
     PowerGate,
+    PowerGatedResponder,
     PowerWatcher,
     SynthesizerSlot,
     TranscriberSlot,
+    gpu_yield_refusal,
+    refusal_kind,
 )
 from backend.realtime.protocol import VoiceDecisionPlacement
 from backend.realtime.runtime import (
@@ -869,6 +873,81 @@ def test_a_runtime_without_gpu_control_releases_nothing():
 
     assert runtime.release_gpu_engines() == 0
     assert runtime.reload_gpu_engines() is None
+
+
+# -- The gate's GPU state, for telemetry ---------------------------------------------------------
+
+
+class ModelPath:
+    """The inner responder: opens a plain scope and records each request."""
+
+    def __init__(self) -> None:
+        self.opened: list[TurnRequest] = []
+
+    def open_turn(self, request: TurnRequest) -> TurnScope:
+        self.opened.append(request)
+        return TurnScope(session_id=request.session_id, turn_index=0, request=request)
+
+
+def request(text: str = "what time is it") -> TurnRequest:
+    return TurnRequest(session_id="session-1", user_text=text, origin="text", channel="text")
+
+
+def gated(tiers: dict[str, object], state: str) -> tuple[PowerGatedResponder, ModelPath]:
+    def gpu() -> str:
+        return state
+
+    tier_providers = FixedTiers(tiers)  # type: ignore[arg-type]
+    gpu_gate = PowerGate(Level("full"), tier_providers, gpu_yield_refusal(gpu), gpu_state=gpu)
+    inner = ModelPath()
+    return PowerGatedResponder(inner, gpu_gate), inner  # type: ignore[arg-type]
+
+
+class TestGateGpuState:
+    def test_a_gate_built_without_gpu_state_reads_normal(self):
+        assert gate(Level("full")).gpu_state() == "normal"
+
+    @pytest.mark.parametrize("state", ["normal", "yielded", "resuming"])
+    def test_the_gate_reads_the_gpu_state_it_was_given_at_each_call(self, state):
+        current = ["normal"]
+        gpu_gate = PowerGate(
+            Level("full"), FixedTiers({}), lambda: NO_MODEL_MESSAGE, gpu_state=lambda: current[0]
+        )
+        current[0] = state
+        assert gpu_gate.gpu_state() == state
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("state", "kind", "message"),
+        [("yielded", "yielded", YIELDED_MESSAGE), ("normal", "no_model", NO_MODEL_MESSAGE)],
+    )
+    async def test_a_refused_scope_is_stamped_with_why_and_its_refusal_text_is_unchanged(
+        self, state, kind, message
+    ):
+        responder, inner = gated({}, state)
+        scope = responder.open_turn(request())
+        assert refusal_kind(scope) == kind
+        assert inner.opened == []
+        events = [event async for event in responder.stream_turn(scope)]
+        assert events[0].payload["message"] == message  # type: ignore[attr-defined]
+
+    def test_the_stamp_is_taken_when_the_turn_opens_not_when_it_is_read(self):
+        current = ["yielded"]
+
+        def gpu() -> str:
+            return current[0]
+
+        gpu_gate = PowerGate(Level("off"), FixedTiers({}), gpu_yield_refusal(gpu), gpu_state=gpu)
+        responder = PowerGatedResponder(ModelPath(), gpu_gate)  # type: ignore[arg-type]
+        scope = responder.open_turn(request())
+        current[0] = "normal"
+        assert refusal_kind(scope) == "yielded"
+
+    def test_a_turn_on_the_model_path_has_no_refusal_kind(self):
+        responder, inner = gated({"interaction": object()}, "normal")
+        scope = responder.open_turn(request())
+        assert refusal_kind(scope) is None
+        assert [r.user_text for r in inner.opened] == ["what time is it"]
 
 
 ZONE = (
