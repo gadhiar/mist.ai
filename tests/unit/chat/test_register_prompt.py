@@ -150,10 +150,10 @@ async def _run_turn(
 
 
 def test_spoken_register_text_is_the_measured_text():
-    """The H1 candidates `spoken_register.imperative`, verbatim."""
+    """The brief wording D4 measured restoring spoken tool calls, verbatim."""
     assert SPOKEN_REGISTER_TEXT == (
-        "This reply is spoken aloud. Answer first, in one or two short sentences, three at most "
-        "unless asked for more, and stop once it's answered. No lists, markdown or symbols."
+        "This reply is spoken aloud. Keep it to one or two short sentences, three at most unless "
+        "asked for more. No lists, markdown or symbols."
     )
 
 

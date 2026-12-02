@@ -267,6 +267,11 @@ class _Port:
     def drain_events(self, session_id: str) -> list[dict[str, object]]:
         return []
 
+    def round_reply(self, records: Any) -> str | None:
+        from backend.capabilities.replies import round_end_reply
+
+        return round_end_reply(records)
+
 
 def _tool_call_pass() -> ScriptedPass:
     """A pass that asks for the port's tool and says nothing."""
@@ -991,9 +996,11 @@ class TestMemoryContextEvent:
 
 # --- The legacy path ------------------------------------------------------------------------
 
-# sha256 of the legacy turn's prompt and events (`_legacy_digest`), recorded on the base
-# before the memory wiring (db22eb22). It changes only when the legacy path does.
-_LEGACY_DIGEST = "61fe7a734e7ad7569566ff33ec9e23e5324f36f5316a83dd5b12eb2d89524b8d"
+# sha256 of the legacy turn's prompt and events (`_legacy_digest`), first recorded on the base
+# before the memory wiring (db22eb22). It changes only when the legacy path or the prompt text
+# the turn carries does. Re-recorded for T18's spoken register: the turn is a voice turn, so
+# `SPOKEN_REGISTER_TEXT` is in its messages; the legacy path did not change.
+_LEGACY_DIGEST = "e9a03cf35f65eb0b1d4dd3360d1938fedab65bc95ce328d1d0a2cedcabe33a91"
 
 
 def _event_record(event: StreamEvent) -> dict[str, Any]:
