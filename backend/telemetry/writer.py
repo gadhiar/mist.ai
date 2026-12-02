@@ -47,6 +47,7 @@ from .records import (
     FlagRecord,
     GraphSizeSample,
     HostEventRecord,
+    ReplyClipDeleted,
     ReplyClipRecord,
     ReviewRatingRecord,
     ReviewSampleRecord,
@@ -67,7 +68,7 @@ DEFAULT_BATCH = 64
 DEFAULT_FLUSH_S = 1.0
 BUSY_TIMEOUT_S = 5.0
 
-# The table each insert record lands in. `SessionClosed` is the one update, handled apart.
+# The table each insert record lands in. The set-once updates are `_SET_ONCE_UPDATES`.
 _INSERT_TABLES: dict[type, str] = {
     SessionOpened: "session_endpoints",
     TurnRecord: "turn_telemetry",
@@ -88,7 +89,21 @@ _INSERT_TABLES: dict[type, str] = {
 # Fields whose column name is a Python keyword, so the field carries a trailing underscore.
 _COLUMN_FOR_FIELD = {"class_": "class"}
 
-_CLOSE_SESSION_SQL = "UPDATE session_endpoints SET disconnected_at = ? WHERE session_id = ?"
+# The records that set a set-once column: the UPDATE, the fields it binds in order, and the
+# refusal when no row matches. A second update of the same row is refused by the table's
+# trigger, so it is counted as a refused row like any other.
+_SET_ONCE_UPDATES: dict[type, tuple[str, tuple[str, ...], str]] = {
+    SessionClosed: (
+        "UPDATE session_endpoints SET disconnected_at = ? WHERE session_id = ?",
+        ("disconnected_at", "session_id"),
+        "session_endpoints has no row for the closed session",
+    ),
+    ReplyClipDeleted: (
+        "UPDATE reply_audio_clips SET deleted_at = ? WHERE turn_id = ?",
+        ("deleted_at", "turn_id"),
+        "reply_audio_clips has no row for the deleted clip",
+    ),
+}
 
 # What a single row can fail with while the rest of its transaction stands: a constraint or
 # trigger refusal, or a value SQLite cannot bind.
@@ -138,7 +153,7 @@ _INSERTS: dict[type, tuple[str, tuple[str, ...]]] = {
     record_type: _insert_statement(record_type, table)
     for record_type, table in _INSERT_TABLES.items()
 }
-_RECORD_TYPES = frozenset(_INSERTS) | {SessionClosed}
+_RECORD_TYPES = frozenset(_INSERTS) | frozenset(_SET_ONCE_UPDATES)
 
 
 class TelemetryWriter:
@@ -393,10 +408,12 @@ class TelemetryWriter:
         return _BatchResult(written=written, rejected=rejected, first_refusal=first_refusal)
 
     def _apply(self, conn: sqlite3.Connection, record: object) -> None:
-        if isinstance(record, SessionClosed):
-            cursor = conn.execute(_CLOSE_SESSION_SQL, (record.disconnected_at, record.session_id))
+        update = _SET_ONCE_UPDATES.get(type(record))
+        if update is not None:
+            sql, names, missing = update
+            cursor = conn.execute(sql, tuple(getattr(record, name) for name in names))
             if cursor.rowcount == 0:
-                raise sqlite3.IntegrityError("session_endpoints has no row for the closed session")
+                raise sqlite3.IntegrityError(missing)
             return
         sql, names = _INSERTS[type(record)]
         conn.execute(sql, tuple(getattr(record, name) for name in names))

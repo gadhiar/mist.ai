@@ -4,7 +4,7 @@ Each insert record's fields are its table's columns, in `schema.sql`'s order and
 names, so `TelemetryWriter` derives its SQL from the fields and a column added later is a field
 added here. The one rename is `ReviewSampleRecord.class_`, stored as `class`, because `class` is
 a Python keyword. A table's set-once column (`disconnected_at`, `deleted_at`) is not an insert
-field; `SessionClosed` sets `disconnected_at`.
+field; `SessionClosed` sets `disconnected_at` and `ReplyClipDeleted` sets `deleted_at`.
 
 Records carry plain values only: times are ISO-8601 UTC text, booleans are `bool`, and every
 `*_json` field is JSON text the producer encoded. They do no validation of their own, because a
@@ -292,6 +292,14 @@ class ReplyClipRecord:
     created_at: str
 
 
+@dataclass(frozen=True, slots=True)
+class ReplyClipDeleted:
+    """The sweeper removed a kept clip: sets its `reply_audio_clips.deleted_at`, once."""
+
+    turn_id: str
+    deleted_at: str
+
+
 TelemetryRecord = (
     SessionOpened
     | SessionClosed
@@ -308,4 +316,5 @@ TelemetryRecord = (
     | HostEventRecord
     | GraphSizeSample
     | ReplyClipRecord
+    | ReplyClipDeleted
 )

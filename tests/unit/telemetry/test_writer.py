@@ -296,6 +296,7 @@ class TestRecords:
             rec.HostEventRecord,
             rec.GraphSizeSample,
             rec.ReplyClipRecord,
+            rec.ReplyClipDeleted,
         }
         assert set(rec.TelemetryRecord.__args__) == named
 
@@ -343,6 +344,25 @@ class TestWriteNow:
             with pytest.raises(TelemetryUnavailableError):
                 await writer.write_now(rec.SessionClosed(session_id="s-9", disconnected_at=_T1))
             assert _rows(path, "SELECT disconnected_at FROM session_endpoints") == [(_T1,)]
+        finally:
+            await writer.stop()
+
+    @pytest.mark.asyncio
+    async def test_reply_clip_deleted_sets_deleted_at_once(self, tmp_path: Path) -> None:
+        path = _store(tmp_path)
+        writer = TelemetryWriter(str(path))
+        await writer.start()
+        try:
+            await writer.write_now(dict(_one_of_each())["reply_audio_clips"])
+            await writer.write_now(rec.ReplyClipDeleted(turn_id="t-1", deleted_at=_T1))
+            assert _rows(path, "SELECT deleted_at FROM reply_audio_clips") == [(_T1,)]
+            with pytest.raises(TelemetryUnavailableError):
+                await writer.write_now(
+                    rec.ReplyClipDeleted(turn_id="t-1", deleted_at="2026-12-01T10:00:00Z")
+                )
+            with pytest.raises(TelemetryUnavailableError):
+                await writer.write_now(rec.ReplyClipDeleted(turn_id="t-9", deleted_at=_T1))
+            assert _rows(path, "SELECT deleted_at FROM reply_audio_clips") == [(_T1,)]
         finally:
             await writer.stop()
 
@@ -527,6 +547,23 @@ class TestSubmit:
         counters = writer.counters()
         assert (counters.written, counters.rejected, counters.failed) == (2, 1, 0)
         assert _count(path, "utterance_drops") == 2
+
+    @pytest.mark.asyncio
+    async def test_a_second_clip_deletion_is_refused_without_sinking_its_batch(
+        self, tmp_path: Path
+    ) -> None:
+        path = _store(tmp_path)
+        writer = TelemetryWriter(str(path), batch=64, flush_s=60.0)
+        await writer.start()
+        writer.submit(dict(_one_of_each())["reply_audio_clips"])
+        writer.submit(rec.ReplyClipDeleted(turn_id="t-1", deleted_at=_T1))
+        writer.submit(rec.ReplyClipDeleted(turn_id="t-1", deleted_at="2026-12-01T10:00:00Z"))
+        writer.submit(_drop(1))
+        await writer.stop()
+        counters = writer.counters()
+        assert (counters.written, counters.rejected, counters.failed) == (3, 1, 0)
+        assert _rows(path, "SELECT deleted_at FROM reply_audio_clips") == [(_T1,)]
+        assert _count(path, "utterance_drops") == 1
 
     @pytest.mark.asyncio
     async def test_submit_from_another_thread_is_written(self, tmp_path: Path) -> None:
