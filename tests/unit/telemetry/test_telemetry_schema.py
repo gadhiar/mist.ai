@@ -597,6 +597,20 @@ class TestEnumeratedColumns:
             "held_cancelled",
         )
 
+    def test_a_followup_wake_inserts_and_an_unknown_spotter_is_refused(
+        self, tmp_path: Path
+    ) -> None:
+        # Room listening (N3) writes wake rows under the spotter `followup`; `outcome` has no
+        # CHECK, so N3's own outcome names such as `lapsed` store as they are.
+        assert records.WAKE_SPOTTERS == ("server", "endpoint", "followup")
+        conn = _initialized(tmp_path)
+        row = _APPEND_ONLY_ROWS["wake_events"]
+        _insert(conn, "wake_events", {**row, "spotter": "followup", "outcome": "lapsed"})
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert(conn, "wake_events", {**row, "wake_id": "w-2", "spotter": "room"})
+        stored = conn.execute("SELECT spotter, outcome FROM wake_events").fetchall()
+        assert [tuple(r) for r in stored] == [("followup", "lapsed")]
+
     def test_review_samples_are_unique_per_week_and_position(self, tmp_path: Path) -> None:
         conn = _initialized(tmp_path)
         row = _APPEND_ONLY_ROWS["review_samples"]

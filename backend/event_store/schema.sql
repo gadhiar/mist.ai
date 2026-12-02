@@ -580,7 +580,7 @@ CREATE TABLE IF NOT EXISTS wake_events (
     at TEXT NOT NULL,
     session_id TEXT NOT NULL,
     endpoint TEXT NOT NULL,
-    spotter TEXT NOT NULL CHECK (spotter IN ('server', 'endpoint')),
+    spotter TEXT NOT NULL CHECK (spotter IN ('server', 'endpoint', 'followup')),
     keyword TEXT,
     score REAL,
     reference_score REAL,
