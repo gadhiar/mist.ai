@@ -347,6 +347,55 @@ def test_the_cli_exits_1_when_a_wanted_call_misses_its_status(
     assert out.read_text(encoding="utf-8") == ""
 
 
+def test_the_cli_writes_the_examples_of_every_phrasings_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lights = _write(tmp_path / "lights.jsonl", [_line()])
+    chat = _write(tmp_path / "chat.jsonl", [_line(id="n1", text="Hi.", tier="negative", calls=[])])
+    out = tmp_path / "examples.jsonl"
+    code = fd.main(
+        ["--phrasings", str(lights), str(chat), "--base-url", BASE_URL, "--out", str(out)],
+        stateless=lambda: pt.ScriptedServer(["Hello."]),
+        count=_count,
+    )
+    assert code == 0
+    assert [example.id for example in load_examples(out)] == ["x1/0", "n1/0"]
+    assert capsys.readouterr().out.splitlines() == [
+        "direct: 1 read, 1 examples, 0 dropped",
+        "negative: 1 read, 1 examples, 0 dropped",
+    ]
+
+
+def test_an_id_repeated_across_phrasings_files_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = _write(tmp_path / "a.jsonl", [_line()])
+    second = _write(tmp_path / "b.jsonl", [_line(text="Switch the anglepoise off.")])
+    with pytest.raises(fd.PhrasingError, match="b.jsonl"):
+        fd.load_phrasings(first, second)
+    out = tmp_path / "examples.jsonl"
+    argv = ["--phrasings", str(first), str(second), "--base-url", BASE_URL, "--out", str(out)]
+    with pytest.raises(SystemExit) as refused:
+        fd.main(argv)
+    assert refused.value.code == 2 and not out.exists()
+    assert "an id repeats" in capsys.readouterr().err
+
+
+def test_the_phrasings_default_is_the_lights_and_clock_file(tmp_path: Path) -> None:
+    seen: list[tuple[Path, ...]] = []
+
+    def load(*paths: Path) -> list[fd.Phrasing]:
+        seen.append(paths)
+        return []
+
+    out = tmp_path / "examples.jsonl"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fd, "load_phrasings", load)
+        patch.setattr(fd, "conversation_model", lambda base_url: "m")
+        code = fd.main(["--base-url", BASE_URL, "--out", str(out)], count=_count)
+    assert code == 0 and seen == [(fd.PHRASINGS,)]
+
+
 def test_the_prompt_count_resends_the_body_with_max_tokens_one() -> None:
     sent: list[dict] = []
 
@@ -425,6 +474,11 @@ def test_the_training_phrasings_load_and_call_production_tools() -> None:
     assert len(phrasings) == 596
     names = {call.name for phrasing in phrasings for call in phrasing.calls}
     assert names <= h.PRODUCTION_TOOLS
+
+
+def test_both_training_files_load_together() -> None:
+    """H7 step 2 passes both files, so their ids must not repeat across them."""
+    assert len(fd.load_phrasings(*TRAINING_FILES)) == 596 + 136
 
 
 def _music_tier(phrasing: fd.Phrasing) -> str:
