@@ -18,7 +18,8 @@ A batch that cannot be written (store missing, locked past the timeout, tables a
 it is logged once, as one warning, and its records are counted in `failed`, and the next batch
 starts over. A row the schema refuses (a duplicate key, a NULL in a NOT NULL column, a value a
 CHECK does not list, an update a trigger forbids) is counted in `rejected`, and the rest of its
-batch is written.
+batch is written. So is a row SQLite cannot bind (a lone surrogate in a string, an integer past
+64 bits). Every batch's transaction ends, committed or rolled back, before the next one starts.
 
 `write_now` serves the API writes (flags, sittings, ratings, attestations): it waits for the row
 on the same worker thread, so it is ordered with the batches, and raises
@@ -106,8 +107,19 @@ _SET_ONCE_UPDATES: dict[type, tuple[str, tuple[str, ...], str]] = {
 }
 
 # What a single row can fail with while the rest of its transaction stands: a constraint or
-# trigger refusal, or a value SQLite cannot bind.
-_ROW_ERRORS = (sqlite3.IntegrityError, sqlite3.InterfaceError, sqlite3.ProgrammingError)
+# trigger refusal, or a value SQLite cannot bind. `sqlite3` raises the last two outside its own
+# hierarchy: a `str` holding a lone surrogate cannot be encoded as UTF-8, and an `int` past 64
+# bits does not fit SQLite's INTEGER.
+_ROW_ERRORS = (
+    sqlite3.IntegrityError,
+    sqlite3.InterfaceError,
+    sqlite3.ProgrammingError,
+    UnicodeEncodeError,
+    OverflowError,
+)
+
+# Everything a write can fail with: a refused or unbindable row, or a failed transaction.
+_WRITE_ERRORS = (sqlite3.Error, UnicodeEncodeError, OverflowError)
 
 # Put on the queue by `stop`, after every accepted record, in the slot kept free for it.
 _STOP = object()
@@ -273,7 +285,7 @@ class TelemetryWriter:
         loop = asyncio.get_running_loop()
         try:
             result = await loop.run_in_executor(self._executor, self._write_one, record)
-        except sqlite3.Error as exc:
+        except _WRITE_ERRORS as exc:
             raise TelemetryUnavailableError(f"telemetry row not stored: {exc}") from exc
         except RuntimeError as exc:
             # The executor shut down between the check above and the call.
@@ -343,7 +355,7 @@ class TelemetryWriter:
         loop = asyncio.get_running_loop()
         try:
             result = await loop.run_in_executor(self._executor, self._write_batch, batch)
-        except sqlite3.Error as exc:
+        except _WRITE_ERRORS as exc:
             self._failed += len(batch)
             logger.warning("Telemetry: a batch of %d records was not written: %s", len(batch), exc)
             return
@@ -380,14 +392,20 @@ class TelemetryWriter:
     def _write(self, records: Sequence[object], *, strict: bool) -> _BatchResult:
         """Write `records` in one transaction; a refused row is skipped unless `strict`.
 
+        However the call ends, the transaction ends with it, committed or rolled back, so no
+        write lock outlives the batch and keeps other connections waiting.
+
         Raises:
             sqlite3.Error: The transaction failed and nothing was written; with `strict`, also
                 a refused row.
+            UnicodeEncodeError: With `strict`, a text value SQLite cannot bind.
+            OverflowError: With `strict`, an integer SQLite cannot bind.
         """
         conn = self._connection()
         written = 0
         rejected = 0
         first_refusal: str | None = None
+        keep_connection = True
         try:
             conn.execute("BEGIN IMMEDIATE")
             for record in records:
@@ -402,9 +420,15 @@ class TelemetryWriter:
                 else:
                     written += 1
             conn.execute("COMMIT")
-        except sqlite3.Error as exc:
-            self._abandon(conn, keep_connection=isinstance(exc, _ROW_ERRORS))
+        except _ROW_ERRORS:
+            # A refused row leaves the connection sound: `finally` rolls back and keeps it.
             raise
+        except sqlite3.Error:
+            keep_connection = False
+            raise
+        finally:
+            if not keep_connection or conn.in_transaction:
+                self._abandon(conn, keep_connection=keep_connection)
         return _BatchResult(written=written, rejected=rejected, first_refusal=first_refusal)
 
     def _apply(self, conn: sqlite3.Connection, record: object) -> None:

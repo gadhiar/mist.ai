@@ -578,6 +578,88 @@ class TestSubmit:
         assert _count(path, "utterance_drops") == 1
 
 
+def _another_connection_writes(path: Path, drop_id: str) -> None:
+    """Write one row from a second connection that will not wait for a lock."""
+    conn = sqlite3.connect(str(path), timeout=0, isolation_level=None)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO utterance_drops (drop_id, at, session_id, endpoint, utterance_id, "
+            "reason, gpu_state, duration_ms) VALUES (?, ?, 's-2', 'desktop', NULL, 'other', "
+            "'normal', NULL)",
+            (drop_id, _T0),
+        )
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
+
+
+# Records SQLite cannot bind: a lone surrogate cannot be encoded as UTF-8 (a malformed desktop
+# text message can carry one), and SQLite's INTEGER holds 64 bits.
+_UNBINDABLE = [
+    pytest.param(dataclasses.replace(_drop(5), utterance_id="u-\ud800"), id="lone-surrogate"),
+    pytest.param(dataclasses.replace(_drop(5), duration_ms=2**64), id="int-over-64-bits"),
+]
+
+
+class TestUnbindableRecords:
+    """A record SQLite cannot bind is refused like a schema-refused row, and holds no lock."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", _UNBINDABLE)
+    async def test_a_submitted_one_is_rejected_and_the_store_stays_writable(
+        self, tmp_path: Path, bad: rec.UtteranceDropRecord
+    ) -> None:
+        path = _store(tmp_path)
+        writer = TelemetryWriter(str(path), batch=64, flush_s=0.02)
+        await writer.start()
+        try:
+            writer.submit(_drop(1))
+            writer.submit(bad)
+            writer.submit(_drop(2))
+            await _until(lambda: writer.counters().written == 2)
+            assert writer.counters().rejected == 1
+            _another_connection_writes(path, "other-1")
+            writer.submit(_drop(3))
+            await _until(lambda: writer.counters().written == 3)
+            with pytest.raises(TelemetryUnavailableError):
+                await writer.write_now(bad)
+            _another_connection_writes(path, "other-2")
+            await writer.write_now(_drop(4))
+        finally:
+            await writer.stop()
+        counters = writer.counters()
+        assert (counters.written, counters.rejected, counters.failed) == (4, 1, 0)
+        assert _rows(path, "SELECT drop_id FROM utterance_drops ORDER BY drop_id") == [
+            ("d-1",),
+            ("d-2",),
+            ("d-3",),
+            ("d-4",),
+            ("other-1",),
+            ("other-2",),
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", _UNBINDABLE)
+    async def test_write_now_raises_and_leaves_no_lock(
+        self, tmp_path: Path, bad: rec.UtteranceDropRecord
+    ) -> None:
+        path = _store(tmp_path)
+        writer = TelemetryWriter(str(path))
+        await writer.start()
+        try:
+            with pytest.raises(TelemetryUnavailableError):
+                await writer.write_now(bad)
+            _another_connection_writes(path, "other-1")
+            await writer.write_now(_drop(1))
+            writer.submit(_drop(2))
+        finally:
+            await writer.stop()
+        counters = writer.counters()
+        assert (counters.written, counters.rejected, counters.failed) == (2, 0, 0)
+        assert _count(path, "utterance_drops") == 3
+
+
 class TestSinks:
     def test_the_writer_never_names_the_event_store(self) -> None:
         source = Path(writer_module.__file__).read_text(encoding="utf-8")
