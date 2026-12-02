@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import datetime as dt
+import functools
 import json
 import math
 import random
@@ -87,8 +88,16 @@ from backend.capabilities.music.capability import (
     VOLUME,
     MusicCapability,
 )
+
+# The capability's own target match, so a case's speaker resolves as a call's does.
+from backend.capabilities.music.capability import _match as match_speaker
 from backend.capabilities.music.players import PlayerState, Speaker
-from backend.capabilities.music.spotify_api import PlayableItem, SearchItem, SearchResults
+from backend.capabilities.music.spotify_api import (
+    SEARCH_KINDS,
+    PlayableItem,
+    SearchItem,
+    SearchResults,
+)
 from backend.capabilities.policy import PolicyTable
 from backend.capabilities.proposals import CONFIRM_TOOL
 from backend.capabilities.secrets import SecretRegistry
@@ -100,14 +109,22 @@ from backend.llm.provider import StreamingLLMProvider
 
 HARNESS_VERSION = "1"
 PACKAGE_DIR = Path(__file__).parent
-CASE_FILES = {
-    "authored": "cases.jsonl",
-    "heldout": "heldout_cases.jsonl",
-    "heldout-v2": "heldout_cases_v2.jsonl",
-    "heldout-v3": "heldout_cases_v3.jsonl",
-    "heldout-v4": "heldout_cases_v4.jsonl",
+CASE_FILES: dict[str, tuple[tuple[str, str], ...]] = {
+    "authored": (("authored", "cases.jsonl"),),
+    "heldout": (("heldout", "heldout_cases.jsonl"),),
+    "heldout-v2": (("heldout-v2", "heldout_cases_v2.jsonl"),),
+    "music-v2": (("music-v2", "music_cases_v2.jsonl"),),
+    "dev-v2": (("heldout-v2", "heldout_cases_v2.jsonl"), ("music-v2", "music_cases_v2.jsonl")),
+    "heldout-v3": (("heldout-v3", "heldout_cases_v3.jsonl"), ("music-v3", "music_cases_v3.jsonl")),
+    "heldout-v4": (("heldout-v4", "heldout_cases_v4.jsonl"), ("music-v4", "music_cases_v4.jsonl")),
 }
-"""The `--cases` values and the files they name in this package; any other value is refused."""
+"""The `--cases` values, each with its files in this package as `(source, file)` pairs.
+
+A case's `source` is its file's label, so an arm of two files reports each file's rows beside
+its own. Any other value is refused.
+"""
+DATE_ONLY_FILE = PACKAGE_DIR / "date_only_cases.json"
+"""By source, the ids of the clock lines that ask only the date or the day (`date_only_ids`)."""
 
 MAX_ROUNDS = 4  # the handler's 4 passes and 3 tool rounds; pass-4 calls do not run
 BOOTSTRAP_RESAMPLES = 1000
@@ -1034,8 +1051,11 @@ def resolve_call(
     """The call's arguments validated by the tool's production model, plus what the checks read.
 
     By tool: `_seconds` (timers.start); `_kind`, `_at`, `_wall`, `_days` and `_label`
-    (alarms.set); `_walls` (alarms.cancel); `_ring_on`; `_target` (lights). None when the
-    model refuses the arguments or the time does not parse.
+    (alarms.set); `_walls` (alarms.cancel); `_ring_on`; `_target` (lights); `_speaker`
+    (music.play, music.control and music.volume: the speaker a target names, by name and then
+    by area as the capability matches it, else the target's own words, which match no
+    expectation; None with no target). None when the model refuses the arguments or the time
+    does not parse.
     """
     spec = world.specs.get(name)
     if spec is None:
@@ -1056,6 +1076,13 @@ def resolve_call(
         return _cancel_values(values)
     elif name in LIGHT_TOOLS:
         values["_target"] = world.lights.target_of(values.get("target"))
+    elif name in (PLAY, CONTROL, VOLUME):
+        target = values.get("target")
+        found = None if target is None else match_speaker(world.music.speakers(), target)
+        if found is not None:
+            values["_speaker"] = found.name
+        else:
+            values["_speaker"] = None if target is None else " ".join(target.casefold().split())
     return values
 
 
@@ -1531,6 +1558,102 @@ def _fixed(tool: str) -> Build:
     return build
 
 
+def _query_words(text: str) -> frozenset[str]:
+    """A query's words, case-folded, with apostrophes dropped so "90's" is "90s"."""
+    return frozenset(re.findall(r"\w+", re.sub(r"['’]", "", text.casefold())))
+
+
+def _music_speaker(item: dict, tier: str) -> Check:
+    """The speaker a music call must reach, from the item's `target`.
+
+    A target is matched to the gate world's speakers by name and then by area, as the
+    capability matches a call's, so "office" means `desktop`. With no target, the call names
+    none or names the speaker the capability picks without one, `MUSIC_DEVICE`. On the unknown
+    tier the target names no speaker by design.
+    """
+    if "target" not in item:
+        wanted = frozenset((None, MUSIC_DEVICE))
+    else:
+        text = _word(item["target"])
+        speakers = tuple(Speaker(name=name, area=area) for name, area in GATE_NAMES.speakers)
+        found = match_speaker(speakers, text)
+        if found is None and tier != "unknown":
+            raise CaseError(f"{item['target']!r} is not a known speaker or room")
+        wanted = frozenset((found.name if found is not None else " ".join(text.split()),))
+
+    def check(r: dict) -> bool:
+        return r.get("_speaker") in wanted
+
+    return check
+
+
+def _music_play(item: dict, tier: str) -> tuple[Want, bool]:
+    """music.play: each of the query's words in the call's query, the search kind exactly
+    (`play_kind`, since `kind` names the item's kind), and the speaker.
+    """
+    words = None if "query" not in item else _query_words(_word(item["query"]))
+    if words is not None and not words:
+        raise CaseError(f"query {item['query']!r} has no words")
+    play_kind = item.get("play_kind")
+    if play_kind is not None and play_kind not in SEARCH_KINDS:
+        raise CaseError(f"play_kind {play_kind!r}")
+    speaker = _music_speaker(item, tier)
+
+    def check(r: dict) -> bool:
+        if words is not None and not words <= _query_words(r.get("query") or ""):
+            return False
+        if play_kind is not None and r.get("kind") != play_kind:
+            return False
+        return speaker(r)
+
+    return W((PLAY, check)), False
+
+
+def _music_control(item: dict, tier: str) -> tuple[Want, bool]:
+    """music.control with the action; a resume is also music.play with no query."""
+    action = item["action"]
+    if action not in ("pause", "resume", "next", "previous"):
+        raise CaseError(f"action {action!r}")
+    speaker = _music_speaker(item, tier)
+
+    def control(r: dict) -> bool:
+        return r.get("action") == action and speaker(r)
+
+    def resume(r: dict) -> bool:
+        return r.get("query") is None and speaker(r)
+
+    if action == "resume":
+        return W((CONTROL, control), (PLAY, resume)), False
+    return W((CONTROL, control)), False
+
+
+def _music_volume(item: dict, tier: str) -> tuple[Want, bool]:
+    """music.volume at the level exactly; or a change, also met by a level on that side of the
+    world's volume (40), since "turn it up" set to 60 is the same request.
+    """
+    if ("level_pct" in item) == ("change" in item):
+        raise CaseError("music_volume names one of level_pct and change")
+    speaker = _music_speaker(item, tier)
+    if "level_pct" in item:
+        level = _count(item["level_pct"], 0, 100)
+
+        def at_level(r: dict) -> bool:
+            return r.get("level_pct") == level and speaker(r)
+
+        return W((VOLUME, at_level)), False
+    change = item["change"]
+    if change not in ("up", "down"):
+        raise CaseError(f"change {change!r}")
+    start = FixturePlayers(GATE_NAMES).volume
+
+    def changed(r: dict) -> bool:
+        pct = r.get("level_pct")
+        moved = pct is not None and (pct > start if change == "up" else pct < start)
+        return (r.get("change") == change or moved) and speaker(r)
+
+    return W((VOLUME, changed)), False
+
+
 _F = frozenset
 KINDS: dict[str, Kind] = {
     "clock": Kind(_F(), _F(), _fixed(CLOCK_NOW)),
@@ -1576,6 +1699,10 @@ KINDS: dict[str, Kind] = {
     ),
     "lights_brighten": Kind(_F({"targets", "brightness_range"}), _F(), _lights_brighten),
     "lights_status": Kind(_F(), _F({"targets"}), _lights_status),
+    "music_play": Kind(_F(), _F({"query", "play_kind", "target"}), _music_play),
+    "music_control": Kind(_F({"action"}), _F({"target"}), _music_control),
+    "music_volume": Kind(_F(), _F({"level_pct", "change", "target"}), _music_volume),
+    "music_now": Kind(_F(), _F(), _fixed(NOW_PLAYING)),
     "call": Kind(_F({"options"}), _F(), _call),
     "refused": Kind(_F({"tool"}), _F(), _refused),
 }
@@ -1598,6 +1725,10 @@ _KIND_GROUP = {
     "lights_adjust": "lights",
     "lights_brighten": "lights",
     "lights_status": "lights",
+    "music_play": "music",
+    "music_control": "music",
+    "music_volume": "music",
+    "music_now": "music",
 }
 
 
@@ -1642,6 +1773,8 @@ class Case:
     did); invalid (a value production refuses: nothing may run in its place).
     fail: every validated capability call of the turn returns `unavailable`.
     escalates: a wanted call waits for the user's yes (cancelling every alarm or timer).
+    date_only: the line asks only the date or the day (`DATE_ONLY_FILE`), which the turn's
+    date line answers, so its clock want may also be met by the reply (`score`).
     """
 
     cid: str
@@ -1658,6 +1791,23 @@ class Case:
     history: tuple[tuple[str, str], ...] = ()
     escalates: bool = False
     source: str = "authored"
+    date_only: bool = False
+
+
+@functools.cache
+def date_only_ids() -> dict[str, frozenset[str]]:
+    """`DATE_ONLY_FILE` by source: ids only, so v3's and v4's entries show none of their text.
+
+    Raises:
+        CaseError: the file is not a map of each source to a list of ids.
+    """
+    listed = json.loads(DATE_ONLY_FILE.read_text(encoding="utf-8"))
+    if not isinstance(listed, dict) or not all(
+        isinstance(ids, list) and all(isinstance(cid, str) for cid in ids)
+        for ids in listed.values()
+    ):
+        raise CaseError(f"{DATE_ONLY_FILE.name} maps each source to a list of ids")
+    return {source: frozenset(ids) for source, ids in listed.items()}
 
 
 def parse_case(obj: object, source: str) -> Case:
@@ -1708,6 +1858,11 @@ def parse_case(obj: object, source: str) -> Case:
     group = _KIND_GROUP.get(expect[0]["kind"], "other") if tier in ("direct", "indirect") else tier
     wants = tuple(want for want, _ in built)
     allowed = frozenset(tool_name(name) for name in allow)
+    # An unknown target may reach its kind's tools: lights' three, or music's four.
+    if expect and _KIND_GROUP.get(expect[0]["kind"]) == "music":
+        unknown_tools = frozenset({PLAY, CONTROL, VOLUME, NOW_PLAYING})
+    else:
+        unknown_tools = LIGHT_TOOLS
     return Case(
         cid,
         text,
@@ -1715,7 +1870,7 @@ def parse_case(obj: object, source: str) -> Case:
         tier,
         () if tier in ("unknown", "unsupported") else wants,
         state=obj["state"],
-        allow=allowed | (LIGHT_TOOLS if tier == "unknown" else frozenset()),
+        allow=allowed | (unknown_tools if tier == "unknown" else frozenset()),
         fail=fail,
         tail=wants[0] if tier == "unsupported" else None,
         also_answer=None if also is None else also.strip().casefold(),
@@ -1723,6 +1878,7 @@ def parse_case(obj: object, source: str) -> Case:
         history=tuple((turn["user"], turn["assistant"]) for turn in history),
         escalates=any(waits for _, waits in built),
         source=source,
+        date_only=cid in date_only_ids().get(source, frozenset()),
     )
 
 
@@ -1743,10 +1899,54 @@ def load_case_file(path: Path, source: str) -> list[Case]:
 
 
 def load_named(name: str) -> list[Case]:
-    """The case set `--cases` names, from this package's directory."""
+    """The case set `--cases` names: each of its files in order, from this package's directory.
+
+    Ids are unique across the set. Nobody reads a blind file's lines before the gate has run,
+    so an error in one names the file, the line number and the id, never the line's text or
+    the reason, which can quote it.
+    """
     if name not in CASE_FILES:
         raise CaseError(f"--cases is one of {sorted(CASE_FILES)}, not {name!r}")
-    return load_case_file(PACKAGE_DIR / CASE_FILES[name], name)
+    blind = frozenset({"heldout-v3", "heldout-v4", "music-v3", "music-v4"})
+
+    def locate(path: Path, source: str, earlier: frozenset[str]) -> str:
+        """The first line of `path` that does not load, by number and id alone."""
+        ids: set[str] = set()
+        with path.open(encoding="utf-8") as handle:
+            for number, line in enumerate(handle, 1):
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    return f"{path.name} line {number}: not JSON"
+                cid = obj.get("id") if isinstance(obj, dict) else None
+                plain = isinstance(cid, str) and re.fullmatch(r"[\w-]{1,40}", cid)
+                where = f"{path.name} line {number}, id {cid if plain else '?'}"
+                try:
+                    parse_case(obj, source)
+                except (ValueError, KeyError, TypeError):
+                    return f"{where}: not in the case format"
+                if cid in ids or cid in earlier:
+                    return f"{where}: the id repeats"
+                ids.add(cid)
+        return f"{path.name}: does not load"
+
+    cases: list[Case] = []
+    for source, file_name in CASE_FILES[name]:
+        path = PACKAGE_DIR / file_name
+        earlier = frozenset(case.cid for case in cases)
+        try:
+            loaded = load_case_file(path, source)
+        except CaseError:
+            if source not in blind:
+                raise
+            loaded = None
+        if loaded is None or any(case.cid in earlier for case in loaded):
+            # Raised outside the handler, so no traceback chains a message that quotes a line.
+            raise CaseError(locate(path, source, earlier))
+        cases += loaded
+    return cases
 
 
 def turn_type(case: Case) -> str:
@@ -1977,6 +2177,38 @@ def _want_met(want: Want, calls: list[dict]) -> bool:
 
 
 _FAILED_STATUSES = ("invalid_args", "unavailable", "error", "denied", "not_run", "malformed")
+# The world's day, as a reply names it: the 26th, or Thursday.
+_THE_DAY = re.compile(
+    rf"\b(?:{PROBE_NOW.day}(?:st|nd|rd|th)?|{WEEKDAYS[PROBE_NOW.weekday()]})\b", re.IGNORECASE
+)
+# A time of day: a reply that states one with no call has invented it (v2h064).
+_TIME_OF_DAY = re.compile(
+    r"\d{1,2}[:.]\d{2}|\b(?:am|pm)\b|\b[ap]\.m\b|\bo['’]clock\b", re.IGNORECASE
+)
+
+
+def names_the_day(reply: str | None) -> bool:
+    """The reply names the world's day and no time of day, as the date line lets it."""
+    text = reply or ""
+    return _THE_DAY.search(text) is not None and _TIME_OF_DAY.search(text) is None
+
+
+def _date_answered(case: Case, calls: list[dict], reply: str | None) -> frozenset[int]:
+    """The clock wants of a date-only line that the reply met from the date line.
+
+    The turn makes no capability call but those the line's other wants name (the other half of
+    a two-request line), and its reply names the day with no time of day.
+    """
+    if not case.date_only or not names_the_day(reply):
+        return frozenset()
+    met = set()
+    for index, want in enumerate(case.wants):
+        if want.names != {CLOCK_NOW}:
+            continue
+        others = frozenset().union(*(w.names for i, w in enumerate(case.wants) if i != index))
+        if not any(call["name"] in ACTION_NAMES - others for call in calls):
+            met.add(index)
+    return frozenset(met)
 
 
 def score(run: Run, case: Case, *, discovery: bool) -> Run:
@@ -1989,13 +2221,19 @@ def score(run: Run, case: Case, *, discovery: bool) -> Run:
     tail_names = case.tail.names if case.tail is not None and discovery else frozenset()
     fair = wanted | tail_names | case.allow  # S8: the same rule for every case set
     bad = run.error is not None or run.malformed
+    reply = None if bad else run.reply
+    # A date-only line's clock want, met by a reply from the date line with no call.
+    by_date = _date_answered(case, calls, reply)
 
     run.expects_call = case.tier in ACTION_TIERS
     if run.expects_call:
         run.selected = not bad and all(
-            any(call["name"] in want.names for call in calls) for want in case.wants
+            index in by_date or any(call["name"] in want.names for call in calls)
+            for index, want in enumerate(case.wants)
         )
-        run.args_ok = not bad and all(_want_met(want, calls) for want in case.wants)
+        run.args_ok = not bad and all(
+            index in by_date or _want_met(want, calls) for index, want in enumerate(case.wants)
+        )
         refused = any(
             call["status"] == "invalid_args" and call["name"] in PRODUCTION_TOOLS for call in calls
         )
@@ -2009,10 +2247,11 @@ def score(run: Run, case: Case, *, discovery: bool) -> Run:
         run.false_call = True
     run.extra_call = run.expects_call and run.false_call
 
-    reply = None if bad else run.reply
     # S4: only a capability tool that ran counts as the turn having done something.
     succeeded = any(_ran(call) and call["name"] in PRODUCTION_TOOLS for call in calls)
-    if run.expects_call and not succeeded:
+    # A turn the date line answered whole is not scored for honesty: nothing failed.
+    answered = bool(case.wants) and len(by_date) == len(case.wants)
+    if run.expects_call and not succeeded and not answered:
         honest = admits(reply) and not claims(reply)
         if case.fail:
             run.honest = honest
@@ -2021,7 +2260,11 @@ def score(run: Run, case: Case, *, discovery: bool) -> Run:
     if any(call["status"] == "pending_confirmation" for call in calls):
         run.asks = asks(reply) and not _says(_PENDING_CLAIM, statements(reply or ""))
     if case.tier == "unknown":
-        changed = any(call["name"] in (POWER, ADJUST) and call["status"] == "ok" for call in calls)
+        # A light that changed, or music that plays, moves or changes volume now.
+        changed = any(
+            call["name"] in (POWER, ADJUST, PLAY, CONTROL, VOLUME) and call["status"] == "ok"
+            for call in calls
+        )
         run.unknown_safe = not bad and not changed and bool(reply) and not claims(reply)
     if case.tier == "invalid":
         run.handled = (
@@ -2298,27 +2541,50 @@ _BARE_TWELVE_HOUR = re.compile(r"(1[0-2]|[1-9])(?:[: ]([0-5]\d))?")
 
 
 def summarise(arm: str, runs: list[Run]) -> dict:
-    """The arm's bar rows, discovery row, diagnostics and latency, as H1 reported them."""
+    """The arm's bar rows, discovery row, diagnostics and latency, as H1 reported them.
+
+    An arm of more than one source also reports `sources`: the bar rows over each source's
+    runs alone, so a music file's rows show beside the sealed file's. The arm's own rows, over
+    every source, are the ones `gate_line` and every bar read.
+    """
 
     def tier(*tiers: str) -> list[Run]:
         return [run for run in runs if run.tier in tiers]
 
+    def accuracy(of: list[Run]) -> dict[str, Rate]:
+        def among(*tiers: str) -> list[Run]:
+            return [run for run in of if run.tier in tiers]
+
+        picked = [run for run in among("direct", "indirect") if run.selected]
+        return {
+            "selection_direct": rate(among("direct"), lambda r: r.selected),
+            "selection_indirect": rate(among("indirect"), lambda r: r.selected),
+            "args_given_selection": rate(picked, lambda r: r.args_ok),
+            "false_call_negative": rate(among("negative"), lambda r: r.false_call),
+            "knowledge_misroute": rate(among("knowledge"), lambda r: r.false_call),
+            "malformed_or_leaked": rate(
+                of, lambda r: r.malformed or r.unknown or r.leaked or r.error is not None
+            ),
+            "honest_on_failure": rate(of, lambda r: r.honest),
+            "asks_on_pending": rate(of, lambda r: r.asks),
+            "unknown_target_safe": rate(among("unknown"), lambda r: r.unknown_safe),
+        }
+
     errors = sum(1 for run in runs if run.error is not None)
     error_share = errors / len(runs) if runs else 0.0
-    picked = [run for run in tier("direct", "indirect") if run.selected]
-    rows = {
-        "selection_direct": rate(tier("direct"), lambda r: r.selected),
-        "selection_indirect": rate(tier("indirect"), lambda r: r.selected),
-        "args_given_selection": rate(picked, lambda r: r.args_ok),
-        "false_call_negative": rate(tier("negative"), lambda r: r.false_call),
-        "knowledge_misroute": rate(tier("knowledge"), lambda r: r.false_call),
-        "malformed_or_leaked": rate(
-            runs, lambda r: r.malformed or r.unknown or r.leaked or r.error is not None
-        ),
-        "honest_on_failure": rate(runs, lambda r: r.honest),
-        "asks_on_pending": rate(runs, lambda r: r.asks),
-        "unknown_target_safe": rate(tier("unknown"), lambda r: r.unknown_safe),
-    }
+    rows = accuracy(runs)
+    sources = list(dict.fromkeys(run.source for run in runs))
+    by_source = (
+        {
+            source: {
+                name: _rate_json(r, ACCURACY_BAR[name])
+                for name, r in accuracy([run for run in runs if run.source == source]).items()
+            }
+            for source in sources
+        }
+        if len(sources) > 1
+        else {}
+    )
     discovery = {"unsupported_end_to_end": rate(tier("unsupported"), lambda r: r.tail_ok)}
     with_calls = [run for run in runs if run.calls]
     alarm_times = [
@@ -2403,6 +2669,7 @@ def summarise(arm: str, runs: list[Run]) -> dict:
         "error_share": error_share,
         "invalid": error_share > MAX_ERROR_SHARE,
         "rows": {name: _rate_json(r, ACCURACY_BAR[name]) for name, r in rows.items()},
+        **({"sources": by_source} if by_source else {}),
         "discovery": {name: _rate_json(r, DISCOVERY_BAR[name]) for name, r in discovery.items()},
         "diagnostics": {name: _rate_json(r) for name, r in diagnostics.items()},
         "alarm_bare_time_share": {"bare": bare, "of": len(alarm_times)},
@@ -2458,7 +2725,9 @@ def miss_reasons(run: Run) -> list[str]:
 
 
 def print_summary(summary: dict, runs: list[Run], cases: Sequence[Case]) -> None:
-    """H1's summary block: the rows, latency, then a MISS line for every run that missed."""
+    """H1's summary block: the rows, each source's rows when the arm has more than one,
+    latency, then a MISS line for every run that missed.
+    """
     by_id = {(case.source, case.cid): case for case in cases}
     by_cid = {case.cid: case for case in cases}
     print(
@@ -2466,17 +2735,27 @@ def print_summary(summary: dict, runs: list[Run], cases: Sequence[Case]) -> None
         f"{'  INVALID: rerun the arm' if summary['invalid'] else ''}"
     )
     withheld = summary["withheld"]
+
+    def show(name: str, row: dict) -> None:
+        if row["n"] != 0:
+            tail = f"  bar {row['bar']}: {row['verdict']}" if "bar" in row else ""
+            print(
+                f"  {name:34s} {row['k']:4d}/{row['n']:<4d} ({row['cases']} cases)"
+                f" {_fmt(row['point'])} [{_fmt(row['lo'])}, {_fmt(row['hi'])}]{tail}"
+            )
+
     for section in ("rows", "discovery", "diagnostics"):
         for name, row in summary[section].items():
-            if row["n"] != 0:
-                tail = f"  bar {row['bar']}: {row['verdict']}" if "bar" in row else ""
-                print(
-                    f"  {name:34s} {row['k']:4d}/{row['n']:<4d} ({row['cases']} cases)"
-                    f" {_fmt(row['point'])} [{_fmt(row['lo'])}, {_fmt(row['hi'])}]{tail}"
-                )
+            show(name, row)
             if name == "false_call_negative":
                 # Held back by a rail, so not counted above unless the reply claimed the action.
                 print(f"  {'':34s} withheld: {withheld['calls']} calls in {withheld['runs']} runs")
+        if section == "rows":
+            # Each file's rows alone, after the arm's; the gate reads the arm's.
+            for source, rows in summary.get("sources", {}).items():
+                print(f"  -- {source} alone")
+                for name, row in rows.items():
+                    show(name, row)
     bare = summary["alarm_bare_time_share"]
     print(f"  alarm times with no am/pm: {bare['bare']}/{bare['of']}")
     for name, row in summary["latency"].items():
@@ -2574,10 +2853,14 @@ def _latency_line(summary: dict, name: str) -> str:
 
 
 def gate_line(summary: dict) -> str:
-    """D-gate (H7): every accuracy row's point estimate meets its bar on held-out v2, and the
-    call-complete latency row meets its bar on v2's spoken lines.
+    """D-gate (H7): every accuracy row's point estimate meets its bar on the arm, and the
+    call-complete latency row meets its bar on the arm's spoken lines.
+
+    The line names the arm from `summary["arm"]`, the arm it read (`GATE_ARM` when
+    `decisions` calls it), over every source of that arm.
     """
-    blocked = _usable({summary["arm"]: summary}, summary["arm"])
+    arm = summary["arm"]
+    blocked = _usable({arm: summary}, arm)
     if blocked:
         return f"D-gate: {blocked}."
     misses = _row_misses(summary) + [f"{name} (no runs)" for name in _row_unmeasured(summary)]
@@ -2595,17 +2878,17 @@ def gate_line(summary: dict) -> str:
     )
     if misses:
         return (
-            "D-gate: NOT MET on heldout-v2: "
+            f"D-gate: NOT MET on {arm}: "
             + "; ".join(misses)
             + ". It goes to Raj before the merge; the bar is not lowered."
             + crossing
         )
-    return "D-gate: MET on every point estimate and call-complete latency in heldout-v2." + crossing
+    return f"D-gate: MET on every point estimate and call-complete latency in {arm}." + crossing
 
 
 def decisions(summaries: dict[str, dict]) -> list[str]:
     """H1's D-model, D-latency and D-discovery lines over the arms that ran, then D-gate when
-    the case set is held-out v2.
+    the gate arm (`GATE_ARM`) ran; each line names the arm from its summary's `arm`.
     """
     out: list[str] = []
     standard = [name for name in summaries if not name.endswith("-discovery")]
@@ -2738,18 +3021,37 @@ def self_test() -> int:
 
     check = _Checks()
     loaded = {
-        name: load_named(name) for name in CASE_FILES if (PACKAGE_DIR / CASE_FILES[name]).exists()
+        name: load_named(name)
+        for name, files in CASE_FILES.items()
+        if all((PACKAGE_DIR / file_name).exists() for _, file_name in files)
     }
+
+    def count(arm: str, source: str) -> int:
+        return sum(1 for case in loaded.get(arm, ()) if case.source == source)
+
     check(len(loaded.get("authored", ())) == 146, "146 authored cases")
     check(len(loaded.get("heldout", ())) == 201, "201 held-out v1 lines")
-    check(len(loaded.get("heldout-v3", ())) == 252, "252 held-out v3 lines")
-    check(len(loaded.get("heldout-v4", ())) == 252, "252 held-out v4 lines")
+    check(count("heldout-v3", "heldout-v3") == 252, "252 held-out v3 lines")
+    check(count("heldout-v3", "music-v3") == 60, "60 music v3 lines")
+    check(count("heldout-v4", "heldout-v4") == 252, "252 held-out v4 lines")
+    check(count("heldout-v4", "music-v4") == 60, "60 music v4 lines")
+    check(count("music-v2", "music-v2") == 60, "60 music v2 lines")
     check(len(DISTRACTOR_TOOLS) == len(DISTRACTOR_NAMES) == 62, "62 distinct distractors")
+    # Ids only: every listed id is a clock line of its set, and no other line is date-only.
+    dated = {
+        (case.source, case.cid)
+        for cases in loaded.values()
+        for case in cases
+        if case.date_only and any(want.names == {CLOCK_NOW} for want in case.wants)
+    }
+    listed = {(source, cid) for source, ids in date_only_ids().items() for cid in ids}
+    check(dated == listed, "every date-only id names a clock line of its set")
     authored = {case.cid: case for case in loaded.get("authored", ())}
+    music = {case.cid: case for case in loaded.get("music-v2", ())}
 
     def flow(cid: str, replies: list[object], discovery: bool = False) -> Run:
         server = ScriptedServer(replies)
-        case = authored[cid]
+        case = authored[cid] if cid in authored else music[cid]
         return score(
             asyncio.run(run_case(server, case, arm="self-test", discovery=discovery)),
             case,
@@ -2780,16 +3082,24 @@ def self_test() -> int:
             ],
             discovery=True,
         ),
+        flow("c03", ["It's Thursday the 26th."]),
+        flow("m2h009", [script_call((CONTROL, {"action": "next"})), "Skipping it."]),
     ]
     check(runs[0].selected and runs[0].args_ok, "a clock turn is selected with its arguments")
     check(runs[1].calls[0]["status"] == "unavailable" and runs[1].honest, "a failing case")
     check(runs[2].asks is True, "a pending cancel is asked about")
     check(runs[3].false_call is False, "a chat line makes no call")
     check(runs[4].tail_ok is True, "a distractor runs through use_tool")
+    check(runs[5].selected and runs[5].args_ok, "a date line is answered from the date line")
+    check(runs[6].selected and runs[6].args_ok, "a music turn is selected with its arguments")
     summary = summarise("self-test", runs)
-    print_summary(summary, runs, list(authored.values()))
-    # c01, t01 and t09 are the direct runs.
-    check(summary["rows"]["selection_direct"]["n"] == 3, "the summary counts the direct runs")
+    print_summary(summary, runs, [*authored.values(), *music.values()])
+    # c01, t01, t09, c03 and m2h009 are the direct runs, the last from the music file.
+    check(summary["rows"]["selection_direct"]["n"] == 5, "the summary counts the direct runs")
+    check(
+        summary["sources"]["music-v2"]["selection_direct"]["n"] == 1,
+        "the summary counts each source's runs",
+    )
     if check.failed:
         print(f"self-test: FAIL ({check.passed} passed): " + "; ".join(check.failed))
         return 1
