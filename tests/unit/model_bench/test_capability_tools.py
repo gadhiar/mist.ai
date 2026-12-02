@@ -111,6 +111,71 @@ def test_each_blind_heldout_set_loads_252_cases(name: str) -> None:
     assert len({case.cid for case in cases}) == 252
 
 
+MUSIC_FILES = ("music_cases_v2.jsonl", "music_cases_v3.jsonl", "music_cases_v4.jsonl")
+# The music held-out author's mix, for each file (T16).
+MUSIC_TIERS = {
+    "direct": 19,
+    "indirect": 15,
+    "multi": 4,
+    "negative": 14,
+    "knowledge": 4,
+    "unknown_target": 4,
+}
+
+
+def _rows(file_name: str) -> list[dict]:
+    raw = (PACKAGE / file_name).read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in raw if line.strip()]
+
+
+@pytest.mark.parametrize("file_name", MUSIC_FILES)
+def test_each_music_file_holds_60_lines_in_the_authors_mix(file_name: str) -> None:
+    # v3 and v4 are blind until the gate has run: every value asserted here is a count or an
+    # id, so a failure prints no line's text.
+    rows = _rows(file_name)
+    prefix = f"m{file_name.removesuffix('.jsonl')[-1]}h"
+    ids = [row["id"] for row in rows]
+    count, distinct = len(ids), len(set(ids))
+    assert (count, distinct) == (60, 60)
+    assert [cid for cid in ids if not cid.startswith(prefix)] == []
+    tiers: dict[str, int] = {}
+    for row in rows:
+        tiers[row["tier"]] = tiers.get(row["tier"], 0) + 1
+    assert tiers == MUSIC_TIERS
+    failing = sum(1 for row in rows if row.get("fail") is True)
+    chat_while_playing = sum(
+        1 for row in rows if row["tier"] == "negative" and row["state"] == "music_playing"
+    )
+    assert (failing, chat_while_playing) == (6, 7)
+
+
+DATE_FILES = {
+    "authored": "cases.jsonl",
+    "heldout": "heldout_cases.jsonl",
+    "heldout-v2": "heldout_cases_v2.jsonl",
+    "heldout-v3": "heldout_cases_v3.jsonl",
+    "heldout-v4": "heldout_cases_v4.jsonl",
+}
+
+
+def test_the_date_only_list_names_clock_lines_of_each_set() -> None:
+    listed = json.loads((PACKAGE / "date_only_cases.json").read_text(encoding="utf-8"))
+    assert set(listed) == set(DATE_FILES)
+    assert {name: listed[name] for name in ("authored", "heldout", "heldout-v2")} == {
+        "authored": ["c03", "c04"],
+        "heldout": [],
+        "heldout-v2": ["v2h106", "v2h204", "v2h213", "v2h245"],
+    }
+    for source, file_name in DATE_FILES.items():
+        # Ids only: v3's and v4's lines are read by code and never shown.
+        clock = {
+            row["id"]
+            for row in _rows(file_name)
+            if any(item.get("kind") == "clock" for item in row["expect"])
+        }
+        assert [cid for cid in listed[source] if cid not in clock] == [], source
+
+
 def test_the_gate_runs_on_heldout_v3() -> None:
     # v4 stays sealed for one retrain, so the gate is v3's.
     assert h.GATE_ARM == "heldout-v3"
