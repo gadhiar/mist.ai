@@ -143,8 +143,9 @@ class _SilentCapabilityHost:
     Its surface holds no schema and no discovery index, so every pass sends the knowledge tools
     alone and the static prompt gains no tool index. `owns` and `owner` reject every name, so
     any tool call the model makes runs through the knowledge dispatch. It gives no turn context
-    (`turn_context` returns None) and holds no proposal to decide. The static prompt still gains
-    the action-honesty sentence, as on the production instance.
+    (`turn_context` returns None) and holds no proposal to decide. `round_reply` returns None:
+    owning no call, it never holds or fails one, so no tool round of its ends the turn. The
+    static prompt still gains the action-honesty sentence, as on the production instance.
     """
 
     def tool_surface(self) -> ToolSurface:
@@ -170,6 +171,9 @@ class _SilentCapabilityHost:
 
     def drain_events(self, session_id: str) -> list[dict[str, object]]:
         return []
+
+    def round_reply(self, records: Any) -> str | None:
+        return None
 
 
 class _TimedProvider(StreamingLLMProvider):
