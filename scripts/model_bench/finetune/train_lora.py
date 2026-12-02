@@ -35,7 +35,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -630,10 +630,20 @@ class LoadInfo:
 
 @dataclass(frozen=True, slots=True)
 class RunCounters:
-    """How far a `train` run got, whatever stopped it."""
+    """How far a `train` run got, whatever stopped it, and the plan it ran to.
+
+    `planned` is the plan in force when the run stopped: the re-plan once the first step was
+    measured, else `planned_before_measure`. `first_step_seconds` is None when no step finished.
+    `examples_seen` counts the examples that went into a finished optimizer step.
+    """
 
     steps: int
     planned: int
+    planned_before_measure: int
+    warmup: int
+    first_step_seconds: float | None
+    first_step_tokens: int
+    examples_seen: int
     stopped_by: str
     gpu_hours: float
     peak_allocated_bytes: int
@@ -653,7 +663,13 @@ def train_record(
     data_sha256: str,
     hp: Hyperparameters = HYPERPARAMETERS,
 ) -> dict:
-    """`train.json`: the same record for a finished run and one stopped by out-of-memory."""
+    """`train.json`: the same record for a finished run and one stopped by out-of-memory.
+
+    `stopped_by` is `epochs` when the run finished the steps `--epochs` asks for, `plan` when
+    it finished a plan the hours had cut, `max-hours` when the deadline came first, and
+    `out-of-memory`. The first step's seconds over its tokens is the pace the plan was set at.
+    """
+    measured = counters.first_step_seconds is not None
     return {
         "hyperparameters": asdict(hp),
         "load_mode": info.mode,
@@ -669,8 +685,14 @@ def train_record(
         "max_seq": max_seq,
         "data_file": data_file,
         "data_sha256": data_sha256,
-        "optimizer_steps": counters.steps,
+        "first_step_seconds": counters.first_step_seconds,
+        "first_step_tokens": counters.first_step_tokens,
+        "planned_steps_before_measure": counters.planned_before_measure,
+        "planned_steps_after_measure": counters.planned if measured else None,
         "planned_steps": counters.planned,
+        "warmup_steps": counters.warmup,
+        "optimizer_steps": counters.steps,
+        "examples_seen": counters.examples_seen,
         "stopped_by": counters.stopped_by,
         "max_hours": max_hours,
         "gpu_hours": round(counters.gpu_hours, 4),
@@ -880,9 +902,96 @@ def _smoke(base: Path, tokens: int) -> int:
 
 
 def _lr_factor(step: int, warmup: int, total: int) -> float:
+    """The learning rate's share of its peak after `step` scheduler steps.
+
+    A linear warm-up over `warmup` steps, then a linear decay that reaches zero at `total`, so
+    the plan's last optimizer step leaves the rate at zero.
+    """
     if step < warmup:
         return (step + 1) / warmup
     return max(0.0, (total - step) / max(1, total - warmup))
+
+
+PLAN_MARGIN = 0.05
+"""The share of the hours left after the first step that the re-plan leaves unplanned.
+
+A later step can run slower than the first step's pace predicts; `--max-hours` still stops the
+run then, but before its decay has ended.
+"""
+
+StopReason = Literal["epochs", "plan", "max-hours"]
+
+
+def seeded_order(kept: Sequence[Rendered], *, epochs: int, seed: int) -> list[Rendered]:
+    """Every epoch's examples in the order they train: one seeded shuffle an epoch.
+
+    The whole order is drawn before the first step, from one generator, so the re-plan sums
+    the lengths of the examples the run will actually take, in the order it takes them.
+    """
+    rng = random.Random(seed)
+    order: list[Rendered] = []
+    for _ in range(epochs):
+        epoch = list(kept)
+        rng.shuffle(epoch)
+        order.extend(epoch)
+    return order
+
+
+def step_tokens(lengths: Sequence[int], accumulation: int) -> list[int]:
+    """The tokens each optimizer step trains on, `accumulation` examples a step.
+
+    The last step takes the examples left over, so the list's length is the steps the epochs
+    ask for.
+    """
+    return [sum(lengths[i : i + accumulation]) for i in range(0, len(lengths), accumulation)]
+
+
+def warmup_steps(planned: int, fraction: float) -> int:
+    """The warm-up: `fraction` of the plan, at least one step."""
+    return max(1, round(planned * fraction))
+
+
+def fit_plan(
+    tokens: Sequence[int],
+    *,
+    first_step_seconds: float,
+    seconds_left: float,
+    margin: float = PLAN_MARGIN,
+) -> int:
+    """The optimizer steps to plan once the first has run, counting it.
+
+    The pace is the first step's seconds over its tokens. The steps after it are priced at that
+    pace by their own tokens, in order, and the plan ends before the first that would not
+    finish inside `seconds_left` less `margin` of it. `tokens` holds the steps the epochs ask
+    for, so the plan is the smaller of those and the steps that fit the hours.
+    """
+    if not tokens or tokens[0] <= 0:
+        raise ValueError("no first step to measure the pace by")
+    pace = first_step_seconds / tokens[0]
+    budget = seconds_left * (1 - margin)
+    spent = 0.0
+    planned = 1
+    for count in tokens[1:]:
+        spent += pace * count
+        if spent > budget:
+            break
+        planned += 1
+    return planned
+
+
+def stop_after_step(
+    *, steps: int, planned: int, cut: bool, now: float, deadline: float
+) -> StopReason | None:
+    """Why the run stops after its `steps`-th optimizer step, or None to go on.
+
+    A run that has reached its plan stops on it: `plan` when the hours cut the plan (`cut`),
+    `epochs` when the epochs set it. Otherwise the deadline stops a run whose pace slowed.
+    """
+    if steps >= planned:
+        return "plan" if cut else "epochs"
+    if now >= deadline:
+        return "max-hours"
+    return None
 
 
 def _train(
@@ -895,14 +1004,21 @@ def _train(
     examples: Sequence[Example],
     kept: Sequence[Rendered],
     refused: int,
+    hp: Hyperparameters = HYPERPARAMETERS,
+    clock: Callable[[], float] = time.monotonic,
 ) -> int:
+    """Train to the plan `--epochs` asks for, re-planned once to fit `--max-hours`.
+
+    The first optimizer step is timed from the first example's forward to the optimizer's
+    update; its pace sets the plan (`fit_plan`), and the warm-up and decay are set to that plan
+    before the scheduler takes its first step, so a run that ends on its plan has annealed.
+    """
     import torch
 
     if not torch.cuda.is_available():
         print("train: FAIL no CUDA device")
         return 1
-    hp = HYPERPARAMETERS
-    started = time.monotonic()
+    started = clock()
     deadline = started + max_hours * 3600
     model, info = _load_base(base, hp)
     print(f"train: load {info.mode} ({info.architecture})")
@@ -910,50 +1026,70 @@ def _train(
         print(f"train: host memory {held.name} on {held.device}, {held.dtype}")
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=hp.learning_rate, weight_decay=0.0)
-    planned = math.ceil(len(kept) * hp.epochs / hp.gradient_accumulation)
-    warmup = max(1, round(planned * hp.warmup_fraction))
+    order = seeded_order(kept, epochs=hp.epochs, seed=hp.seed)
+    tokens = step_tokens([item.length for item in order], hp.gradient_accumulation)
+    planned_before = len(tokens)
+    planned = planned_before
+    warmup = warmup_steps(planned, hp.warmup_fraction)
+    # The lambda reads `warmup` and `planned` when called, so the re-plan reaches it.
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda step: _lr_factor(step, warmup, planned)
     )
-    rng = random.Random(hp.seed)
     model.train()
     steps = 0
     micro = 0
+    seen = 0
+    first_seconds: float | None = None
     window: list[float] = []
     stopped_by = "epochs"
 
     def optimizer_step() -> None:
-        nonlocal steps
+        nonlocal steps, seen, planned, warmup, first_seconds
         torch.nn.utils.clip_grad_norm_(trainable, hp.max_grad_norm)
         optimizer.step()
+        steps += 1
+        seen = micro
+        if steps == 1:
+            now = clock()
+            first_seconds = now - step_started
+            planned = fit_plan(
+                tokens, first_step_seconds=first_seconds, seconds_left=deadline - now
+            )
+            warmup = warmup_steps(planned, hp.warmup_fraction)
+            print(
+                f"train: first step {first_seconds:.1f} s for {tokens[0]} tokens; "
+                f"plan {planned_before} -> {planned} steps, warm-up {warmup}",
+                flush=True,
+            )
         scheduler.step()
         optimizer.zero_grad(set_to_none=True)
-        steps += 1
         if steps % 10 == 0 or steps == planned:
-            hours = (time.monotonic() - started) / 3600
+            hours = (clock() - started) / 3600
             mean = sum(window) / len(window)
             print(f"train: step {steps}/{planned} loss {mean:.4f} at {hours:.2f} h", flush=True)
             window.clear()
 
     loss = None
+    step_started = clock()
     try:
-        for _epoch in range(hp.epochs):
-            order = list(kept)
-            rng.shuffle(order)
-            for item in order:
-                loss = _example_loss(model, item.input_ids, item.loss_mask)
-                (loss / hp.gradient_accumulation).backward()
-                window.append(loss.item())
-                micro += 1
-                if micro % hp.gradient_accumulation == 0:
-                    optimizer_step()
-                    if time.monotonic() >= deadline:
-                        stopped_by = "max-hours"
-                        break
-            if stopped_by == "max-hours":
-                break
-        if stopped_by == "epochs" and micro % hp.gradient_accumulation:
+        for item in order:
+            loss = _example_loss(model, item.input_ids, item.loss_mask)
+            (loss / hp.gradient_accumulation).backward()
+            window.append(loss.item())
+            micro += 1
+            if micro % hp.gradient_accumulation and micro < len(order):
+                continue
             optimizer_step()
+            stop = stop_after_step(
+                steps=steps,
+                planned=planned,
+                cut=planned < planned_before,
+                now=clock(),
+                deadline=deadline,
+            )
+            if stop is not None:
+                stopped_by = stop
+                break
     except torch.cuda.OutOfMemoryError:
         # The allocator is capped at the memory free at load, so this is where a spill would
         # have been. The steps done so far are saved, so the run still reports how far it got.
@@ -966,8 +1102,13 @@ def _train(
     counters = RunCounters(
         steps=steps,
         planned=planned,
+        planned_before_measure=planned_before,
+        warmup=warmup,
+        first_step_seconds=None if first_seconds is None else round(first_seconds, 3),
+        first_step_tokens=tokens[0],
+        examples_seen=seen,
         stopped_by=stopped_by,
-        gpu_hours=(time.monotonic() - started) / 3600,
+        gpu_hours=(clock() - started) / 3600,
         peak_allocated_bytes=torch.cuda.max_memory_allocated(),
         peak_reserved_bytes=torch.cuda.max_memory_reserved(),
     )
@@ -1048,6 +1189,7 @@ def cmd_train(args: argparse.Namespace) -> int:
         examples=examples,
         kept=kept,
         refused=len(refused),
+        hp=replace(HYPERPARAMETERS, epochs=args.epochs),
     )
 
 
@@ -1100,6 +1242,12 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--out", type=Path, required=True)
     train.add_argument("--max-hours", type=_positive_float, required=True)
     train.add_argument("--max-seq", type=_at_least(1), required=True)
+    train.add_argument(
+        "--epochs",
+        type=_at_least(1),
+        default=HYPERPARAMETERS.epochs,
+        help="passes over the examples to plan; --max-hours can cut the plan",
+    )
     train.set_defaults(handler=cmd_train)
 
     convert = commands.add_parser("convert", help="convert the adapter to GGUF for llama-server")
