@@ -30,7 +30,7 @@ TurnOutcome = Literal[
     "merged",
     "held_cancelled",
 ]
-WakeSpotter = Literal["server", "endpoint"]
+WakeSpotter = Literal["server", "endpoint", "followup"]
 FlagSource = Literal["desktop", "device", "cli"]
 FlagReason = Literal[
     "wrong_action", "wrong_words", "unasked", "voice", "timing", "other", "unspecified"
@@ -52,7 +52,7 @@ TURN_OUTCOMES: tuple[str, ...] = (
     "merged",
     "held_cancelled",
 )
-WAKE_SPOTTERS: tuple[str, ...] = ("server", "endpoint")
+WAKE_SPOTTERS: tuple[str, ...] = ("server", "endpoint", "followup")
 FLAG_SOURCES: tuple[str, ...] = ("desktop", "device", "cli")
 FLAG_REASONS: tuple[str, ...] = (
     "wrong_action",
