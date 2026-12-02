@@ -39,6 +39,7 @@ tests pinned is pinned here or by T22's realtime tests:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 import json
 import logging
@@ -71,6 +72,7 @@ from backend.factories import CapabilityBuild, build_mist_runtime
 from backend.gpu_yield import YIELDED_MESSAGE, GpuYield
 from backend.memory.rerank_loader import RerankerLoader
 from backend.realtime.power import NO_MODEL_MESSAGE
+from backend.realtime.registry import SessionRegistry
 from backend.realtime.runtime import TorchGpuMeter
 from tests.unit.capabilities.fakes import FakeCapability, RecordingEventSink
 from tests.unit.capabilities.fakes import FakeClock as CapabilityClock
@@ -93,7 +95,7 @@ from tests.unit.realtime.test_runtime import (
     knowledge_config,
     settings,
 )
-from tests.unit.realtime.turn_fakes import settle
+from tests.unit.realtime.turn_fakes import RecordingTelemetrySink, settle
 from tests.unit.test_session_id_propagation import (  # noqa: F401 -- autouse fixtures
     RecordingConversationHandler,
     connect,
@@ -201,6 +203,55 @@ async def test_before_the_runtime_has_a_provider_the_refusal_names_the_missing_m
 
     assert [e["message"] for e in _errors(connection.ws.frames)] == [NO_MODEL_MESSAGE]
     assert handler.requests == []
+
+
+# -- Telemetry: the gate's GPU state names the refusal -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("make", "state"),
+    [(yielded_gpu, "yielded"), (normal_gpu, "normal"), (None, "normal")],
+    ids=["yielded", "normal", "no-gaming-mode"],
+)
+def test_the_gate_reads_gaming_modes_state_for_telemetry(monkeypatch, tmp_path, make, state):
+    gpu = make(tmp_path) if make is not None else None
+    assert _gate(monkeypatch, gpu).gpu_state() == state
+
+
+def _record_telemetry(monkeypatch) -> RecordingTelemetrySink:
+    """Give the installed runtime's sessions a recording telemetry sink."""
+    sink = RecordingTelemetrySink()
+    services = dataclasses.replace(server.runtime.services, telemetry=sink)
+    server.runtime.services = services
+    monkeypatch.setattr(server, "session_registry", SessionRegistry(services))
+    return sink
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("make", "outcome"),
+    [(yielded_gpu, "refused_yielded"), (normal_gpu, "refused_no_model")],
+    ids=["yielded", "no-model"],
+)
+async def test_a_refused_typed_turn_is_recorded_with_why_it_was_refused(
+    monkeypatch, tmp_path, make, outcome
+):
+    install_runtime(
+        monkeypatch, RecordingConversationHandler(), power_gate=_gate(monkeypatch, make(tmp_path))
+    )
+    sink = _record_telemetry(monkeypatch)
+    connection = await connect()
+
+    await connection.send({"type": "text", "text": "what is on today"})
+    await connection.leave()
+
+    (turn,) = sink.turns
+    assert (turn.outcome, turn.event_id, turn.request_text) == (
+        outcome,
+        None,
+        "what is on today",
+    )
+    assert turn.gpu_state == ("yielded" if outcome == "refused_yielded" else "normal")
 
 
 # -- A manual stop with no model (Raj's ruling, 27 Nov) --------------------------------------

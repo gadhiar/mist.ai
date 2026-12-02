@@ -118,6 +118,7 @@ from backend.factories import (  # isort:skip
     build_mist_runtime,
     build_phase3_components,
     build_sidecar_index,
+    build_telemetry_sink,
     build_vault_writer,
 )
 from backend.gpu_yield import (  # isort:skip
@@ -164,9 +165,18 @@ from backend.realtime.protocol import (  # isort:skip
 )
 from backend.realtime.registry import SessionRegistry  # isort:skip
 from backend.realtime.session import CapabilityMessage  # isort:skip
+from backend.telemetry import (  # isort:skip
+    NullReplyAudioSink,
+    NullTelemetrySink,
+    ReplyAudioSink,
+    TelemetrySink,
+    TelemetryWriter,
+)
+from backend.telemetry.records import SessionClosed, SessionOpened  # isort:skip
+from backend.telemetry.turn_capture import iso_utc, utc_now  # isort:skip
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
 
     from backend.capabilities.host import CapabilityHost
     from backend.chat.conversation_handler import ConversationHandler
@@ -639,10 +649,22 @@ def _build_power_gate(
     """The gate every session applies (D2).
 
     The refusal names the yield while `GpuYield` is `yielded`, and the missing
-    model otherwise or with no `GpuYield`.
+    model otherwise or with no `GpuYield`. The gate's `gpu_state` reads the same
+    state, so a turn's telemetry says which refusal it got.
     """
     state = gpu_yield.state if gpu_yield is not None else (lambda: "normal")
-    return PowerGate(power, tiers, gpu_yield_refusal(state))
+    return PowerGate(power, tiers, gpu_yield_refusal(state), gpu_state=state)
+
+
+def _build_telemetry_writer(
+    knowledge_config: KnowledgeConfig, environ: "Mapping[str, str]"
+) -> TelemetrySink:
+    """Every session's telemetry sink, by `MIST_TELEMETRY` (`build_telemetry_sink`).
+
+    `lifespan` starts a `TelemetryWriter` before the runtime is built and stops it, flushing
+    what is queued, before the runtime closes.
+    """
+    return build_telemetry_sink(knowledge_config, environ=environ)
 
 
 def _level_changed(level: "PowerLevel") -> None:
@@ -1286,6 +1308,9 @@ async def _build_runtime(
     alarm_ringing: "Callable[[], bool]",
     register_prompt: str | None,
     factory: "Callable[..., MistRuntime] | None" = None,
+    telemetry: TelemetrySink | None = None,
+    reply_audio: ReplyAudioSink | None = None,
+    session_origin: str = "real",
 ) -> "MistRuntime":
     """Build the realtime runtime off the loop, publish it, and only then publish readiness.
 
@@ -1309,6 +1334,10 @@ async def _build_runtime(
         register_prompt: The persona's register sentence for the handler's prompt.
         factory: Builds the runtime; `lifespan` passes the module's `build_mist_runtime`,
             looked up at its call. The module's `build_mist_runtime` too when None.
+        telemetry: Every session's telemetry sink, `lifespan`'s writer; `NullTelemetrySink`
+            when None.
+        reply_audio: Keeps played reply audio; `NullReplyAudioSink` when None.
+        session_origin: The origin each telemetry record names (`MIST_SESSION_ORIGIN`).
     """
     global runtime, _models_ready
 
@@ -1329,6 +1358,9 @@ async def _build_runtime(
             alarm_ringing=alarm_ringing,
             on_capability_message=_on_capability_message,
             register_prompt=register_prompt,
+            telemetry=telemetry if telemetry is not None else NullTelemetrySink(),
+            reply_audio=reply_audio if reply_audio is not None else NullReplyAudioSink(),
+            session_origin=session_origin,
         )
     )
     runtime = built
@@ -1832,6 +1864,11 @@ async def lifespan(app: FastAPI):
     # actually reached.
     yield_state = _gpu_yield.state if _gpu_yield is not None else None
     defer_llm_jobs = _gpu_yield.is_yielded if _gpu_yield is not None else None
+    # Telemetry (`MIST_TELEMETRY`): the writer runs before the first session can open and
+    # is stopped, flushing its queue, before the runtime closes.
+    telemetry = _build_telemetry_writer(knowledge_config, os.environ)
+    if isinstance(telemetry, TelemetryWriter):
+        await telemetry.start()
     built = await _build_runtime(
         knowledge_config,
         voice_settings=voice_settings,
@@ -1839,6 +1876,9 @@ async def lifespan(app: FastAPI):
         alarm_ringing=_capability_sink.ringing,
         register_prompt=persona.prompt_line(),
         factory=build_mist_runtime,
+        telemetry=telemetry,
+        reply_audio=NullReplyAudioSink(),
+        session_origin=knowledge_config.event_store.session_origin,
     )
     # The log handler streams through the registry: `subscribe_logs` gates it
     # on every session's subscription (`SessionRegistry.set_log_subscription`).
@@ -2137,6 +2177,10 @@ async def lifespan(app: FastAPI):
         _health_probe_executor.shutdown(wait=False)
     # After the probe loop is cancelled, so no new health call starts on it.
     await _close_extraction_health_client()
+    # Every session has ended by now, so its last turn and its `SessionClosed` are queued;
+    # the stop flushes them.
+    if isinstance(telemetry, TelemetryWriter):
+        await telemetry.stop()
     # Last: each lane's worker thread stops once nothing can submit to it.
     built.close()
 
@@ -2933,6 +2977,21 @@ async def _serve_session(
     logger.info(
         "Client connected: %s session=%s (total: %d)", endpoint, session_id, registry.count()
     )
+    # Each session's endpoint is recorded once, so the scorecard can split turns by where
+    # they were heard. Telemetry never stops a session: a failed write is logged and dropped.
+    telemetry = built.services.telemetry
+    try:
+        telemetry.submit(
+            SessionOpened(
+                session_id=session_id,
+                endpoint=endpoint,
+                endpoint_kind=endpoint_kind,
+                origin=built.services.session_origin,
+                connected_at=iso_utc(utc_now()),
+            )
+        )
+    except MistError as error:
+        logger.warning("session %s: SessionOpened dropped: %s", session_id, type(error).__name__)
     try:
         session.send_control(
             SessionStartedMessage(
@@ -2955,6 +3014,14 @@ async def _serve_session(
         registry.unregister(session)
         await _cancel_capability_tasks(session_id)
         logger.info("Client disconnected (remaining: %d)", registry.count())
+        try:
+            telemetry.submit(
+                SessionClosed(session_id=session_id, disconnected_at=iso_utc(utc_now()))
+            )
+        except MistError as error:
+            logger.warning(
+                "session %s: SessionClosed dropped: %s", session_id, type(error).__name__
+            )
         await _end_handler_session(session_id)
 
 

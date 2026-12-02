@@ -20,7 +20,7 @@ import logging
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -84,6 +84,9 @@ class PowerGate:
             (`spoken_commands_allowed`). On by default, by Raj's ruling of 7 Nov (A23). No
             environment variable sets it: `backend/server.py` builds the gate with the default,
             and only tests pass it. The name is kept from when voice took commands then.
+        gpu_state: Gaming mode's state, read when a turn opens so telemetry records the GPU
+            state the turn ran under and why a refused turn was refused. `backend/server.py`
+            passes the yield's `state`; without one the GPU is always `normal`.
     """
 
     def __init__(
@@ -93,11 +96,13 @@ class PowerGate:
         refusal: Callable[[], str],
         *,
         spoken_commands_at_off: bool = True,
+        gpu_state: Callable[[], str] = lambda: "normal",
     ) -> None:
         self._power = power
         self._tiers = tiers
         self._refusal = refusal
         self._spoken_commands_at_off = spoken_commands_at_off
+        self._gpu_state = gpu_state
 
     @property
     def spoken_commands_at_off(self) -> bool:
@@ -125,11 +130,32 @@ class PowerGate:
         """The injected refusal's text: `YIELDED_MESSAGE` or `NO_MODEL_MESSAGE` in production."""
         return self._refusal()
 
+    def gpu_state(self) -> str:
+        """Gaming mode's state now: `normal`, `yielded` or another `GpuYield` state."""
+        return self._gpu_state()
+
+
+RefusalKind = Literal["yielded", "no_model"]
+"""Why a turn was refused: the GPU was yielded to a game, or the tier had no model."""
+
 
 class _RefusedScope(TurnScope):
-    """The scope of a turn opened while the tier had no provider; it never reaches the model."""
+    """The scope of a turn opened while the tier had no provider; it never reaches the model.
 
-    __slots__ = ()
+    `refusal_kind` is stamped when the scope opens, from the GPU state at that moment, so
+    telemetry tells a turn refused for gaming mode from one refused for a missing model.
+    """
+
+    __slots__ = ("refusal_kind",)
+    refusal_kind: RefusalKind
+
+
+def refusal_kind(scope: TurnScope | None) -> RefusalKind | None:
+    """Why the turn of `scope` was refused, or None when it reached the model path."""
+    if isinstance(scope, _RefusedScope):
+        kind: RefusalKind = scope.refusal_kind
+        return kind
+    return None
 
 
 class PowerGatedResponder:
@@ -155,6 +181,7 @@ class PowerGatedResponder:
         if self._gate.model_available():
             return self._inner.open_turn(request)
         scope = _RefusedScope(session_id=request.session_id, turn_index=-1, request=request)
+        scope.refusal_kind = "yielded" if self._gate.gpu_state() == "yielded" else "no_model"
         if not request.held:
             scope.dispatch_gate.set()
         return scope

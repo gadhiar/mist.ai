@@ -85,6 +85,14 @@ from backend.chat.stream_events import (
     WSEvent,
 )
 from backend.chat.turn_scope import CommitResult, TurnDelivery, TurnRequest, TurnScope
+from backend.telemetry.records import TurnOutcome
+from backend.telemetry.sink import (
+    NullReplyAudioSink,
+    NullTelemetrySink,
+    ReplyAudioSink,
+    TelemetrySink,
+)
+from backend.telemetry.turn_capture import CaptureSource, TurnCapture
 
 from .addressee import AddresseeGate
 from .bargein import BargeInPolicy, BargeInVerdict
@@ -116,7 +124,9 @@ from .ingress import (
 )
 from .lanes import LaneJobCancelled
 from .playback import LanePurge, PlaybackClock, PlaybackLedger, PlaybackPacer
+from .power import refusal_kind
 from .protocol import (
+    DOWNLINK_SAMPLE_RATE,
     MAX_TURN_TAG,
     BargeInDetail,
     BargeInIgnoredDetail,
@@ -811,6 +821,7 @@ class _Turn:
     committed: bool = False
     commit_result: CommitResult | None = None
     outcome: Outcome = "completed"
+    capture: TurnCapture | None = None
 
     def mark(self, key: str, at_ms: int) -> None:
         """Record a timestamp the first time its stage is reached."""
@@ -1101,6 +1112,13 @@ class TurnController:
         thresholds: The wake verifier's threshold at a spotter cutoff, the one `gate` reads;
             None with no verifier, when every wake is rejected `not_addressed` before any duck
             (T74). The controller reads it for that and for its verdict log line.
+        telemetry: Where each resolved turn's `TurnRecord` goes; `NullTelemetrySink` when None.
+        reply_audio: Keeps a turn's played reply audio; PCM is buffered only while it is
+            attached. `NullReplyAudioSink` when None.
+        gpu_state: Gaming mode's state, recorded with each turn when it opens; `normal` when
+            None.
+        capture_source: The endpoint and origin each `TurnRecord` names; a desktop endpoint
+            of real origin for `session_id` when None.
 
     Raises:
         ValueError: `synthesizer` is given without `tts_lane`, or the reverse.
@@ -1133,6 +1151,10 @@ class TurnController:
         alarm_ringing: Callable[[], bool] | None = None,
         power_level: Callable[[], PowerLevel] | None = None,
         thresholds: AddresseeGate.Thresholds | None = None,
+        telemetry: TelemetrySink | None = None,
+        reply_audio: ReplyAudioSink | None = None,
+        gpu_state: Callable[[], str] | None = None,
+        capture_source: CaptureSource | None = None,
     ) -> None:
         if (synthesizer is None) != (tts_lane is None):
             raise ValueError("synthesizer and tts_lane are given together or not at all")
@@ -1160,6 +1182,14 @@ class TurnController:
         self._alarm_ringing = alarm_ringing or (lambda: False)
         self._power_level: Callable[[], PowerLevel] = power_level or (lambda: "full")
         self._thresholds = thresholds
+        self._telemetry: TelemetrySink = telemetry if telemetry is not None else NullTelemetrySink()
+        self._reply_audio: ReplyAudioSink = (
+            reply_audio if reply_audio is not None else NullReplyAudioSink()
+        )
+        self._gpu_state: Callable[[], str] = gpu_state or (lambda: "normal")
+        self._capture_source = (
+            capture_source if capture_source is not None else CaptureSource(session_id)
+        )
 
         self._mailbox: asyncio.Queue[object] = asyncio.Queue()
         self._task: asyncio.Task[None] | None = None
@@ -1727,7 +1757,7 @@ class TurnController:
         turn.base_ms = event.heard_at_ms - event.silence_ms
         turn.held = False
         if turn.utterance_id is not None:
-            self._resolve_kept(turn.utterance_id)  # its request carried K's words
+            self._merge_kept(turn.utterance_id, merged_into=turn.turn_id)  # it carried K's words
         if turn.ledger is not None:
             self._spoken_ledger = turn.ledger
         self._phase = "thinking" if turn.audio_tag is not None else "text"
@@ -1751,6 +1781,7 @@ class TurnController:
         turn.kept.clear()
         await self._cancel_tasks(turn)
         self._finish(turn, log_metrics=False)
+        self._resolve_capture(turn, "held_cancelled")
 
     async def _on_utterance_dropped(self, event: UtteranceDropped) -> None:
         if not self._accept(event):
@@ -2155,6 +2186,17 @@ class TurnController:
         if kept is not None and kept.utterance_id == utterance_id:
             self._kept = None
 
+    def _merge_kept(self, utterance_id: str, *, merged_into: str) -> None:
+        """Resolve the kept turn into `merged_into`, and record it `merged` into that turn.
+
+        Resolution is read from `_kept` before and after, so the record follows whatever
+        `_resolve_kept` decided rather than restating its rule.
+        """
+        kept = self._kept
+        self._resolve_kept(utterance_id)
+        if kept is not None and self._kept is None:
+            self._resolve_capture(kept.turn, "merged", merged_into=merged_into)
+
     def _commit_kept_for(self, utterance_id: str) -> None:
         """Record K alone when the utterance it waits on will start no turn from it."""
         kept = self._kept
@@ -2172,6 +2214,7 @@ class TurnController:
         result = self._commit(kept.turn, "superseded", "", tool_effect_unknown=False)
         if result.error is not None:
             logger.error("turn %s: record_failed", kept.turn.turn_id)
+        self._resolve_capture(kept.turn, "superseded")
 
     def _publish_candidate(self, utterance: _Utterance, *, wake: bool) -> None:
         """Publish an accepted candidate in one step (v5 :411-416, the D3 anchors at :1196-1197).
@@ -2876,7 +2919,7 @@ class TurnController:
         )
         scope = self._responder.open_turn(request)
         if not held and source is not None:
-            self._resolve_kept(source)
+            self._merge_kept(source, merged_into=turn_id)
         now = self._clock.now_ms()
         turn = _Turn(
             turn_id=turn_id,
@@ -2891,6 +2934,16 @@ class TurnController:
             text=text,
             held=held,
             utterance_id=held_utterance,
+        )
+        turn.capture = TurnCapture(
+            turn_id,
+            source=self._capture_source,
+            modality=origin,
+            request_text=request.user_text,
+            sink=self._telemetry,
+            reply_audio=self._reply_audio,
+            gpu_state=self._gpu_state,
+            power_level=self._power_level,
         )
         turn.scene = _TurnScene(self._scene, turn)
         scope.context_built = lambda: turn.mark("context_built", self._clock.now_ms())
@@ -3053,6 +3106,8 @@ class TurnController:
         if segment.state != NEUTRAL_STATE and chunk.state == segment.state:
             turn.voiced_states.add(index)
         turn.voiced_end = segment.end_char
+        if turn.capture is not None:
+            turn.capture.note_chunk(index, segment.text, chunk.pcm16, self._clock.now_ms())
         turn.pacer.submit(index, chunk)
 
     async def _play(self, turn: _Turn) -> None:
@@ -3226,6 +3281,8 @@ class TurnController:
         kind = payload.get("type")
         now = self._clock.now_ms()
         call_id = str(payload.get("tool_call_id"))
+        if turn.capture is not None and kind in ("tool_call_started", "tool_call_completed"):
+            turn.capture.note_tool_event(payload, now)
         if kind == "tool_call_started":
             turn.tool = True
             turn.mark("tool_call_parsed", now)
@@ -3561,6 +3618,7 @@ class TurnController:
             purge = self._outbound.purge_turn(turn.turn_id, audio_only=True)
             turn.pacer.stop(purge.terminal, reason=reason)
             turn.marks["playback_stopped"] = self._clock.now_ms() + self._playback_config.fade_ms
+            self._note_cut(turn, reason)
             self._scene.cancel_turn(turn.turn_id)
             self._scene.phase("idle", turn_id=None, at=Immediate())
             await self._complete(turn)
@@ -3573,6 +3631,7 @@ class TurnController:
         if turn.pacer is not None:
             turn.pacer.stop(purge.terminal, reason=reason)
             turn.marks["playback_stopped"] = self._clock.now_ms() + self._playback_config.fade_ms
+        self._note_cut(turn, reason)
         self._scene.cancel_turn(turn.turn_id)
         taken_count = len(turn.token_texts) if purge.first_token is None else purge.first_token
         taken_text = "".join(turn.token_texts[:taken_count])
@@ -3596,6 +3655,8 @@ class TurnController:
                 ),
             )
         finished = await self._uncancellable(self._wait_tools(turn.scope))
+        if not finished and turn.capture is not None:
+            turn.capture.note_effect_unknown()
         if notify:
             self._close_orphan_tools(turn)
         outcome: Outcome = "superseded" if reason == "superseded" else "interrupted"
@@ -3614,6 +3675,13 @@ class TurnController:
             self._send_control(StateCycleMessage(state="idle"))
             self._send_turn(turn, self._metrics(turn))
         self._finish(turn)
+
+    def _note_cut(self, turn: _Turn, reason: CancelReason) -> None:
+        """Note the cut with what had played as the pacer stopped, which is all that plays."""
+        if turn.capture is None:
+            return
+        played = turn.ledger.played_samples() if turn.ledger is not None else 0
+        turn.capture.note_cut(reason, played)
 
     async def _cancel_tasks(self, turn: _Turn) -> None:
         tasks = [task for task in turn.tasks if not task.done()]
@@ -3642,6 +3710,8 @@ class TurnController:
                     "error": "cancelled",
                 },
             )
+            if turn.capture is not None:
+                turn.capture.note_tool_cancelled(call_id, now)
         turn.open_tools.clear()
 
     async def _wait_tools(self, scope: TurnScope) -> bool:
@@ -3702,10 +3772,65 @@ class TurnController:
         self._log_states(turn)
         if log_metrics:
             self._log_metrics(turn)
+        self._freeze_capture(turn)
+        if turn.committed:
+            self._resolve_capture(turn, turn.outcome)
         if self._turn is turn:
             self._turn = None
             self._phase = "idle"
             self._open_window()
+
+    def _freeze_capture(self, turn: _Turn) -> None:
+        """Take the turn's telemetry as it ended; it is recorded when the turn is resolved.
+
+        A turn kept for the merge or cancelled held is resolved after this, so what it played
+        is read here, at its end, not when its fate is known.
+        """
+        capture = turn.capture
+        if capture is None:
+            return
+        ledger = turn.ledger
+
+        def unsent(_sample: int) -> int:
+            return turn.base_ms  # no ledger, so no segment was sent to be placed
+
+        played = recorded = 0
+        play_at_ms: Callable[[int], int] = unsent
+        if ledger is not None:
+            recorded = ledger.recorded_samples
+            played = recorded if turn.playback_done else ledger.played_samples()
+            play_at_ms = ledger.scheduled_play_ms
+        capture.freeze(
+            base_ms=turn.base_ms,
+            stamps=self._timings(turn),
+            played_samples=played,
+            recorded_samples=recorded,
+            play_at_ms=play_at_ms,
+            sample_rate=DOWNLINK_SAMPLE_RATE,
+            tts_engine=self._synthesizer.engine_id if self._synthesizer is not None else None,
+        )
+
+    def _resolve_capture(
+        self, turn: _Turn, outcome: TurnOutcome, *, merged_into: str | None = None
+    ) -> None:
+        """Record the turn once its fate is known; a refused turn is recorded as refused.
+
+        A refusal names why the turn never reached the model, which says more than how its
+        refusal ended, except for a kept or held turn, whose own outcome is the fact.
+        """
+        capture = turn.capture
+        if capture is None:
+            return
+        kind = refusal_kind(turn.scope)
+        if kind is not None and outcome not in ("merged", "held_cancelled"):
+            outcome = "refused_yielded" if kind == "yielded" else "refused_no_model"
+        result = turn.commit_result
+        capture.resolve(
+            outcome,
+            event_id=result.event_id if result is not None else None,
+            metrics=self._metrics(turn).model_dump(mode="json"),
+            merged_into=merged_into,
+        )
 
     def _log_states(self, turn: _Turn) -> None:
         """One INFO line per turn that asked for a speaking state, with counts and no text."""
