@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import random
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -149,6 +151,16 @@ def test_parser_reads_each_command_as_interfaces_gives_it() -> None:
         4.0,
         6144,
     )
+    # Two epochs unless asked otherwise, as `Hyperparameters.epochs` is.
+    assert train.epochs == 2 == tl.HYPERPARAMETERS.epochs
+    one = parser.parse_args(
+        [
+            "train",
+            *("--base", "/b", "--data", "/d.jsonl", "--out", "/o"),
+            *("--max-hours", "6.5", "--max-seq", "6144", "--epochs", "1"),
+        ]
+    )
+    assert (one.max_hours, one.epochs) == (6.5, 1)
     convert = parser.parse_args(["convert", "--adapter", "/a", "--base", "/b", "--out", "/x.gguf"])
     assert (convert.command, convert.adapter, convert.base, convert.out) == (
         "convert",
@@ -174,6 +186,14 @@ def test_parser_reads_each_command_as_interfaces_gives_it() -> None:
         [
             *("train", "--base", "/b", "--data", "/d", "--out", "/o"),
             *("--max-hours", "4", "--max-seq", "0"),
+        ],
+        [
+            *("train", "--base", "/b", "--data", "/d", "--out", "/o"),
+            *("--max-hours", "4", "--max-seq", "6144", "--epochs", "0"),
+        ],
+        [
+            *("train", "--base", "/b", "--data", "/d", "--out", "/o"),
+            *("--max-hours", "4", "--max-seq", "6144", "--epochs", "1.5"),
         ],
         ["convert", "--adapter", "/a", "--base", "/b"],
     ],
@@ -781,6 +801,11 @@ def test_the_out_of_memory_record_carries_the_steps_done_and_the_peaks() -> None
     counters = tl.RunCounters(
         steps=12,
         planned=90,
+        planned_before_measure=95,
+        warmup=4,
+        first_step_seconds=180.0,
+        first_step_tokens=34_800,
+        examples_seen=96,
         stopped_by="out-of-memory",
         gpu_hours=0.5,
         peak_allocated_bytes=9 * GIB,
@@ -861,6 +886,353 @@ def test_train_saves_the_adapter_and_records_an_out_of_memory_stop(
     assert record["optimizer_steps"] == 1
     assert record["peak_gpu_bytes_reserved"] == 8
     assert "train: FAIL out of GPU memory" in capsys.readouterr().out
+
+
+# --- the schedule: the plan, its re-plan from the first step's pace, and the stop -------------
+
+DECISION_8_EXAMPLES = 850
+DECISION_8_TOKENS = 4_350
+"""H7 step 3's projection: about 850 examples of about 4,350 tokens, about 25 s each."""
+
+
+def items(lengths: list[int]) -> list[tl.Rendered]:
+    return [
+        tl.Rendered(id=f"e{n}", input_ids=(1,) * size, prompt_len=1)
+        for n, size in enumerate(lengths)
+    ]
+
+
+def test_train_passes_epochs_to_the_trainer_in_its_hyperparameters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tl, "load_tokenizer", lambda base: FakeTokenizer())
+    seen: dict = {}
+
+    def fake_train(**kwargs: object) -> int:
+        seen.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(tl, "_train", fake_train)
+    data = write_jsonl(tmp_path / "e.jsonl", [example_object()])
+    argv = [
+        *("train", "--base", str(tmp_path), "--data", str(data), "--out", str(tmp_path / "o")),
+        *("--max-hours", "6.5", "--max-seq", "6144"),
+    ]
+    assert tl.main([*argv, "--epochs", "1"]) == 0
+    assert seen["hp"] == dataclasses.replace(tl.HYPERPARAMETERS, epochs=1)
+    assert seen["max_hours"] == 6.5
+    assert tl.main(argv) == 0
+    assert seen["hp"] == tl.HYPERPARAMETERS
+
+
+def test_the_seeded_order_is_one_shuffle_an_epoch_from_one_generator() -> None:
+    kept = items([10 + n for n in range(12)])
+    order = tl.seeded_order(kept, epochs=3, seed=7)
+    assert len(order) == 36
+    for epoch in range(3):
+        assert sorted(order[epoch * 12 : (epoch + 1) * 12], key=lambda r: r.id) == sorted(
+            kept, key=lambda r: r.id
+        )
+    assert order == tl.seeded_order(kept, epochs=3, seed=7)
+    # The order the loop trains is the order the re-plan sums: today's per-epoch shuffles.
+    rng = random.Random(7)
+    expected: list[tl.Rendered] = []
+    for _ in range(3):
+        epoch = list(kept)
+        rng.shuffle(epoch)
+        expected += epoch
+    assert order == expected
+
+
+def test_step_tokens_sum_each_steps_examples_and_the_last_takes_the_rest() -> None:
+    assert tl.step_tokens([1, 2, 3, 4, 5, 6, 7], 3) == [6, 15, 7]
+    assert tl.step_tokens([5, 5], 8) == [10]
+    assert len(tl.step_tokens([DECISION_8_TOKENS] * DECISION_8_EXAMPLES, 8)) == 107
+
+
+def test_a_plan_the_hours_do_not_cut_keeps_the_epochs_steps() -> None:
+    # Option (b): one epoch of about 6 hours under --max-hours 6.5; the epoch sets the plan.
+    tokens = tl.step_tokens([DECISION_8_TOKENS] * DECISION_8_EXAMPLES, 8)
+    first = 25.0 * 8  # 200 s for the first step's eight examples
+    load = 300.0
+    left = 6.5 * 3600 - load - first
+    assert tl.fit_plan(tokens, first_step_seconds=first, seconds_left=left) == len(tokens) == 107
+
+
+def test_a_plan_the_hours_cut_is_the_steps_that_fit_before_them_less_the_margin() -> None:
+    # Option (a): one epoch under --max-hours 4; the hours set the plan.
+    tokens = tl.step_tokens([DECISION_8_TOKENS] * DECISION_8_EXAMPLES, 8)
+    first = 200.0
+    left = 4 * 3600 - 450.0 - first  # 13,750 s; 95% is 13,062.5 s, or 65 more 200 s steps
+    assert tl.fit_plan(tokens, first_step_seconds=first, seconds_left=left) == 66
+    # Without the margin, 68 more steps would fit.
+    assert tl.fit_plan(tokens, first_step_seconds=first, seconds_left=left, margin=0.0) == 69
+
+
+def test_the_margin_drops_the_steps_that_fit_only_in_the_last_5_percent() -> None:
+    tokens = [1_000] * 20
+    # 10 s a step: 9 more steps take 90 s, all inside 100 s and 95 s.
+    assert tl.fit_plan(tokens[:10], first_step_seconds=10.0, seconds_left=100.0) == 10
+    # 90 s left: 9 more steps fit before the hours, 8 before 95% of them.
+    assert tl.fit_plan(tokens, first_step_seconds=10.0, seconds_left=90.0) == 9
+    # No time left: the plan is the step already taken.
+    assert tl.fit_plan(tokens, first_step_seconds=10.0, seconds_left=-5.0) == 1
+
+
+def test_the_plan_prices_each_step_by_its_tokens_in_the_seeded_order() -> None:
+    # 10 s for 1,000 tokens: a step of 8,000 tokens costs 80 s, more than the 47.5 s budget,
+    # and the shorter step after it does not move ahead of it.
+    tokens = [1_000, 8_000, 1_000]
+    assert tl.fit_plan(tokens, first_step_seconds=10.0, seconds_left=50.0) == 1
+    assert tl.fit_plan([1_000, 2_000, 1_000], first_step_seconds=10.0, seconds_left=50.0) == 3
+    with pytest.raises(ValueError, match="step"):
+        tl.fit_plan([], first_step_seconds=1.0, seconds_left=10.0)
+
+
+def test_warmup_is_5_percent_of_the_cut_plan_and_the_decay_ends_at_it() -> None:
+    planned = 66
+    warmup = tl.warmup_steps(planned, tl.HYPERPARAMETERS.warmup_fraction)
+    assert warmup == 3
+    assert tl.warmup_steps(10, 0.05) == 1
+    factors = [tl._lr_factor(step, warmup, planned) for step in range(planned + 1)]
+    assert factors[:warmup] == [1 / 3, 2 / 3, 1.0]
+    assert factors[warmup] == 1.0
+    assert all(a > b for a, b in zip(factors[warmup:], factors[warmup + 1 :], strict=False))
+    # The plan's last step trains at a small rate and leaves it at zero: annealed.
+    assert 0 < factors[planned - 1] < 0.02
+    assert factors[planned] == 0.0
+
+
+def test_a_step_stops_the_run_on_its_plan_or_the_hours() -> None:
+    def stop(steps: int, now: float, *, cut: bool = False) -> str | None:
+        return tl.stop_after_step(steps=steps, planned=6, cut=cut, now=now, deadline=100.0)
+
+    assert stop(5, 50.0) is None
+    assert stop(6, 50.0) == "epochs"
+    assert stop(6, 50.0, cut=True) == "plan"
+    assert stop(3, 100.0) == "max-hours"
+    # A run that ends its plan as the hours run out has finished its plan.
+    assert stop(6, 120.0, cut=True) == "plan"
+
+
+def test_max_hours_still_stops_a_run_whose_pace_slows() -> None:
+    tokens = [1_000] * 20
+    deadline = 200.0
+    now = 10.0  # the first step, 10 s
+    planned = tl.fit_plan(tokens, first_step_seconds=now, seconds_left=deadline - now)
+    assert planned == 19
+    steps = 1
+    stopped = None
+    while stopped is None:
+        steps += 1
+        now += 20.0  # twice the first step's pace
+        stopped = tl.stop_after_step(
+            steps=steps, planned=planned, cut=planned < len(tokens), now=now, deadline=deadline
+        )
+    assert (stopped, steps) == ("max-hours", 11)
+
+
+def run_counters(**overrides: object) -> tl.RunCounters:
+    fields: dict = {
+        "steps": 66,
+        "planned": 66,
+        "planned_before_measure": 107,
+        "warmup": 3,
+        "first_step_seconds": 201.25,
+        "first_step_tokens": 34_800,
+        "examples_seen": 528,
+        "stopped_by": "plan",
+        "gpu_hours": 3.9,
+        "peak_allocated_bytes": 9 * GIB,
+        "peak_reserved_bytes": 10 * GIB,
+    }
+    fields.update(overrides)
+    return tl.RunCounters(**fields)
+
+
+def record_of(counters: tl.RunCounters, hp: tl.Hyperparameters = tl.HYPERPARAMETERS) -> dict:
+    return tl.train_record(
+        info=load_info(),
+        counters=counters,
+        examples_read=850,
+        examples_trained=850,
+        refused=0,
+        max_seq=6144,
+        max_hours=4.0,
+        data_file="examples.jsonl",
+        data_sha256="ab" * 32,
+        hp=hp,
+    )
+
+
+def test_the_record_carries_the_pace_both_plans_and_the_examples_seen() -> None:
+    hp = dataclasses.replace(tl.HYPERPARAMETERS, epochs=1)
+    record = record_of(run_counters(), hp)
+    assert record["hyperparameters"]["epochs"] == 1
+    assert record["first_step_seconds"] == 201.25
+    assert record["first_step_tokens"] == 34_800
+    assert record["planned_steps_before_measure"] == 107
+    assert record["planned_steps_after_measure"] == 66
+    assert record["planned_steps"] == 66
+    assert record["warmup_steps"] == 3
+    assert record["examples_seen"] == 528
+    assert record["optimizer_steps"] == 66
+    assert record["stopped_by"] == "plan"
+    json.dumps(record)
+
+
+def test_a_run_stopped_before_its_first_step_records_no_measure() -> None:
+    counters = run_counters(
+        steps=0, planned=107, first_step_seconds=None, examples_seen=0, warmup=5
+    )
+    record = record_of(dataclasses.replace(counters, stopped_by="out-of-memory"))
+    assert record["first_step_seconds"] is None
+    assert record["planned_steps_before_measure"] == 107
+    assert record["planned_steps_after_measure"] is None
+    assert record["planned_steps"] == 107
+
+
+class Clock:
+    """A monotonic clock the fake loss advances."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def run_fake_train(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    kept: list[tl.Rendered],
+    max_hours: float,
+    seconds_per_token: Callable[[int], float],
+    hp: tl.Hyperparameters = tl.HYPERPARAMETERS,
+) -> tuple[int, dict, float]:
+    """Run `_train` on a one-parameter model with a fake clock.
+
+    Each example's loss advances the clock by its tokens times `seconds_per_token(n)`, n being
+    the example's place in the run from 1. Returns the exit code, `train.json`, the learning
+    rate the optimizer was left at.
+    """
+    torch = pytest.importorskip("torch")
+
+    class Model(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lora = torch.nn.Parameter(torch.ones(2))
+
+        def save_pretrained(self, path: str) -> None:
+            pass
+
+    model = Model()
+    clock = Clock()
+    micro = 0
+
+    def fake_loss(model: object, input_ids: object, loss_mask: object) -> object:
+        nonlocal micro
+        micro += 1
+        clock.now += len(input_ids) * seconds_per_token(micro)
+        return model.lora.sum()
+
+    made: list[object] = []
+
+    class Recorded(torch.optim.AdamW):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *a, **k: 7)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda *a, **k: 8)
+    monkeypatch.setattr(torch.optim, "AdamW", Recorded)
+    monkeypatch.setattr(tl, "_load_base", lambda base, hp: (model, load_info()))
+    monkeypatch.setattr(tl, "_example_loss", fake_loss)
+    data = write_jsonl(tmp_path / "e.jsonl", [example_object()])
+    out = tmp_path / "adapter"
+    code = tl._train(
+        base=tmp_path,
+        data=data,
+        out=out,
+        max_hours=max_hours,
+        max_seq=6144,
+        examples=[one_example()],
+        kept=kept,
+        refused=0,
+        hp=hp,
+        clock=clock,
+    )
+    record = json.loads((out / "train.json").read_text(encoding="utf-8"))
+    [optimizer] = made
+    return code, record, optimizer.param_groups[0]["lr"]
+
+
+def test_a_run_the_hours_cut_ends_on_its_plan_annealed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 40 examples of 100 tokens at 1 s each, eight a step: two epochs plan 10 steps of 8 s.
+    # 56 s of hours leave 48 s after the first step; 95% of that holds 5 more steps.
+    code, record, lr = run_fake_train(
+        tmp_path,
+        monkeypatch,
+        kept=items([100] * 40),
+        max_hours=56 / 3600,
+        seconds_per_token=lambda n: 0.01,
+    )
+    assert code == 0
+    assert record["first_step_seconds"] == pytest.approx(8.0)
+    assert record["first_step_tokens"] == 800
+    assert record["planned_steps_before_measure"] == 10
+    assert record["planned_steps_after_measure"] == record["planned_steps"] == 6
+    assert record["warmup_steps"] == 1
+    assert record["optimizer_steps"] == 6
+    assert record["examples_seen"] == 48
+    assert record["stopped_by"] == "plan"
+    assert lr == 0.0
+    assert "for 800 tokens; plan 10 -> 6 steps, warm-up 1" in capsys.readouterr().out
+
+
+def test_a_run_the_epochs_plan_ends_on_its_last_partial_step_annealed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hp = dataclasses.replace(tl.HYPERPARAMETERS, epochs=1)
+    code, record, lr = run_fake_train(
+        tmp_path,
+        monkeypatch,
+        kept=items([100] * 37),
+        max_hours=1.0,
+        seconds_per_token=lambda n: 0.01,
+        hp=hp,
+    )
+    assert code == 0
+    assert record["hyperparameters"]["epochs"] == 1
+    assert record["planned_steps_before_measure"] == record["planned_steps"] == 5
+    assert record["optimizer_steps"] == 5
+    assert record["examples_seen"] == 37
+    assert record["stopped_by"] == "epochs"
+    assert lr == 0.0
+
+
+def test_a_run_whose_pace_slows_stops_at_max_hours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The plan is 6 steps, as above; then each example takes four times as long.
+    code, record, lr = run_fake_train(
+        tmp_path,
+        monkeypatch,
+        kept=items([100] * 40),
+        max_hours=56 / 3600,
+        seconds_per_token=lambda n: 0.01 if n <= 8 else 0.04,
+    )
+    assert code == 0
+    assert record["planned_steps"] == 6
+    assert record["optimizer_steps"] == 3
+    assert record["examples_seen"] == 24
+    assert record["stopped_by"] == "max-hours"
+    assert lr > 0
 
 
 # --- the import contract ----------------------------------------------------------------------
