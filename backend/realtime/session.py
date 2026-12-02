@@ -69,6 +69,14 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel
 
+from backend.telemetry.sink import (
+    NullReplyAudioSink,
+    NullTelemetrySink,
+    ReplyAudioSink,
+    TelemetrySink,
+)
+from backend.telemetry.turn_capture import CaptureSource
+
 from .addressee import AddresseeGate
 from .bargein import KeywordBargeIn
 from .budget import BUDGET_FIELDS, VoiceSettings
@@ -231,6 +239,10 @@ def _no_alarm() -> bool:
     return False
 
 
+def _gpu_normal() -> str:
+    return "normal"
+
+
 def _on_cpu(status: EngineStatus) -> bool:
     return status.loaded and status.location == "cpu"
 
@@ -246,6 +258,11 @@ class SessionServices:
     `power_gate` gates turns on the model tier and voice on spoken commands at off (T22); with
     None every turn reaches `responder` and the level is `power_level()`, which is otherwise
     unread. `alarm_ringing` is passed to each controller, and T13 sets it.
+
+    `telemetry` takes every session's endpoint records and each resolved turn's records, and
+    `reply_audio` the played reply audio; both discard by default, so a test that does not
+    look at telemetry writes none. `session_origin` is the origin each record names
+    (`MIST_SESSION_ORIGIN`), so turns from an eval run never count as real use.
     """
 
     responder: TurnResponder
@@ -262,6 +279,9 @@ class SessionServices:
     on_capability_message: Callable[[str, CapabilityMessage], None] = _ignore_capability
     power_gate: PowerGate | None = None
     alarm_ringing: Callable[[], bool] = _no_alarm
+    telemetry: TelemetrySink = dataclasses.field(default_factory=NullTelemetrySink)
+    reply_audio: ReplyAudioSink = dataclasses.field(default_factory=NullReplyAudioSink)
+    session_origin: str = "real"
 
 
 class SessionSocket(Protocol):
@@ -469,6 +489,17 @@ class RealtimeSession:
             alarm_ringing=services.alarm_ringing,
             power_level=self.power_level,
             thresholds=thresholds,
+            telemetry=services.telemetry,
+            reply_audio=services.reply_audio,
+            gpu_state=(
+                services.power_gate.gpu_state if services.power_gate is not None else _gpu_normal
+            ),
+            capture_source=CaptureSource(
+                session_id=self.session_id,
+                endpoint=self.endpoint,
+                endpoint_kind=self.endpoint_kind,
+                origin=services.session_origin,
+            ),
         )
 
     def power_level(self) -> PowerLevel:
