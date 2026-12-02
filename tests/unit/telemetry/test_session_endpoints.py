@@ -31,9 +31,7 @@ from tests.unit.test_session_id_propagation import (  # noqa: F401 -- autouse fi
 
 def _install(monkeypatch, sink: object, *, origin: str = "real") -> None:
     install_runtime(monkeypatch, RecordingConversationHandler())
-    services = dataclasses.replace(
-        server.runtime.services, telemetry=sink, session_origin=origin
-    )
+    services = dataclasses.replace(server.runtime.services, telemetry=sink, session_origin=origin)
     server.runtime.services = services
     monkeypatch.setattr(server, "session_registry", SessionRegistry(services))
 
@@ -43,7 +41,7 @@ async def test_a_desktop_session_records_its_open_and_close_around_its_turns(mon
     sink = RecordingTelemetrySink()
     _install(monkeypatch, sink, origin="test")
     connection = await connect()
-    (started,) = [f for f in connection.ws.frames if f["type"] == "session_started"]
+    (started,) = (f for f in connection.ws.frames if f["type"] == "session_started")
 
     await connection.send({"type": "text", "text": "hello"})
     await connection.leave()
