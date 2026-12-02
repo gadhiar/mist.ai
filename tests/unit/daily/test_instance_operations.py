@@ -1492,15 +1492,17 @@ def test_unregister_script_removes_the_task():
     removals = ps_statements(code, "Unregister-ScheduledTask")
     ours = [r for r in removals if f"-TaskName '{TASK_NAME}' -Confirm:$false" in r]
     assert len(ours) == 1
-    # The other removals are T14's gaming watch task (tests/unit/daily/test_gamewatch.py) and
-    # the extraction window task (tests/unit/daily/test_night_task.py).
+    # The other removals are T14's gaming watch task (tests/unit/daily/test_gamewatch.py), the
+    # extraction window task (tests/unit/daily/test_night_task.py) and the health watch task
+    # (tests/unit/daily/test_healthwatch.py).
     assert [r for r in removals if r not in ours] == [
         r
         for r in removals
         if "-TaskName 'MIST gaming watch' -Confirm:$false" in r
         or "-TaskName 'MIST extraction window' -Confirm:$false" in r
+        or "-TaskName 'MIST health watch' -Confirm:$false" in r
     ]
-    assert len(removals) == 3
+    assert len(removals) == 4
     assert "powershell -ExecutionPolicy Bypass -File" in ps_header(UNREGISTER)
 
 

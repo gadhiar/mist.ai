@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-    Removes the Windows tasks "MIST daily instance", "MIST gaming watch" and
-    "MIST extraction window", for a rollback.
+    Removes the Windows tasks "MIST daily instance", "MIST gaming watch",
+    "MIST extraction window" and "MIST health watch", for a rollback.
 
 .DESCRIPTION
     Run it as:
@@ -44,4 +44,13 @@ if ($null -eq $NightTask) {
 else {
     Unregister-ScheduledTask -TaskName 'MIST extraction window' -Confirm:$false
     Write-Output "Removed the task 'MIST extraction window'."
+}
+
+$HealthTask = Get-ScheduledTask -TaskName 'MIST health watch' -ErrorAction SilentlyContinue
+if ($null -eq $HealthTask) {
+    Write-Output "No task named 'MIST health watch' is registered."
+}
+else {
+    Unregister-ScheduledTask -TaskName 'MIST health watch' -Confirm:$false
+    Write-Output "Removed the task 'MIST health watch'."
 }

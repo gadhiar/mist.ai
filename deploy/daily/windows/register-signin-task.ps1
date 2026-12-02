@@ -6,7 +6,7 @@
 .DESCRIPTION
     Run it as:
 
-        powershell -ExecutionPolicy Bypass -File <script> -Python <python.exe> -Root <root> [-LockAtSignIn] [-GamingWatch] [-NightExtraction]
+        powershell -ExecutionPolicy Bypass -File <script> -Python <python.exe> -Root <root> [-LockAtSignIn] [-GamingWatch] [-NightExtraction] [-HealthWatch]
 
     The task runs `<Python> <Root>/bin/instance.py up --root <Root>` at the current user's
     sign-in. `up` waits up to 10 minutes for Docker to answer, so the task depends on Docker
@@ -30,9 +30,17 @@
     way. Running the script again without -NightExtraction leaves an existing
     extraction window task in place.
 
+    -HealthWatch also registers "MIST health watch", which runs
+    `<pythonw.exe> <Root>/bin/instance.py health-watch --root <Root>` at sign-in. The watch
+    probes the instance, restarts a failing service at most once per 10 minutes, raises a toast
+    when that does not help, and logs every event to <Root>/ops/health-watch/. It takes
+    pythonw.exe as -GamingWatch does, refuses in the same way, and uses the gaming watch's
+    trigger, principal and settings. Running the script again without -HealthWatch leaves an
+    existing health watch task in place.
+
     This script stores no credential and does not turn automatic sign-in on. The task runs
     only while the user is signed in, as that user, without elevation. Running the script again
-    replaces the task; unregister-signin-task.ps1 removes it and the other two tasks. deploy/daily/README.md, "Start
+    replaces the task; unregister-signin-task.ps1 removes it and the other three tasks. deploy/daily/README.md, "Start
     after power-on", describes both ways to start the instance.
 
 .PARAMETER Python
@@ -56,6 +64,10 @@
     Also register "MIST extraction window", which runs instance.py extraction apply under
     pythonw.exe every 5 minutes and at sign-in, so the night extraction window is kept with no
     command typed.
+
+.PARAMETER HealthWatch
+    Also register "MIST health watch", which runs instance.py health-watch under pythonw.exe at
+    sign-in, so a wedged or unhealthy service is restarted with no command typed.
 #>
 [CmdletBinding()]
 param(
@@ -69,7 +81,9 @@ param(
 
     [switch]$GamingWatch,
 
-    [switch]$NightExtraction
+    [switch]$NightExtraction,
+
+    [switch]$HealthWatch
 )
 
 Set-StrictMode -Version Latest
@@ -91,6 +105,11 @@ if ($GamingWatch) {
 if ($NightExtraction) {
     if (-not (Test-Path -LiteralPath $PythonwPath -PathType Leaf)) {
         throw "$PythonwPath does not exist; -NightExtraction runs extraction apply with the pythonw.exe beside $PythonPath"
+    }
+}
+if ($HealthWatch) {
+    if (-not (Test-Path -LiteralPath $PythonwPath -PathType Leaf)) {
+        throw "$PythonwPath does not exist; -HealthWatch runs the health watch with the pythonw.exe beside $PythonPath"
     }
 }
 
@@ -153,4 +172,20 @@ if ($NightExtraction) {
         -Force | Out-Null
 
     schtasks.exe /query /tn 'MIST extraction window'
+}
+
+# The gaming watch's trigger, principal and settings: the health watch also runs until
+# sign-out, and the operating system releases its lock when sign-out ends it.
+if ($HealthWatch) {
+    $HealthArgument = '"{0}/bin/instance.py" health-watch --root "{0}"' -f $RootPath
+    $HealthAction = New-ScheduledTaskAction -Execute $PythonwPath -Argument $HealthArgument -WorkingDirectory $RootPath
+    Register-ScheduledTask -TaskName 'MIST health watch' `
+        -Description 'Probes the daily MIST.AI instance and restarts a failing service: instance.py health-watch.' `
+        -Action $HealthAction `
+        -Trigger $Trigger `
+        -Principal $Principal `
+        -Settings (New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries) `
+        -Force | Out-Null
+
+    schtasks.exe /query /tn 'MIST health watch'
 }
