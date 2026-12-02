@@ -31,6 +31,7 @@ from backend.capabilities.music.capability import (
     VOLUME,
     VOLUME_STEP_PCT,
     MusicCapability,
+    match_speaker,
 )
 from backend.capabilities.music.players import PlayerState, Speaker
 from backend.capabilities.music.spotify_api import (
@@ -388,14 +389,53 @@ async def test_an_unknown_speaker_names_up_to_ten_known_ones() -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_unknown_speaker_the_provider_reports_is_the_same_answer() -> None:
-    players = FakePlayers(known=GATE_SPEAKERS, fail={"pause": MusicPlayerError("unknown_speaker")})
-    outcome = await invoke(make_capability(players), CONTROL, action="pause", target="desktop")
-    assert (outcome.status, outcome.reason, outcome.summary) == (
-        "invalid_args",
-        "unknown_speaker",
-        "There is no speaker called desktop; known ones are desktop, Living Room.",
+async def test_an_unknown_speaker_the_provider_reports_names_the_speakers_read_again() -> None:
+    # The list held desktop when the call resolved it; the provider no longer has it, so the
+    # answer names the list as it is now, not the list the call matched against.
+    players = FakePlayers(
+        known=GATE_SPEAKERS,
+        fresh=(GATE_SPEAKERS[0],),
+        fail={"pause": MusicPlayerError("unknown_speaker")},
     )
+    outcome = await invoke(make_capability(players), CONTROL, action="pause", target="desktop")
+    assert outcome == ToolOutcome(
+        status="invalid_args",
+        summary="There is no speaker called desktop; known ones are Living Room.",
+        reason="unknown_speaker",
+        data={"known_speakers": ["Living Room"]},
+    )
+    assert players.calls[-1] == ("refresh",)
+
+
+class _UnreadablePlayers(FakePlayers):
+    """Players whose list cannot be read again: every `refresh` fails."""
+
+    async def refresh(self) -> tuple[Speaker, ...]:
+        self.calls.append(("refresh",))
+        raise MusicPlayerError("unreachable")
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_speaker_names_the_cached_list_when_it_cannot_be_read_again() -> None:
+    players = _UnreadablePlayers(
+        known=GATE_SPEAKERS, fail={"pause": MusicPlayerError("unknown_speaker")}
+    )
+    outcome = await invoke(make_capability(players), CONTROL, action="pause", target="desktop")
+    assert outcome == ToolOutcome(
+        status="invalid_args",
+        summary="There is no speaker called desktop; known ones are desktop, Living Room.",
+        reason="unknown_speaker",
+        data={"known_speakers": ["desktop", "Living Room"]},
+    )
+    assert players.calls[-1] == ("refresh",)
+
+
+def test_match_speaker_matches_a_name_then_an_area() -> None:
+    # The harness resolves a case's speaker by this function, so a case and the capability
+    # agree on which speaker a target names.
+    assert match_speaker(GATE_SPEAKERS, " the  DESKTOP ") == GATE_SPEAKERS[1]
+    assert match_speaker(GATE_SPEAKERS, "the office") == GATE_SPEAKERS[1]
+    assert match_speaker(GATE_SPEAKERS, "garage") is None
 
 
 @pytest.mark.asyncio

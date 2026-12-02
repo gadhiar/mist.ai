@@ -88,10 +88,8 @@ from backend.capabilities.music.capability import (
     PLAY,
     VOLUME,
     MusicCapability,
+    match_speaker,  # the capability's own target match: a case's speaker resolves as a call's
 )
-
-# The capability's own target match, so a case's speaker resolves as a call's does.
-from backend.capabilities.music.capability import _match as match_speaker
 from backend.capabilities.music.players import PlayerState, Speaker
 from backend.capabilities.music.spotify_api import (
     SEARCH_KINDS,

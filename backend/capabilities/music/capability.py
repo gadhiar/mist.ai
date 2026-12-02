@@ -19,6 +19,7 @@ failure, then `degraded` until a call succeeds: the next call is let through to 
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -353,7 +354,7 @@ class MusicCapability(Capability):
             else:
                 raise ValueError(f"music has no tool {tool!r} taking {type(args).__name__}")
         except MusicPlayerError as exc:
-            return self._failed(exc, call)
+            return await self._failed(exc, call)
         self._failure = None
         return outcome
 
@@ -498,10 +499,10 @@ class MusicCapability(Capability):
 
     async def _resolve(self, target: str) -> Speaker | ToolOutcome:
         """Return the speaker a named target means, reading the list once more if needed."""
-        found = _match(self._players.speakers(), target)
+        found = match_speaker(self._players.speakers(), target)
         if found is not None:
             return found
-        found = _match(await self._players.refresh(), target)
+        found = match_speaker(await self._players.refresh(), target)
         if found is not None:
             return found
         return self._unknown(target)
@@ -545,7 +546,7 @@ class MusicCapability(Capability):
 
     # -- Failures --------------------------------------------------------------------------
 
-    def _failed(self, exc: MusicPlayerError, call: _Call) -> ToolOutcome:
+    async def _failed(self, exc: MusicPlayerError, call: _Call) -> ToolOutcome:
         reason = exc.reason
         if reason == "not_authorized":
             # The status names the command that authorizes Spotify, which the status surface
@@ -560,6 +561,11 @@ class MusicCapability(Capability):
         speaker = call.speaker
         if reason == UNKNOWN_SPEAKER:
             named = call.target or (speaker.name if speaker is not None else "that")
+            # The call matched the target against the list as it was; the provider no longer
+            # knows it, so the answer names the list read once more. When that read fails too,
+            # the list from the last read is the best known.
+            with contextlib.suppress(MusicPlayerError):
+                await self._players.refresh()
             return self._unknown(named)
         if reason == NO_ACTIVE_PLAYER:
             summary = (
@@ -663,8 +669,12 @@ def _in_area(speakers: Sequence[Speaker], text: str) -> Speaker | None:
     return next((s for s in speakers if s.area is not None and _key(s.area) in keys), None)
 
 
-def _match(speakers: Sequence[Speaker], text: str) -> Speaker | None:
-    """Match a target to a speaker by name, ignoring case and spacing, then by area."""
+def match_speaker(speakers: Sequence[Speaker], text: str) -> Speaker | None:
+    """Match a target to a speaker by name, ignoring case and spacing, then by area.
+
+    Public because the capability tool-call harness resolves a case's speaker by this same
+    rule, so a case and the capability agree on which speaker a target names.
+    """
     return _named(speakers, text) or _in_area(speakers, text)
 
 
