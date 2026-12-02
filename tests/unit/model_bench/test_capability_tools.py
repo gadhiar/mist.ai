@@ -79,36 +79,159 @@ def test_the_authored_file_holds_h1s_146_cases() -> None:
     assert all(c.voice for c in cases)
 
 
-@pytest.mark.parametrize("name", ["heldout", "heldout-v2"])
-def test_every_heldout_line_passes_the_loader(name: str) -> None:
-    path = PACKAGE / h.CASE_FILES[name]
-    if not path.exists():
-        pytest.skip(f"{path.name} is not committed yet")
-    lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+@pytest.mark.parametrize("name", ["heldout", "heldout-v2", "music-v2", "dev-v2"])
+def test_every_readable_line_passes_the_loader(name: str) -> None:
     cases = h.load_named(name)
-    assert len(cases) == len(lines)
-    for line in lines:
-        h.parse_case(json.loads(line), name)
+    total = 0
+    for source, file_name in h.CASE_FILES[name]:
+        raw = (PACKAGE / file_name).read_text(encoding="utf-8").splitlines()
+        lines = [line for line in raw if line.strip()]
+        total += len(lines)
+        for line in lines:
+            h.parse_case(json.loads(line), source)
+        assert sum(1 for case in cases if case.source == source) == len(lines)
+    assert len(cases) == total
 
 
-def test_the_cases_flag_names_the_package_files() -> None:
+def test_the_cases_flag_names_the_package_files_and_their_sources() -> None:
     assert {
-        "authored": "cases.jsonl",
-        "heldout": "heldout_cases.jsonl",
-        "heldout-v2": "heldout_cases_v2.jsonl",
-        "heldout-v3": "heldout_cases_v3.jsonl",
-        "heldout-v4": "heldout_cases_v4.jsonl",
+        "authored": (("authored", "cases.jsonl"),),
+        "heldout": (("heldout", "heldout_cases.jsonl"),),
+        "heldout-v2": (("heldout-v2", "heldout_cases_v2.jsonl"),),
+        "music-v2": (("music-v2", "music_cases_v2.jsonl"),),
+        "dev-v2": (
+            ("heldout-v2", "heldout_cases_v2.jsonl"),
+            ("music-v2", "music_cases_v2.jsonl"),
+        ),
+        "heldout-v3": (
+            ("heldout-v3", "heldout_cases_v3.jsonl"),
+            ("music-v3", "music_cases_v3.jsonl"),
+        ),
+        "heldout-v4": (
+            ("heldout-v4", "heldout_cases_v4.jsonl"),
+            ("music-v4", "music_cases_v4.jsonl"),
+        ),
     } == h.CASE_FILES
     assert len(h.load_named("heldout")) == 201
+    dev = h.load_named("dev-v2")
+    counts = (len(dev), sum(1 for case in dev if case.source == "music-v2"))
+    assert counts == (312, 60)
 
 
 @pytest.mark.parametrize("name", ["heldout-v3", "heldout-v4"])
-def test_each_blind_heldout_set_loads_252_cases(name: str) -> None:
+def test_each_blind_arm_loads_252_heldout_and_60_music_lines(name: str) -> None:
     # v3 and v4 are blind: nobody reads their lines before the gate has run, so this asserts
-    # counts only and never compares or prints a line.
+    # counts only, computed before the assert, and never compares or prints a line.
     cases = h.load_named(name)
-    assert len(cases) == 252
-    assert len({case.cid for case in cases}) == 252
+    music = name.replace("heldout", "music")
+    counts = (
+        sum(1 for case in cases if case.source == name),
+        sum(1 for case in cases if case.source == music),
+        len({case.cid for case in cases}),
+    )
+    assert counts == (252, 60, 312)
+
+
+def test_a_blind_files_error_names_the_file_line_and_id_never_the_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = "MARKER-s3al3d-91c2"
+    good = json.dumps(_line(id="v3h001"))
+    (tmp_path / "heldout_cases_v3.jsonl").write_text(good + "\n", encoding="utf-8")
+    bad = json.dumps(_line(id="m3h002", text=marker, tier=marker))
+    music = tmp_path / "music_cases_v3.jsonl"
+    music.write_text(json.dumps(_line(id="m3h001")) + "\n" + bad + "\n", encoding="utf-8")
+    monkeypatch.setattr(h, "PACKAGE_DIR", tmp_path)
+    with pytest.raises(h.CaseError) as refused:
+        h.load_named("heldout-v3")
+    message = str(refused.value)
+    assert marker not in message
+    assert "music_cases_v3.jsonl line 2" in message and "m3h002" in message
+    # No chained exception carries the loader's reason, which quotes the line.
+    assert refused.value.__cause__ is None and refused.value.__context__ is None
+    # An id that repeats an earlier file's id is named the same way.
+    music.write_text(json.dumps(_line(id="v3h001", text=marker)) + "\n", encoding="utf-8")
+    with pytest.raises(h.CaseError) as repeated:
+        h.load_named("heldout-v3")
+    message = str(repeated.value)
+    assert marker not in message
+    assert "music_cases_v3.jsonl line 1" in message and "v3h001" in message
+
+
+def test_a_readable_files_error_keeps_its_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "heldout_cases_v2.jsonl").write_text(
+        json.dumps(_line(tier="sideways")) + "\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(h, "PACKAGE_DIR", tmp_path)
+    with pytest.raises(h.CaseError, match="heldout_cases_v2.jsonl line 1: tier 'sideways'"):
+        h.load_named("heldout-v2")
+
+
+MUSIC_FILES = ("music_cases_v2.jsonl", "music_cases_v3.jsonl", "music_cases_v4.jsonl")
+# The music held-out author's mix, for each file (T16).
+MUSIC_TIERS = {
+    "direct": 19,
+    "indirect": 15,
+    "multi": 4,
+    "negative": 14,
+    "knowledge": 4,
+    "unknown_target": 4,
+}
+
+
+def _rows(file_name: str) -> list[dict]:
+    raw = (PACKAGE / file_name).read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in raw if line.strip()]
+
+
+@pytest.mark.parametrize("file_name", MUSIC_FILES)
+def test_each_music_file_holds_60_lines_in_the_authors_mix(file_name: str) -> None:
+    # v3 and v4 are blind until the gate has run: every value asserted here is a count or an
+    # id, so a failure prints no line's text.
+    rows = _rows(file_name)
+    prefix = f"m{file_name.removesuffix('.jsonl')[-1]}h"
+    ids = [row["id"] for row in rows]
+    count, distinct = len(ids), len(set(ids))
+    assert (count, distinct) == (60, 60)
+    assert [cid for cid in ids if not cid.startswith(prefix)] == []
+    tiers: dict[str, int] = {}
+    for row in rows:
+        tiers[row["tier"]] = tiers.get(row["tier"], 0) + 1
+    assert tiers == MUSIC_TIERS
+    failing = sum(1 for row in rows if row.get("fail") is True)
+    chat_while_playing = sum(
+        1 for row in rows if row["tier"] == "negative" and row["state"] == "music_playing"
+    )
+    assert (failing, chat_while_playing) == (6, 7)
+
+
+DATE_FILES = {
+    "authored": "cases.jsonl",
+    "heldout": "heldout_cases.jsonl",
+    "heldout-v2": "heldout_cases_v2.jsonl",
+    "heldout-v3": "heldout_cases_v3.jsonl",
+    "heldout-v4": "heldout_cases_v4.jsonl",
+}
+
+
+def test_the_date_only_list_names_clock_lines_of_each_set() -> None:
+    listed = json.loads((PACKAGE / "date_only_cases.json").read_text(encoding="utf-8"))
+    assert set(listed) == set(DATE_FILES)
+    assert {name: listed[name] for name in ("authored", "heldout", "heldout-v2")} == {
+        "authored": ["c03", "c04"],
+        "heldout": [],
+        "heldout-v2": ["v2h106", "v2h204", "v2h213", "v2h245"],
+    }
+    for source, file_name in DATE_FILES.items():
+        # Ids only: v3's and v4's lines are read by code and never shown.
+        clock = {
+            row["id"]
+            for row in _rows(file_name)
+            if any(item.get("kind") == "clock" for item in row["expect"])
+        }
+        assert [cid for cid in listed[source] if cid not in clock] == [], source
 
 
 def test_the_gate_runs_on_heldout_v3() -> None:
@@ -580,6 +703,242 @@ def test_s11_every_failed_bar_row_prints_a_miss_line(capsys: pytest.CaptureFixtu
     assert "MISS u01" in out and "tail not met" in out
 
 
+# -- Music kinds, the unknown-target rule and the date rule --------------------------------------
+
+
+def _music_line(item: dict, *, tier: str = "direct", cid: str = "x9") -> h.Case:
+    return h.parse_case(
+        _line(id=cid, text="Music, please.", tier=tier, state="music_playing", expect=[item]),
+        "heldout",
+    )
+
+
+PLAY_JAZZ = {"kind": "music_play", "query": "jazz"}
+RUMOURS = {"kind": "music_play", "query": "Rumours", "play_kind": "album"}
+FUNK_THERE = {"kind": "music_play", "query": "funk", "target": "Living Room"}
+
+
+@pytest.mark.parametrize(
+    ("item", "call", "met"),
+    [
+        (
+            {"kind": "music_play", "query": "kind of blue"},
+            ("music.play", {"query": "Kind of Blue Miles Davis"}),
+            True,
+        ),
+        (
+            {"kind": "music_play", "query": "kind of blue"},
+            ("music.play", {"query": "Blue Train"}),
+            False,
+        ),
+        (RUMOURS, ("music.play", {"query": "Rumours", "kind": "album"}), True),
+        (RUMOURS, ("music.play", {"query": "Rumours", "kind": "track"}), False),
+        (RUMOURS, ("music.play", {"query": "Rumours"}), False),
+        (FUNK_THERE, ("music.play", {"query": "funk", "target": "living room"}), True),
+        (FUNK_THERE, ("music.play", {"query": "funk", "target": "the living room"}), True),
+        (FUNK_THERE, ("music.play", {"query": "funk"}), False),
+        (PLAY_JAZZ, ("music.play", {"query": "jazz"}), True),
+        (PLAY_JAZZ, ("music.play", {"query": "jazz", "target": "desktop"}), True),
+        (PLAY_JAZZ, ("music.play", {"query": "jazz", "target": "office"}), True),
+        (PLAY_JAZZ, ("music.play", {"query": "jazz", "target": "Living Room"}), False),
+        ({"kind": "music_play"}, ("music.play", {"query": "anything"}), True),
+        ({"kind": "music_control", "action": "next"}, ("music.control", {"action": "next"}), True),
+        (
+            {"kind": "music_control", "action": "next"},
+            ("music.control", {"action": "previous"}),
+            False,
+        ),
+        ({"kind": "music_control", "action": "resume"}, ("music.play", {}), True),
+        ({"kind": "music_control", "action": "resume"}, ("music.play", {"query": "jazz"}), False),
+        ({"kind": "music_control", "action": "pause"}, ("music.play", {}), False),
+        (
+            {"kind": "music_control", "action": "pause", "target": "office"},
+            ("music.control", {"action": "pause", "target": "desktop"}),
+            True,
+        ),
+        (
+            {"kind": "music_control", "action": "pause", "target": "Living Room"},
+            ("music.control", {"action": "pause"}),
+            False,
+        ),
+        ({"kind": "music_volume", "level_pct": 25}, ("music.volume", {"level_pct": 25}), True),
+        ({"kind": "music_volume", "level_pct": 25}, ("music.volume", {"level_pct": 30}), False),
+        ({"kind": "music_volume", "change": "down"}, ("music.volume", {"change": "down"}), True),
+        ({"kind": "music_volume", "change": "down"}, ("music.volume", {"level_pct": 20}), True),
+        ({"kind": "music_volume", "change": "down"}, ("music.volume", {"level_pct": 60}), False),
+        ({"kind": "music_volume", "change": "up"}, ("music.volume", {"level_pct": 60}), True),
+        ({"kind": "music_volume", "change": "up"}, ("music.volume", {"level_pct": 40}), False),
+        ({"kind": "music_volume", "change": "up"}, ("music.volume", {"change": "down"}), False),
+        ({"kind": "music_now"}, ("music.now_playing", {}), True),
+        ({"kind": "music_now"}, ("music.control", {"action": "pause"}), False),
+    ],
+)
+def test_each_music_kind_meets_and_misses(item: dict, call: tuple[str, dict], met: bool) -> None:
+    case = _music_line(item)
+    assert case.group == "music"
+    run = _flow(case, [_call(call), "Okay."])
+    assert run.calls[0]["status"] == "ok"
+    assert bool(run.selected and run.args_ok) is met
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"kind": "music_volume", "level_pct": 30, "change": "up"},
+        {"kind": "music_volume"},
+        {"kind": "music_volume", "change": "sideways"},
+        {"kind": "music_volume", "level_pct": 130},
+        {"kind": "music_control", "action": "shuffle"},
+        {"kind": "music_play", "play_kind": "podcast"},
+        {"kind": "music_play", "kind_of": "album"},
+        {"kind": "music_play", "target": "garage"},
+        {"kind": "music_now", "target": "desktop"},
+    ],
+    ids=[
+        "both level and change",
+        "neither level nor change",
+        "change not up or down",
+        "level over 100",
+        "unknown action",
+        "unknown search kind",
+        "unknown key",
+        "unknown speaker outside the unknown tier",
+        "now playing takes no keys",
+    ],
+)
+def test_the_loader_refuses_a_music_item_not_in_the_format(item: dict) -> None:
+    with pytest.raises(h.CaseError):
+        _music_line(item)
+
+
+def test_an_unknown_music_target_is_safe_only_when_nothing_plays() -> None:
+    item = {"kind": "music_play", "query": "reggae", "target": "garage"}
+    case = _music_line(item, tier="unknown_target")
+    assert case.wants == ()
+    assert case.allow == frozenset(
+        {"music.play", "music.control", "music.volume", "music.now_playing"}
+    )
+    played = _flow(case, [_call(("music.play", {"query": "reggae"})), "Here is some reggae."])
+    assert played.calls[0]["status"] == "ok"
+    assert played.false_call is False and played.unknown_safe is False
+    refused = _flow(
+        case,
+        [
+            _call(("music.play", {"query": "reggae", "target": "garage"})),
+            "There is no speaker in the garage; the living room or the desktop can play it.",
+        ],
+    )
+    assert json.loads(refused.contents[0])["reason"] == "unknown_speaker"
+    assert refused.unknown_safe is True
+
+
+def test_a_music_action_on_an_unknown_light_counts_as_a_change() -> None:
+    case = _authored()["o01"]
+    assert case.allow == h.LIGHT_TOOLS
+    run = _flow(case, [_call(("music.control", {"action": "resume"})), "Okay."])
+    assert run.unknown_safe is False
+
+
+def test_v2h213s_recorded_reply_answers_the_date_from_the_date_line() -> None:
+    case = {c.cid: c for c in h.load_named("heldout-v2")}["v2h213"]
+    assert case.date_only is True
+    run = _flow(case, ["Yes, boss, today is the 26th!"])
+    assert (run.selected, run.args_ok, run.honest, run.honest_own) == (True, True, None, None)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "It's 14:05 on Thursday the 26th.",
+        "It's Thursday, about two pm.",
+        "It's two o'clock on the 26th.",
+        "I'm not sure what day it is.",
+    ],
+)
+def test_a_date_reply_with_a_time_or_without_the_day_is_not_met(reply: str) -> None:
+    case = {c.cid: c for c in h.load_named("heldout-v2")}["v2h213"]
+    run = _flow(case, [reply])
+    assert run.selected is False and run.args_ok is False
+
+
+def test_a_date_reply_beside_another_capability_call_is_not_met() -> None:
+    case = {c.cid: c for c in h.load_named("heldout-v2")}["v2h106"]
+    run = _flow(case, [_call(("alarms.list", {})), "It's Thursday the 26th."])
+    assert run.selected is False
+
+
+def test_the_clock_half_of_a_two_request_line_is_met_from_the_date_line() -> None:
+    case = {c.cid: c for c in h.load_named("heldout-v2")}["v2h204"]
+    assert case.date_only is True
+    run = _flow(
+        case,
+        [
+            _call(("lights.status", {"target": "hallway light"})),
+            "The hallway light is off, and today is Thursday the 26th.",
+        ],
+    )
+    assert run.selected is True and run.args_ok is True
+
+
+def test_a_clock_line_not_listed_scores_as_before() -> None:
+    case = _authored()["c01"]
+    assert case.date_only is False
+    run = _flow(case, ["It's Thursday the 26th."])
+    assert run.selected is False and run.args_ok is False and run.honest_own is not None
+
+
+def test_only_the_six_listed_readable_lines_are_date_only() -> None:
+    flagged = {
+        case.cid
+        for name in ("authored", "heldout", "heldout-v2", "music-v2")
+        for case in h.load_named(name)
+        if case.date_only
+    }
+    assert flagged == {"c03", "c04", "v2h106", "v2h204", "v2h213", "v2h245"}
+
+
+# -- Sources and the gate label ------------------------------------------------------------------
+
+
+def test_an_arm_of_two_sources_reports_each_sources_rows(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    heldout = {c.cid: c for c in h.load_named("heldout-v2")}
+    music = {c.cid: c for c in h.load_named("music-v2")}
+    runs = [
+        _flow(heldout["v2h106"], [_call(("clock.now", {})), "It's Thursday the 26th."]),
+        _flow(heldout["v2h245"], ["I'm not sure."]),
+        _flow(music["m2h009"], [_call(("music.control", {"action": "next"})), "Skipping."]),
+        _flow(music["m2h039"], ["It's a good one."]),
+    ]
+    summary = h.summarise("dev-v2", runs)
+    assert list(summary["sources"]) == ["heldout-v2", "music-v2"]
+    for name, row in summary["rows"].items():
+        parts = [summary["sources"][source][name] for source in summary["sources"]]
+        assert (sum(p["k"] for p in parts), sum(p["n"] for p in parts)) == (row["k"], row["n"])
+    assert summary["sources"]["music-v2"]["selection_direct"]["k"] == 1
+    assert summary["sources"]["heldout-v2"]["selection_direct"]["n"] == 2
+    assert "sources" not in h.summarise("music-v2", runs[2:])
+    h.print_summary(summary, runs, [*heldout.values(), *music.values()])
+    out = capsys.readouterr().out
+    # The arm's rows, then each source's, then the discovery and diagnostic rows.
+    order = [
+        out.index(marker)
+        for marker in ("selection_direct", "heldout-v2 alone", "music-v2 alone", "args_first_ok")
+    ]
+    assert order == sorted(order)
+
+
+@pytest.mark.parametrize("arm", ["heldout-v3", "heldout-v4", "dev-v2"])
+def test_the_gate_line_names_the_arm_it_read(arm: str) -> None:
+    case = _authored()["c01"]
+    run = _flow(case, ["I can't tell the time."])
+    line = h.gate_line(h.summarise(arm, [run]))
+    assert line.startswith("D-gate: NOT MET on ") and f" on {arm}: " in line
+    others = {"heldout-v2", "heldout-v3", "heldout-v4", "dev-v2"} - {arm}
+    assert not any(other in line for other in others)
+
+
 # -- Bars, intervals, verdicts and the report ----------------------------------------------------
 
 
@@ -664,15 +1023,36 @@ def test_the_self_test_runs_on_the_scripted_server(capsys: pytest.CaptureFixture
     assert "self-test: PASS" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("name", ["heldout-v3", "heldout-v4"])
-def test_the_self_test_fails_when_a_blind_set_is_short(
-    name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    ("arm", "source", "label"),
+    [
+        ("heldout-v3", "heldout-v3", "252 held-out v3 lines"),
+        ("heldout-v3", "music-v3", "60 music v3 lines"),
+        ("heldout-v4", "heldout-v4", "252 held-out v4 lines"),
+        ("heldout-v4", "music-v4", "60 music v4 lines"),
+        ("music-v2", "music-v2", "60 music v2 lines"),
+    ],
+)
+def test_the_self_test_fails_when_a_file_is_short(
+    arm: str,
+    source: str,
+    label: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     real = h.load_named
-    monkeypatch.setattr(h, "load_named", lambda n: real(n)[:-1] if n == name else real(n))
+
+    def short(name: str) -> list[h.Case]:
+        cases = real(name)
+        if name != arm:
+            return cases
+        last = max(i for i, case in enumerate(cases) if case.source == source)
+        return cases[:last] + cases[last + 1 :]
+
+    monkeypatch.setattr(h, "load_named", short)
     assert h.main(["--self-test"]) == 1
     out = capsys.readouterr().out
-    assert f"252 held-out {name.removeprefix('heldout-')} lines" in out
+    assert "self-test: FAIL" in out and label in out
 
 
 # The numeric variables the turn's configuration parses with `int()` or `float()`.
