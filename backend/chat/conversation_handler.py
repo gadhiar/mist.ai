@@ -804,8 +804,8 @@ _INTERRUPTION_NOTES: dict[str, str] = {
 # keeps one cached prefix for both kinds of turn. It offers no screen: a voice
 # turn may have none to point at.
 SPOKEN_REGISTER_TEXT = (
-    "This reply is spoken aloud. Answer first, in one or two short sentences, three at most "
-    "unless asked for more, and stop once it's answered. No lists, markdown or symbols."
+    "This reply is spoken aloud. Keep it to one or two short sentences, three at most unless "
+    "asked for more. No lists, markdown or symbols."
 )
 
 # `register` goes last, next to the user's words it shapes the answer to.
