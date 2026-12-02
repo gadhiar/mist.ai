@@ -188,20 +188,27 @@ def parse_phrasing(obj: object) -> Phrasing:
     return Phrasing(pid, text, obj["voice"], obj["tier"], obj["state"], history, calls)
 
 
-def load_phrasings(path: Path) -> list[Phrasing]:
-    """Every phrasing in `path`; a malformed line or a repeated id refuses the file."""
+def load_phrasings(*paths: Path) -> list[Phrasing]:
+    """Every phrasing in `paths`, in order; a malformed line or a repeated id refuses them.
+
+    An id names its examples (`<id>/<pass>`), so it must not repeat across the files either.
+    The error names the file, not the id, so a refusal prints nothing read from the data.
+    """
     phrasings: list[Phrasing] = []
-    with path.open(encoding="utf-8") as handle:
-        for number, line in enumerate(handle, 1):
-            if not line.strip():
-                continue
-            try:
-                phrasings.append(parse_phrasing(json.loads(line)))
-            except ValueError as exc:
-                raise PhrasingError(f"{path.name} line {number}: {exc}") from exc
-    ids = [phrasing.pid for phrasing in phrasings]
-    if len(set(ids)) != len(ids):
-        raise PhrasingError(f"{path.name}: an id repeats")
+    seen: set[str] = set()
+    for path in paths:
+        with path.open(encoding="utf-8") as handle:
+            for number, line in enumerate(handle, 1):
+                if not line.strip():
+                    continue
+                try:
+                    phrasing = parse_phrasing(json.loads(line))
+                except ValueError as exc:
+                    raise PhrasingError(f"{path.name} line {number}: {exc}") from exc
+                if phrasing.pid in seen:
+                    raise PhrasingError(f"{path.name}: an id repeats")
+                seen.add(phrasing.pid)
+                phrasings.append(phrasing)
     return phrasings
 
 
@@ -526,13 +533,19 @@ def main(
         prog="python -m scripts.model_bench.capability_tools.finetune_data",
         description="Render the training phrasings as examples through the production turn.",
     )
-    parser.add_argument("--phrasings", type=Path, default=PHRASINGS)
+    parser.add_argument(
+        "--phrasings",
+        type=Path,
+        nargs="+",
+        default=[PHRASINGS],
+        help="one or more phrasings files; an id may not repeat across them",
+    )
     parser.add_argument("--base-url", required=True, help="the served base model's llama-server")
     parser.add_argument("--out", type=Path, required=True, help="the examples' JSON-lines file")
     args = parser.parse_args(argv)
     try:
         base_url = server_target(args.base_url)
-        phrasings = load_phrasings(args.phrasings)
+        phrasings = load_phrasings(*args.phrasings)
     except (HarnessError, PhrasingError) as exc:
         parser.error(str(exc))
     model = conversation_model(base_url)

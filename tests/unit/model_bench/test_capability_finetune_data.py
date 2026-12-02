@@ -10,11 +10,13 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from backend.capabilities.music.capability import CONTROL, NOW_PLAYING, PLAY, VOLUME
 from backend.llm.models import LLMRequest
 from scripts.model_bench.capability_tools import finetune_data as fd
 from scripts.model_bench.capability_tools import harness as h
@@ -39,7 +41,26 @@ CASE_FILES = (
     "heldout_cases_v2.jsonl",
     "heldout_cases_v3.jsonl",
     "heldout_cases_v4.jsonl",
+    "music_cases_v2.jsonl",
+    "music_cases_v3.jsonl",
+    "music_cases_v4.jsonl",
 )
+MUSIC_PHRASINGS = h.PACKAGE_DIR / "music_train_phrasings.jsonl"
+TRAINING_FILES = (fd.PHRASINGS, MUSIC_PHRASINGS)
+MUSIC_TOOLS = frozenset({PLAY, CONTROL, VOLUME, NOW_PLAYING})
+MUSIC_TIERS = {
+    "side talk while music plays": 35,
+    "direct": 35,
+    "indirect": 30,
+    "music chat with nothing playing": 15,
+    "unknown_target": 10,
+    "multi": 10,
+    "knowledge": 5,
+}
+"""The plan's per-tier table for the music training phrasings (Music training phrasings)."""
+MUSIC_DROPPED = 4
+"""Lines dropped as equal to a case line, by a script that printed counts only; which tiers
+they came from is not recorded, so the table holds within this count."""
 POWER_OFF = {"pass": 0, "name": "lights.power", "arguments": {"target": "anglepoise", "on": False}}
 
 
@@ -326,6 +347,55 @@ def test_the_cli_exits_1_when_a_wanted_call_misses_its_status(
     assert out.read_text(encoding="utf-8") == ""
 
 
+def test_the_cli_writes_the_examples_of_every_phrasings_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lights = _write(tmp_path / "lights.jsonl", [_line()])
+    chat = _write(tmp_path / "chat.jsonl", [_line(id="n1", text="Hi.", tier="negative", calls=[])])
+    out = tmp_path / "examples.jsonl"
+    code = fd.main(
+        ["--phrasings", str(lights), str(chat), "--base-url", BASE_URL, "--out", str(out)],
+        stateless=lambda: pt.ScriptedServer(["Hello."]),
+        count=_count,
+    )
+    assert code == 0
+    assert [example.id for example in load_examples(out)] == ["x1/0", "n1/0"]
+    assert capsys.readouterr().out.splitlines() == [
+        "direct: 1 read, 1 examples, 0 dropped",
+        "negative: 1 read, 1 examples, 0 dropped",
+    ]
+
+
+def test_an_id_repeated_across_phrasings_files_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first = _write(tmp_path / "a.jsonl", [_line()])
+    second = _write(tmp_path / "b.jsonl", [_line(text="Switch the anglepoise off.")])
+    with pytest.raises(fd.PhrasingError, match="b.jsonl"):
+        fd.load_phrasings(first, second)
+    out = tmp_path / "examples.jsonl"
+    argv = ["--phrasings", str(first), str(second), "--base-url", BASE_URL, "--out", str(out)]
+    with pytest.raises(SystemExit) as refused:
+        fd.main(argv)
+    assert refused.value.code == 2 and not out.exists()
+    assert "an id repeats" in capsys.readouterr().err
+
+
+def test_the_phrasings_default_is_the_lights_and_clock_file(tmp_path: Path) -> None:
+    seen: list[tuple[Path, ...]] = []
+
+    def load(*paths: Path) -> list[fd.Phrasing]:
+        seen.append(paths)
+        return []
+
+    out = tmp_path / "examples.jsonl"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fd, "load_phrasings", load)
+        patch.setattr(fd, "conversation_model", lambda base_url: "m")
+        code = fd.main(["--base-url", BASE_URL, "--out", str(out)], count=_count)
+    assert code == 0 and seen == [(fd.PHRASINGS,)]
+
+
 def test_the_prompt_count_resends_the_body_with_max_tokens_one() -> None:
     sent: list[dict] = []
 
@@ -406,6 +476,62 @@ def test_the_training_phrasings_load_and_call_production_tools() -> None:
     assert names <= h.PRODUCTION_TOOLS
 
 
+def test_both_training_files_load_together() -> None:
+    """H7 step 2 passes both files, so their ids must not repeat across them."""
+    assert len(fd.load_phrasings(*TRAINING_FILES)) == 596 + 136
+
+
+def _music_tier(phrasing: fd.Phrasing) -> str:
+    """The plan's tier label: a negative line is side talk over music or chat about it."""
+    if phrasing.tier != "negative":
+        return phrasing.tier
+    if phrasing.state == "music_playing":
+        return "side talk while music plays"
+    return "music chat with nothing playing"
+
+
+def _tiers_off_the_table(phrasings: list[fd.Phrasing]) -> int:
+    """How many tiers fall outside the plan's table less the dropped lines.
+
+    A count, from a frame of its own, so a failure does not show which tiers lost lines: that
+    would point at the sealed cases the dropped lines equalled.
+    """
+    tiers = Counter(_music_tier(phrasing) for phrasing in phrasings)
+    unplanned = len(set(tiers) - set(MUSIC_TIERS))
+    short = (planned - tiers[tier] for tier, planned in MUSIC_TIERS.items())
+    return unplanned + sum(not 0 <= missing <= MUSIC_DROPPED for missing in short)
+
+
+def test_the_music_training_phrasings_fill_the_plans_tiers() -> None:
+    phrasings = fd.load_phrasings(MUSIC_PHRASINGS)
+    assert len(phrasings) == sum(MUSIC_TIERS.values()) - MUSIC_DROPPED == 136
+    assert _tiers_off_the_table(phrasings) == 0
+    names = {call.name for phrasing in phrasings for call in phrasing.calls}
+    assert names <= h.PRODUCTION_TOOLS and names >= MUSIC_TOOLS
+    assert {phrasing.voice for phrasing in phrasings} == {True, False}
+
+
+def test_every_music_training_call_line_plays_ok_over_the_training_world() -> None:
+    """Ids and statuses only: a failure line names the phrasing's id and the call, not its text."""
+
+    async def render_all() -> tuple[int, int, list[str]]:
+        lines = examples = 0
+        failures: list[str] = []
+        for phrasing in fd.load_phrasings(MUSIC_PHRASINGS):
+            if not phrasing.calls:
+                continue
+            result = await fd.render_calls(phrasing, base_url=BASE_URL, model="m", count=_count)
+            lines += 1
+            examples += len(result.examples)
+            failures += result.failures
+        return lines, examples, failures
+
+    lines, examples, failures = asyncio.run(render_all())
+    print(f"music call lines: {lines} lines, {examples} examples, {len(failures)} failures")
+    assert not failures, "\n".join(failures)
+    assert lines > 0 and examples >= lines
+
+
 def _normalise(text: str) -> str:
     folded = text.casefold().replace("'", "").replace("’", "")
     return " ".join(re.findall(r"[a-z0-9]+", folded))
@@ -415,17 +541,50 @@ def _holds(text: str, name: str) -> bool:
     return f" {_normalise(name)} " in f" {_normalise(text)} "
 
 
-def _overlap_counts() -> tuple[int, int, int]:
-    """The three overlap counts, computed in a frame of their own.
+def _text_speakers(names: h.WorldNames) -> list[str]:
+    """`names`' speakers a case text can name: one equal to an area or an endpoint is skipped,
+    since both worlds share `AREAS` and `ENDPOINTS` and the word is no one world's name.
+    """
+    shared = {word.casefold() for word in (*h.AREAS, *h.ENDPOINTS)}
+    return [name for name, _ in names.speakers if name.casefold() not in shared]
+
+
+def _gate_speaker_targets(train: list[dict]) -> int:
+    """Training music calls whose `target` is a `GATE_NAMES` speaker, by call target, not text.
+
+    A target that is also an area of the training world resolves by area there, so it is not
+    the gate's speaker.
+    """
+    gate = {name.casefold() for name, _ in h.GATE_NAMES.speakers}
+    train_areas = {area.casefold() for _, area in fd.TRAIN_NAMES.speakers}
+    hits = 0
+    for line in train:
+        for call in line["calls"]:
+            target = call["arguments"].get("target")
+            if call["name"] not in MUSIC_TOOLS or not isinstance(target, str):
+                continue
+            folded = target.casefold()
+            hits += int(folded in gate and folded not in train_areas)
+    return hits
+
+
+def _overlap_counts() -> tuple[int, int, int, int]:
+    """The four overlap counts, computed in a frame of their own.
 
     pytest shows a failing test's local variables, so the test's own frame holds these ints
-    and nothing read from a case file.
+    and nothing read from a case file or a training file.
     """
-    train = [json.loads(line) for line in fd.PHRASINGS.read_text(encoding="utf-8").splitlines()]
+    train = [
+        json.loads(line)
+        for path in TRAINING_FILES
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
     train_texts = {_normalise(line["text"]) for line in train}
     names = fd.TRAIN_NAMES
     train_words = [name for name, _ in names.lights]
     train_words += [names.work_label, names.saved_label, names.timer_label]
+    train_words += _text_speakers(names)
     equal = 0
     named = 0
     for file_name in CASE_FILES:
@@ -448,19 +607,43 @@ def _overlap_counts() -> tuple[int, int, int]:
     for line in train:
         whole = json.dumps(line, ensure_ascii=False)
         gate_named += int(any(_holds(whole, name) for name in gate_lights))
-    return equal, named, gate_named
+    return equal, named, gate_named, _gate_speaker_targets(train)
+
+
+def test_the_overlap_check_covers_every_case_file_and_both_training_files() -> None:
+    case_files = {name for pairs in h.CASE_FILES.values() for _, name in pairs}
+    assert set(CASE_FILES) == case_files
+    assert all((h.PACKAGE_DIR / name).is_file() for name in CASE_FILES)
+    assert all(path.is_file() for path in TRAINING_FILES)
+
+
+def test_text_matching_skips_a_speaker_named_as_an_area_or_an_endpoint() -> None:
+    assert _text_speakers(fd.TRAIN_NAMES) == ["Parlour", "galley radio", "studio laptop"]
+    assert _text_speakers(h.GATE_NAMES) == []
+
+
+def test_the_gate_speaker_check_reads_music_call_targets() -> None:
+    def line(name: str, target: str) -> dict:
+        return {"text": "", "calls": [{"pass": 0, "name": name, "arguments": {"target": target}}]}
+
+    assert _gate_speaker_targets([line(PLAY, "Desktop"), line(VOLUME, "desktop")]) == 2
+    assert _gate_speaker_targets([line(CONTROL, "living room")]) == 0  # a training area
+    assert _gate_speaker_targets([line("lights.power", "desktop")]) == 0
+    assert _gate_speaker_targets([line(PLAY, "Parlour")]) == 0
 
 
 def test_no_training_phrasing_overlaps_a_case_file() -> None:
     """Counts only: a case file's lines never reach an assertion message or the output."""
-    equal, named, gate_named = _overlap_counts()
+    equal, named, gate_named, gate_speakers = _overlap_counts()
     print(
         f"overlap: {equal} equal texts, {named} case lines name a training name,"
-        f" {gate_named} training lines name a gate light"
+        f" {gate_named} training lines name a gate light,"
+        f" {gate_speakers} training music calls target a gate speaker"
     )
     assert equal == 0, f"{equal} training phrasings equal a case line"
     assert named == 0, f"{named} case lines name a TRAIN_NAMES name"
     assert gate_named == 0, f"{gate_named} training phrasings name a GATE_NAMES light"
+    assert gate_speakers == 0, f"{gate_speakers} training music calls target a GATE_NAMES speaker"
 
 
 def test_a_light_named_beside_a_room_is_in_that_room() -> None:
