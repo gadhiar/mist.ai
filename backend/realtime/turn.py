@@ -60,6 +60,8 @@ handling of arbitration verdicts and the follow-up window, then `outranks` and `
 one cross-session arbiter every voice session's controller shares. T52 adds D8: while an alarm
 rings, an alarm stop word early in an utterance cuts her with no arm delay, and the utterance's
 end opens a normal turn with its whole final transcript, so the model stops the ringing item.
+The scorecard's T3 records each name hit's decision, each barge-in verdict on a turn in flight
+and each utterance drop through the telemetry sink; the records change nothing that is sent.
 """
 
 from __future__ import annotations
@@ -69,6 +71,7 @@ import contextlib
 import dataclasses
 import logging
 import re
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal, Protocol, TypeVar
@@ -85,14 +88,21 @@ from backend.chat.stream_events import (
     WSEvent,
 )
 from backend.chat.turn_scope import CommitResult, TurnDelivery, TurnRequest, TurnScope
-from backend.telemetry.records import TurnOutcome
+from backend.errors import MistError
+from backend.telemetry.records import (
+    BargeInRecord,
+    TelemetryRecord,
+    TurnOutcome,
+    UtteranceDropRecord,
+    WakeRecord,
+)
 from backend.telemetry.sink import (
     NullReplyAudioSink,
     NullTelemetrySink,
     ReplyAudioSink,
     TelemetrySink,
 )
-from backend.telemetry.turn_capture import CaptureSource, TurnCapture
+from backend.telemetry.turn_capture import CaptureSource, TurnCapture, iso_utc, utc_now
 
 from .addressee import AddresseeGate
 from .bargein import BargeInPolicy, BargeInVerdict
@@ -695,6 +705,10 @@ class _Utterance:
     follow-up window (`followup`), its first transcript's. Until then its latest partial is kept
     in `latest`, and its `EndpointCandidate` and `UtteranceEnded` in `held_ends`, the latest of
     each in arrival order (v5 :1176). `wake_timings` are the name's, for the turn it opens.
+
+    `wake` is the accepted name whose `WakeRecord` waits until the utterance opens a turn or
+    closes without one. `barge_verdicts` are the reasons of the ignored keyword verdicts already
+    recorded for it, since the policy repeats a verdict at each partial.
     """
 
     utterance_id: str
@@ -711,6 +725,8 @@ class _Utterance:
     latest: TranscriptPartial | None = None
     held_ends: list[EndpointCandidate | UtteranceEnded] = field(default_factory=list)
     wake_timings: dict[str, int] = field(default_factory=dict)
+    wake: _Wake | None = None
+    barge_verdicts: set[str] = field(default_factory=set)
 
 
 @dataclass(slots=True, eq=False)
@@ -725,6 +741,10 @@ class _Wake:
     `cutoff` is the spotter cutoff the hit passed, at which the verifier's threshold is read:
     `kws_threshold` for a server hit, the `wake` message's score for an endpoint's. `verified`
     records that the verifier's `WakeVerified` came, with its `verify_score`.
+
+    For its `WakeRecord`: `at` is the wall time of the hit, `keyword` the name the spotter
+    heard, `during_own_speech` whether her playback was live then, and `screen_ms` the
+    `wake_screen_ms` an acceptance measured. `recorded` makes the record once per hit.
     """
 
     source: Spotter
@@ -742,6 +762,11 @@ class _Wake:
     hit_pos: int = 0
     verified: bool = False
     verify_score: float | None = None
+    at: str = ""
+    keyword: str | None = None
+    during_own_speech: bool = False
+    screen_ms: int | None = None
+    recorded: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -940,6 +965,11 @@ def _words(text: str) -> tuple[str, ...]:
     return tuple(match.group().lower() for match in _WORD.finditer(text))
 
 
+def _wall_now() -> str:
+    """The wall clock as the telemetry tables store it; the session clock is monotonic only."""
+    return iso_utc(utc_now())
+
+
 def _after_keyword(text: str, keyword: str) -> str:
     """The text after the first occurrence of `keyword` in a final transcript, as a request.
 
@@ -1112,13 +1142,16 @@ class TurnController:
         thresholds: The wake verifier's threshold at a spotter cutoff, the one `gate` reads;
             None with no verifier, when every wake is rejected `not_addressed` before any duck
             (T74). The controller reads it for that and for its verdict log line.
-        telemetry: Where each resolved turn's `TurnRecord` goes; `NullTelemetrySink` when None.
+        telemetry: Where each resolved turn's `TurnRecord` goes, and each wake decision's
+            `WakeRecord`, barge-in's `BargeInRecord` and utterance drop's
+            `UtteranceDropRecord` (T3); `NullTelemetrySink` when None.
         reply_audio: Keeps a turn's played reply audio; PCM is buffered only while it is
             attached. `NullReplyAudioSink` when None.
-        gpu_state: Gaming mode's state, recorded with each turn when it opens; `normal` when
-            None.
-        capture_source: The endpoint and origin each `TurnRecord` names; a desktop endpoint
-            of real origin for `session_id` when None.
+        gpu_state: Gaming mode's state, recorded with each turn when it opens and with each
+            utterance drop when it is handled; `normal` when None.
+        capture_source: The endpoint and origin each `TurnRecord`, `WakeRecord` and
+            `UtteranceDropRecord` names; a desktop endpoint of real origin for `session_id`
+            when None.
 
     Raises:
         ValueError: `synthesizer` is given without `tts_lane`, or the reverse.
@@ -1340,7 +1373,8 @@ class TurnController:
         except asyncio.CancelledError:
             self._closed = True
             self._close_window()
-            self._drop_candidates(None)
+            self._drop_candidates(None, "disconnect")
+            self._settle_open_wakes()
             turn = self._turn
             if turn is not None and not turn.ending:
                 await self._cut(turn, reason="disconnect", notify=False)
@@ -1580,6 +1614,8 @@ class TurnController:
             verdict = self._policy.evaluate(update, self._clock.now_ms(), self._phase)
             if verdict is not None and verdict.action == "interrupt":
                 await self._barge_in(verdict, event.utterance_id, event.heard_at_ms)
+            elif verdict is not None:
+                self._record_ignored(utterance, verdict, source="server")
         elif self._phase == "idle" and utterance.published and utterance.keyword is None:
             verdict = self._policy.evaluate(update, self._clock.now_ms(), self._phase)
             self._send_idle_ignored(utterance, verdict)
@@ -1682,6 +1718,8 @@ class TurnController:
             if verdict is not None and verdict.action == "interrupt":
                 await self._barge_in(verdict, event.utterance_id, event.heard_at_ms)
                 text = verdict.remainder
+            elif verdict is not None:
+                self._record_ignored(utterance, verdict, source="server")
         elif self._phase == "idle" and utterance.published and self._policy is not None:
             verdict = self._policy.on_utterance_end(_final_update(event), self._phase)
             self._send_idle_ignored(utterance, verdict)
@@ -1695,6 +1733,7 @@ class TurnController:
             self._send_control(
                 VoiceDecisionDropped(turn_id=None, reason="keyword", detail=_ended_detail(event))
             )
+            self._settle_wake(utterance, None)
             self._commit_kept_for(event.utterance_id)
             return
         if self._turn is not None:
@@ -1727,6 +1766,7 @@ class TurnController:
                         turn_id=None, reason="keyword", detail=_ended_detail(event)
                     )
                 )
+                self._settle_wake(self._utterances.get(event.utterance_id), None)
                 self._commit_kept_for(event.utterance_id)
                 return
         if event.text != turn.text:
@@ -1753,6 +1793,7 @@ class TurnController:
         )
         turn.scope.dispatch_gate.set()
         self._send_end_of_utterance(turn.turn_id, event)
+        self._settle_wake(self._utterances.get(event.utterance_id), turn.turn_id)
         turn.marks["eot_decided"] = event.heard_at_ms
         turn.base_ms = event.heard_at_ms - event.silence_ms
         turn.held = False
@@ -1790,6 +1831,7 @@ class TurnController:
         if utterance is None:
             return
         utterance.closed = True
+        self._record_drop(event)
         if utterance.published:
             self._send_control(
                 VoiceDecisionDropped(
@@ -1804,12 +1846,14 @@ class TurnController:
                     ),
                 )
             )
+            self._settle_wake(utterance, None)
         elif utterance.candidate:
             # Nothing named it, so no message names its close; a name's duck is undone (v8).
             utterance.candidate = False
             utterance.held_ends.clear()
             wake = self._candidate_of(event.utterance_id)
             if wake is not None:
+                self._record_wake(wake, "utterance_dropped")
                 self._abandon(wake, restore=True)
         held = self._held_turn(event.utterance_id)
         if held is not None:
@@ -1844,11 +1888,6 @@ class TurnController:
         if event.spotter == "endpoint":
             await self._on_endpoint_name(event)
             return
-        if self._phase == "held" or self._candidate is not None:
-            return
-        named = self._utterances.get(event.utterance_id) if event.utterance_id else None
-        if named is not None and named.published:
-            return
         arrival = round(event.arrival)
         wake = _Wake(
             source="server",
@@ -1859,7 +1898,18 @@ class TurnController:
             cutoff=self._wake.kws_threshold,
             reference_score=event.reference_score,
             hit_pos=event.hit.end_pos,
+            at=_wall_now(),
+            keyword=event.hit.keyword,
+            during_own_speech=self._playback_live(),
         )
+        named = self._utterances.get(event.utterance_id) if event.utterance_id else None
+        if (
+            self._phase == "held"
+            or self._candidate is not None
+            or (named is not None and named.published)
+        ):
+            self._record_wake(wake, "ignored")
+            return
         if not self._screen_self_speech(wake) or not self._can_verify(wake):
             return
         self._candidate = wake
@@ -1979,6 +2029,7 @@ class TurnController:
                 utterance = _Utterance(opened.utterance_id, opened.first_pos)
                 self._utterances[opened.utterance_id] = utterance
         if utterance.published or utterance.closed:
+            self._record_wake(wake, "ignored")
             self._abandon(wake, restore=True)
             return False
         utterance.candidate = True
@@ -2106,6 +2157,8 @@ class TurnController:
             "wake_accept_ms": max(now - wake.arrival_ms, 0),
             "wake_screen_ms": max(now - wake.name_end_ms, 0),
         }
+        wake.screen_ms = utterance.wake_timings["wake_screen_ms"]
+        utterance.wake = wake  # recorded when the utterance opens its turn or closes without one
         turn = self._turn
         if turn is not None and not turn.ending:
             if turn.held:
@@ -2123,6 +2176,7 @@ class TurnController:
                     )
                 )
                 await self._cut(turn, reason="barge_in")
+                self._record_barge(turn, source=wake.source, verdict="wake")
         self._publish_candidate(utterance, wake=True)
         await self._replay(utterance)
 
@@ -2282,6 +2336,7 @@ class TurnController:
         backlog's `NameHeard`, when it comes, finds no wake waiting and is counted stale.
         """
         assert winner_score is not None  # noqa: S101 - the arbiter sends a loss with its score
+        self._record_wake(wake, "wake_lost")
         self._abandon(wake, drop_reason="wake_lost", restore=False)
         utterance_id = wake.utterance_id
         if utterance_id is None:
@@ -2310,7 +2365,7 @@ class TurnController:
             utterance.candidate = False
             utterance.held_ends.clear()
             if drop_reason is not None and self._ingress is not None:
-                self._ingress.drop(utterance.utterance_id, drop_reason)
+                self._record_drop(self._ingress.drop(utterance.utterance_id, drop_reason))
         if restore:
             self._restore(wake)
 
@@ -2327,6 +2382,8 @@ class TurnController:
         wake.ducked = None
 
     def _send_wake_rejected(self, wake: _Wake, reason: WakeRejectReason) -> None:
+        """Send the rejection, and record the hit with the rejection's reason as its outcome."""
+        self._record_wake(wake, reason)
         self._send_control(
             VoiceDecisionWakeRejected(
                 turn_id=wake.turn_id,
@@ -2349,15 +2406,19 @@ class TurnController:
         )
 
     def _drop_candidates(
-        self, drop_reason: Literal["text_input", "wake_lost", "not_addressed"] | None
+        self,
+        drop_reason: Literal["text_input", "wake_lost", "not_addressed"] | None,
+        outcome: Literal["text_input", "voice_stop", "disconnect"],
     ) -> _Wake | None:
         """Drop every unpublished candidate silently, settling a name's claim; returns the name's.
 
         `text` and `voice_stop` drop a candidate with no `wake_rejected` (v5 :1189-1190), and a
-        disconnect drops it with nothing at all.
+        disconnect drops it with nothing at all. The name is recorded with `outcome`, what
+        closed it.
         """
         wake = self._candidate
         if wake is not None:
+            self._record_wake(wake, outcome)
             self._abandon(wake, drop_reason=drop_reason, restore=False)
         for utterance in self._utterances.values():
             if utterance.candidate and not utterance.closed:
@@ -2365,7 +2426,7 @@ class TurnController:
                 utterance.candidate = False
                 utterance.held_ends.clear()
                 if drop_reason is not None and self._ingress is not None:
-                    self._ingress.drop(utterance.utterance_id, drop_reason)
+                    self._record_drop(self._ingress.drop(utterance.utterance_id, drop_reason))
         return wake
 
     async def _judge_followup(self, utterance: _Utterance) -> None:
@@ -2382,7 +2443,7 @@ class TurnController:
             utterance.closed = True
             utterance.held_ends.clear()
             if self._ingress is not None:
-                self._ingress.drop(utterance.utterance_id, "not_addressed")
+                self._record_drop(self._ingress.drop(utterance.utterance_id, "not_addressed"))
             return
         self._publish_candidate(utterance, wake=False)
         await self._replay(utterance)
@@ -2392,6 +2453,129 @@ class TurnController:
         utterance = self._utterances.get(utterance_id)
         if utterance is not None and self._turn is not None and utterance.wake_timings:
             self._turn.wake_timings = dict(utterance.wake_timings)
+
+    # -- Wake, barge-in and drop records (T3) -------------------------------------------------
+
+    def _submit(self, record: TelemetryRecord) -> None:
+        """Hand a record to the sink; a `MistError` is logged and the turn goes on, as T2's."""
+        try:
+            self._telemetry.submit(record)
+        except MistError as error:
+            logger.warning(
+                "session %s: telemetry record %s dropped: %s",
+                self._session_id,
+                type(record).__name__,
+                type(error).__name__,
+            )
+
+    def _playback_live(self) -> bool:
+        """Her playback is live: a turn in `speaking` that is not ending, as `_duck` reads it."""
+        turn = self._turn
+        return self._phase == "speaking" and turn is not None and not turn.ending
+
+    def _record_wake(self, wake: _Wake, outcome: str, *, turn_id: str | None = None) -> None:
+        """Record the hit's one decision; a later call for the same hit does nothing.
+
+        Only an accepted name has a screen time, `accepted` with the turn it opened or
+        `no_request` when its utterance opened none.
+        """
+        if wake.recorded:
+            return
+        wake.recorded = True
+        source = self._capture_source
+        self._submit(
+            WakeRecord(
+                wake_id=uuid.uuid4().hex,
+                at=wake.at or _wall_now(),
+                session_id=source.session_id,
+                endpoint=source.endpoint,
+                spotter=wake.source,
+                keyword=wake.keyword,
+                score=wake.score,
+                reference_score=wake.reference_score,
+                verifier_score=wake.verify_score,
+                outcome=outcome,
+                during_own_speech=wake.during_own_speech,
+                wake_screen_ms=wake.screen_ms if outcome in ("accepted", "no_request") else None,
+                turn_id=turn_id,
+            )
+        )
+
+    def _settle_wake(self, utterance: _Utterance | None, turn_id: str | None) -> None:
+        """Record the accepted name an utterance carries: the turn it opened, or none."""
+        if utterance is None or utterance.wake is None:
+            return
+        wake, utterance.wake = utterance.wake, None
+        self._record_wake(wake, "no_request" if turn_id is None else "accepted", turn_id=turn_id)
+
+    def _settle_open_wakes(self) -> None:
+        """A disconnect: every accepted name still waiting on its utterance opened no turn."""
+        for utterance in self._utterances.values():
+            self._settle_wake(utterance, None)
+
+    def _record_barge(
+        self,
+        turn: _Turn,
+        *,
+        source: str,
+        verdict: str,
+        reaction_ms: int | None = None,
+        overlap_words: int = 0,
+    ) -> None:
+        """Record one barge-in verdict on `turn`; `echo_guard` names her own voice."""
+        self._submit(
+            BargeInRecord(
+                barge_id=uuid.uuid4().hex,
+                at=_wall_now(),
+                session_id=self._capture_source.session_id,
+                turn_id=turn.turn_id,
+                source=source,
+                verdict=verdict,
+                reaction_ms=reaction_ms,
+                self_interruption=verdict == "echo_guard",
+                overlap_words=overlap_words,
+            )
+        )
+
+    def _record_ignored(
+        self, utterance: _Utterance | None, verdict: BargeInVerdict, *, source: str
+    ) -> None:
+        """Record a keyword verdict that cut nothing, once per utterance and reason.
+
+        Speech with no keyword (`no_keyword`) is no barge-in, and nothing is recorded without
+        a turn in flight to name.
+        """
+        turn = self._turn
+        if verdict.keyword is None or turn is None or turn.ending or turn.held:
+            return
+        if utterance is not None:
+            if verdict.reason in utterance.barge_verdicts:
+                return
+            utterance.barge_verdicts.add(verdict.reason)
+        self._record_barge(
+            turn,
+            source=source,
+            verdict=verdict.reason,
+            overlap_words=len(_words(verdict.text)),
+        )
+
+    def _record_drop(self, drop: UtteranceDropped | None) -> None:
+        """Record an utterance that became no turn: its reason and length, never its words."""
+        if drop is None:
+            return
+        source = self._capture_source
+        self._submit(
+            UtteranceDropRecord(
+                drop_id=uuid.uuid4().hex,
+                at=_wall_now(),
+                session_id=source.session_id,
+                endpoint=source.endpoint,
+                utterance_id=drop.utterance_id,
+                reason=drop.reason,
+                gpu_state=self._gpu_state(),
+                duration_ms=drop.duration_ms,
+            )
+        )
 
     # -- Listening: engaged or dormant, and the follow-up window ------------------------------
 
@@ -2456,7 +2640,7 @@ class TurnController:
         turn opens, so its record comes first; an utterance it waited on that stays open later
         starts a turn with its own text. The message's `playback` goes to the channel rule.
         """
-        self._drop_candidates("text_input")
+        self._drop_candidates("text_input", "text_input")
         turn = self._turn
         if turn is not None and turn.held and turn.utterance_id is not None:
             await self._cancel_held(turn)
@@ -2481,11 +2665,13 @@ class TurnController:
             return
         utterance.closed = True
         drop = self._ingress.drop(utterance_id, "text_input") if self._ingress else None
+        self._record_drop(drop)
         self._send_control(
             VoiceDecisionDropped(
                 turn_id=None, reason="text_input", detail=_closing_detail(utterance, drop)
             )
         )
+        self._settle_wake(utterance, None)
         self._commit_kept_for(utterance_id)
 
     async def _on_interrupt(self, message: Interrupt) -> None:
@@ -2508,6 +2694,7 @@ class TurnController:
             )
         )
         await self._cut(turn, reason="user_interrupt")
+        self._record_barge(turn, source="control", verdict="ui")
 
     async def _on_voice_start(self, message: VoiceStart) -> None:
         """Adopt the ingress, its epoch, the policy and the settings; nothing is sent.
@@ -2546,7 +2733,7 @@ class TurnController:
         if self._pending is not None:
             pending, self._pending = self._pending, None
             self._host.refuse(pending, "voice_stop")
-        wake = self._drop_candidates(None)
+        wake = self._drop_candidates(None, "voice_stop")
         turn = self._turn
         cut = False
         if turn is not None and turn.held:
@@ -2566,6 +2753,7 @@ class TurnController:
                 )
             )
             await self._cut(turn, reason="voice_stop")
+            self._record_barge(turn, source="control", verdict="voice_stop")
         if wake is not None and not cut:
             self._restore(wake)
         self._close_window()
@@ -2583,6 +2771,7 @@ class TurnController:
         if ingress is None:
             return
         drop = ingress.close()
+        self._record_drop(drop)
         self._ingress = None
         self._epoch = None
         self._policy = None
@@ -2599,6 +2788,7 @@ class TurnController:
                     turn_id=None, reason="voice_stop", detail=_closing_detail(utterance, drop)
                 )
             )
+            self._settle_wake(utterance, None)
             self._commit_kept_for(utterance.utterance_id)
 
     async def _on_reconfigure(self, message: Reconfigure) -> None:
@@ -2648,7 +2838,7 @@ class TurnController:
         start = self._host.apply(request, seed)
         if start is None:
             return
-        ingress.close()
+        self._record_drop(ingress.close())
         self._utterances.clear()
         self._adopt(start)
 
@@ -2664,6 +2854,7 @@ class TurnController:
         self._muted = message.active
         wake = self._candidate
         if message.active and wake is not None:
+            self._record_wake(wake, "muted")
             self._abandon(wake, restore=True)
 
     async def _on_wake(self, message: Wake) -> None:
@@ -2680,7 +2871,20 @@ class TurnController:
         """
         if self._ingress is None:
             return
+        arrival = round(message.arrival)
+        wake = _Wake(
+            source="endpoint",
+            score=message.score,
+            arrival_ms=arrival,
+            name_end_ms=arrival,
+            turn_id=self._turn_id_now(),
+            cutoff=message.score,
+            at=_wall_now(),
+            keyword=message.keyword,
+            during_own_speech=self._playback_live(),
+        )
         if self._muted:
+            self._record_wake(wake, "muted")
             self._send_control(
                 VoiceDecisionDropped(
                     turn_id=None,
@@ -2695,19 +2899,13 @@ class TurnController:
                 )
             )
             return
-        arrival = round(message.arrival)
-        wake = _Wake(
-            source="endpoint",
-            score=message.score,
-            arrival_ms=arrival,
-            name_end_ms=arrival,
-            turn_id=self._turn_id_now(),
-            cutoff=message.score,
-        )
         if message.backlog_ms < self._wake.endpoint_min_backlog_ms:
             self._send_wake_rejected(wake, "no_backlog")
             return
-        if self._candidate is not None or not self._screen_self_speech(wake):
+        if self._candidate is not None:
+            self._record_wake(wake, "ignored")
+            return
+        if not self._screen_self_speech(wake):
             return
         if not self._can_verify(wake):
             return
@@ -2772,9 +2970,10 @@ class TurnController:
         if verdict is None:
             return
         if verdict.action == "interrupt":
-            await self._barge_in(verdict, None, None)
+            await self._barge_in(verdict, None, None, arrived_ms=now)
         else:
             self._send_ignored(turn.turn_id, verdict, None)
+            self._record_ignored(None, verdict, source="endpoint")
 
     async def _on_playback_progress(self, message: PlaybackProgress) -> None:
         turn = self._current(message.turn_id)
@@ -2807,7 +3006,8 @@ class TurnController:
         self._closed = True
         self._pending = None  # a disconnect drops a pending reconfigure with no answer
         self._close_window()
-        self._drop_candidates(None)  # settled, with nothing sent and no lever pulled
+        self._drop_candidates(None, "disconnect")  # settled, with nothing sent, no lever pulled
+        self._settle_open_wakes()
         turn = self._turn
         if turn is not None and not turn.ending:
             await self._cut(turn, reason="disconnect", notify=False)
@@ -2877,6 +3077,7 @@ class TurnController:
             from_utterance=event.utterance_id,
         )
         self._take_wake_timings(event.utterance_id)
+        self._settle_wake(self._utterances.get(event.utterance_id), turn_id)
 
     def _open_turn(
         self,
@@ -3486,13 +3687,24 @@ class TurnController:
         self._finish(turn)
 
     async def _barge_in(
-        self, verdict: BargeInVerdict, utterance_id: str | None, heard_at_ms: int | None
+        self,
+        verdict: BargeInVerdict,
+        utterance_id: str | None,
+        heard_at_ms: int | None,
+        *,
+        arrived_ms: int | None = None,
     ) -> None:
         """Cut the turn for a policy's `interrupt` verdict.
 
         A transcript's verdict names its utterance, and that `barge_in` publishes it (v5
         :421-424): from then on it is an ordinary utterance, whose turn text, when it ends, is
         what follows the keyword.
+
+        Its `BargeInRecord` carries the reaction. A transcript's runs from `keyword_heard` to
+        `playback_stopped`, the stamp `judge_over_budget` reads. An endpoint report, which has
+        no transcript, gives `arrived_ms`, when the controller took it, and its reaction runs
+        from there to the playback-stop send, `playback_stopped` less the fade. A turn with no
+        playback to stop has no reaction.
         """
         turn = self._turn
         if turn is None or turn.ending:
@@ -3513,6 +3725,19 @@ class TurnController:
         if heard_at_ms is not None:
             turn.marks["keyword_heard"] = heard_at_ms
         await self._cut(turn, reason="barge_in")
+        stopped = turn.marks.get("playback_stopped")
+        reaction: int | None = None
+        if stopped is not None and arrived_ms is not None:
+            reaction = max(stopped - self._playback_config.fade_ms - arrived_ms, 0)
+        elif stopped is not None and heard_at_ms is not None:
+            reaction = max(stopped - heard_at_ms, 0)
+        self._record_barge(
+            turn,
+            source="endpoint" if arrived_ms is not None else "server",
+            verdict=verdict.reason,
+            reaction_ms=reaction,
+            overlap_words=len(_words(verdict.text)),
+        )
 
     # -- "Stop" while an alarm rings (D8) ------------------------------------------------------
 

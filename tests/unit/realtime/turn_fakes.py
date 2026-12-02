@@ -90,11 +90,15 @@ from backend.realtime.turn import (
 )
 from backend.telemetry.records import (
     TURN_OUTCOMES,
+    WAKE_SPOTTERS,
+    BargeInRecord,
     SessionClosed,
     SessionOpened,
     TelemetryRecord,
     ToolOutcome,
     TurnRecord,
+    UtteranceDropRecord,
+    WakeRecord,
 )
 from backend.telemetry.writer import TelemetryUnavailableError
 from tests.fakes.speech import FakeSynthesizer, ScriptedWakeVerifier
@@ -422,6 +426,8 @@ class RecordingIngress:
         self.emitted = 0
         self.holding = False
         self.close_result: UtteranceDropped | None = None
+        self.drop_text: str | None = None
+        self.returns_drops = False
         self.first_pos: dict[str, int] = {}
 
     def _next_seq(self) -> int:
@@ -452,8 +458,25 @@ class RecordingIngress:
         self.calls.append(("expect_endpoint_wake", args, kwargs))
 
     def drop(self, utterance_id: str, reason: str) -> UtteranceDropped | None:
+        """None, as for an id ingress no longer holds; with `returns_drops`, the drop it returns.
+
+        A returned drop carries `drop_text` as its transcript and the last emitted `event_seq`,
+        as the real lever's does, so nothing counts as emitted.
+        """
         self.calls.append(("drop", utterance_id, reason))
-        return None
+        if not self.returns_drops:
+            return None
+        return UtteranceDropped(
+            epoch=self.epoch,
+            event_seq=self.emitted,
+            utterance_id=utterance_id,
+            first_pos=self._pos(utterance_id),
+            reason=reason,  # type: ignore[arg-type]
+            text=self.drop_text,
+            duration_ms=300,
+            no_speech_prob=None,
+            avg_logprob=None,
+        )
 
     def close(self) -> UtteranceDropped | None:
         self.calls.append(("close",))
@@ -747,7 +770,14 @@ def _check_fields(record: object) -> None:
 def check_record(record: object) -> None:
     """Raise `AssertionError` unless `record` is a well-formed telemetry record."""
     assert isinstance(
-        record, SessionOpened | SessionClosed | TurnRecord | ToolOutcome
+        record,
+        SessionOpened
+        | SessionClosed
+        | TurnRecord
+        | ToolOutcome
+        | WakeRecord
+        | BargeInRecord
+        | UtteranceDropRecord,
     ), f"unexpected record {type(record).__name__}"
     _check_fields(record)
     if isinstance(record, SessionOpened):
@@ -773,6 +803,25 @@ def check_record(record: object) -> None:
         assert record.status, record
         if record.data_json is not None:
             json.loads(record.data_json)
+    elif isinstance(record, WakeRecord):
+        _check_time(record.at)
+        assert record.wake_id and record.outcome, record
+        assert record.spotter in WAKE_SPOTTERS, record.spotter
+        # Only an accepted name has a screen time; only one that opened a turn names it.
+        settled = record.outcome in ("accepted", "no_request")
+        assert (record.wake_screen_ms is not None) == settled, record
+        assert (record.turn_id is not None) == (record.outcome == "accepted"), record
+        assert record.wake_screen_ms is None or record.wake_screen_ms >= 0, record
+    elif isinstance(record, BargeInRecord):
+        _check_time(record.at)
+        assert record.barge_id and record.turn_id and record.source and record.verdict, record
+        assert record.reaction_ms is None or record.reaction_ms >= 0, record
+        assert record.self_interruption == (record.verdict == "echo_guard"), record
+        assert record.overlap_words >= 0, record
+    elif isinstance(record, UtteranceDropRecord):
+        _check_time(record.at)
+        assert record.drop_id and record.reason and record.gpu_state, record
+        assert record.duration_ms is None or record.duration_ms >= 0, record
 
 
 class RecordingTelemetrySink:
