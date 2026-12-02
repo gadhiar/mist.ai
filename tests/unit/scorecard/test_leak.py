@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from backend.scorecard.leak import ENGINE_SPEECH, LeakHit, leak_hits, spoken_text
+from backend.sentence_detector import find_clause_boundary
 
 TOOL_NAMES = ("lights.power", "lights.adjust", "music.play", "music.control", "music.volume")
 POCKET = "pocket-clone"
@@ -37,6 +38,13 @@ def _rules(hits: tuple[LeakHit, ...]) -> set[tuple[str, str]]:
         pytest.param("def greet(name):\n    return name", "code", "def", id="def"),
         pytest.param("Map it with x => x + 1 and go.", "code", "arrow", id="arrow"),
         pytest.param("Then print(total);", "code", "statement", id="statement-semicolon"),
+        pytest.param("Set x = 1; then go.", "code", "statement", id="statement-assignment"),
+        pytest.param("Call foo(); now.", "code", "statement", id="statement-call"),
+        pytest.param("return x;", "code", "statement", id="statement-return"),
+        pytest.param("It ends:\nreturn x;", "code", "statement", id="statement-return-line"),
+        pytest.param("Write let y = 2; first.", "code", "statement", id="statement-let"),
+        pytest.param("Use const limit = 5;", "code", "statement", id="statement-const"),
+        pytest.param("Add if (a) { count += 1; } here.", "code", "statement", id="statement-block"),
         pytest.param("<tool_call>lights</tool_call>", "tool_syntax", "tool_tag", id="tool-tag"),
         pytest.param(
             '{"name": "lights.power", "arguments": {"target": "kitchen"}}',
@@ -112,6 +120,34 @@ def test_there_are_forty_negative_fixtures() -> None:
 @pytest.mark.parametrize("text", NEGATIVES)
 def test_plain_spoken_replies_pass(text: str, engine: str) -> None:
     assert leak_hits(text, engine=engine, tool_names=TOOL_NAMES) == ()
+
+
+PROSE_SEMICOLONS = [
+    "The answer is simple, it is clear; we can go now.",
+    "Paris is lovely in spring; the crowds are smaller.",
+    "I set it for 7:30; you can change it later.",
+    "Let me see; the train leaves at 8.",
+    "I will return tomorrow; see you then.",
+    "Hmm, let me think; it is about 40 minutes away.",
+]
+
+
+@pytest.mark.parametrize("engine", [POCKET, RAW_ENGINE])
+@pytest.mark.parametrize("text", PROSE_SEMICOLONS)
+def test_prose_clauses_joined_by_a_semicolon_pass(text: str, engine: str) -> None:
+    assert leak_hits(text, engine=engine, tool_names=TOOL_NAMES) == ()
+
+
+@pytest.mark.parametrize("engine", [POCKET, RAW_ENGINE])
+@pytest.mark.parametrize("text", PROSE_SEMICOLONS)
+def test_first_segment_cut_at_a_semicolon_passes(text: str, engine: str) -> None:
+    # The first TTS segment is cut at a clause boundary, so a played segment can end in `;`.
+    cut = find_clause_boundary(text, min_chars=text.index(";"))
+    assert cut is not None
+    segment = text[:cut]
+    assert segment.endswith(";")
+
+    assert leak_hits(segment, engine=engine, tool_names=TOOL_NAMES) == ()
 
 
 def test_emphasis_is_stripped_under_pocket_tts() -> None:

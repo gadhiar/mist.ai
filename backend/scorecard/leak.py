@@ -60,7 +60,25 @@ _RULES_AFTER_NAMES = (
     _Rule("planning", "step_number", re.compile(r"\bstep[ \t]*\d+\b", _CI)),
     _Rule("code", "def", re.compile(r"\bdef[ \t]+\w+[ \t]*\(")),
     _Rule("code", "arrow", re.compile(r"=>")),
-    _Rule("code", "statement", re.compile(r"[\w)\]\"'][ \t]*;[ \t]*$", _ML)),
+    # A code statement ending in `;`, never a bare `;`: the first TTS segment is cut at a clause
+    # boundary (`sentence_detector.find_clause_boundary`), so a played prose clause can end in one.
+    _Rule(
+        "code",
+        "statement",
+        re.compile(
+            # an assignment, `x = 1;` or `count += 1;`
+            r"(?<![\w.])[A-Za-z_][\w.]*(?:\[[^\]\n]*\])?[ \t]*[-+*/%]?=[ \t]*[^=\s;][^;\n]*;"
+            # a call, `foo();`
+            r"|(?<![\w.])[A-Za-z_][\w.]*\([^()\n]*\)[ \t]*;"
+            # `return` opening a statement, so "I will return tomorrow;" is prose
+            r"|(?:^|(?<=[;{}]))[ \t]*return\b[^;\n]*;"
+            # a declaration, `let y = 2;`, so "let me see;" is prose
+            r"|\b(?:let|const|var)[ \t]+[A-Za-z_]\w*[ \t]*[=;][^;\n]*;"
+            # a `;` inside braces
+            r"|\{[^{}]*;[^{}]*\}",
+            _ML,
+        ),
+    ),
     _Rule("code", "braces", re.compile(r"\{[^{}]*\}|[{}]")),
     _Rule("markdown", "link", re.compile(r"\[[^\[\]\n]*\]\([^()\s]*\)")),
     _Rule("markdown", "backticks", re.compile(r"`[^`\n]*`|`+")),
