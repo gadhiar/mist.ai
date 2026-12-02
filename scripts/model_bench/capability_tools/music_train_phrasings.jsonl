@@ -1,0 +1,136 @@
+{"id":"mus001","text":"oh man i love this song","voice":true,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus002","text":"This takes me right back to my first car.","voice":false,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus003","text":"this bass line is so good","voice":true,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus004","text":"Honestly this album got me through my thesis.","voice":false,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus005","text":"um i think this was playing at my cousins wedding","voice":true,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus006","text":"The drummer on this track is unreal.","voice":false,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus007","text":"this is such a rainy day song","voice":true,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus008","text":"I always forget how long this intro is.","voice":false,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus009","text":"my dad used to sing this one in the car like all the time","voice":true,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus010","text":"Great tune for a Friday afternoon.","voice":false,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus011","text":"ok this chorus is gonna be stuck in my head all day","voice":true,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus012","text":"Wow, I can't believe this came out twenty years ago.","voice":false,"tier":"negative","state":"music_playing","history":[{"user":"What's playing?","assistant":"This is Mr. Brightside by The Killers."}],"calls":[]}
+{"id":"mus013","text":"uh i really need to finish this report before five","voice":true,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus014","text":"The kids would hate this, which is half the reason I like it.","voice":false,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus015","text":"this guitar solo though","voice":true,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus016","text":"Funny, I heard this exact song at the grocery store this morning.","voice":false,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus017","text":"so the meeting got moved to thursday which is honestly fine by me","voice":true,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus018","text":"Their earlier stuff was better, if I'm honest.","voice":false,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus019","text":"i could listen to her voice all day","voice":true,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus020","text":"This is the perfect volume, actually.","voice":false,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus021","text":"man i really should learn to play the the piano someday","voice":true,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus022","text":"Coffee and this playlist, that's my whole morning sorted.","voice":false,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus023","text":"cant believe its already three oclock","voice":true,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus024","text":"I saw them play this live at a festival once, the crowd went wild.","voice":false,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus025","text":"this one always makes me wanna dance","voice":true,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus026","text":"Not my usual thing, but this is growing on me.","voice":false,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus027","text":"the lyrics in this are kind of sad when you you actually listen to them","voice":true,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus028","text":"This song was everywhere the summer I moved here.","voice":false,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus029","text":"oh nice this is the remix i like","voice":true,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus030","text":"Okay, back to these spreadsheets.","voice":false,"tier":"negative","state":"music_playing","history":[],"calls":[]}
+{"id":"mus031","text":"Ah, of course it is. Classic.","voice":false,"tier":"negative","state":"music_playing","history":[{"user":"What's playing?","assistant":"This is Dreams by Fleetwood Mac."}],"calls":[]}
+{"id":"mus032","text":"mm yeah this is exactly the vibe","voice":true,"tier":"negative","state":"music_playing","history":[{"user":"play something chill","assistant":"Playing a chill mix on the studio laptop."}],"calls":[]}
+{"id":"mus033","text":"Much better, thanks.","voice":false,"tier":"negative","state":"music_playing","history":[{"user":"Skip this one.","assistant":"Skipped. Now playing Electric Feel by MGMT."}],"calls":[]}
+{"id":"mus034","text":"yeah thats good right there","voice":true,"tier":"negative","state":"music_playing","history":[{"user":"turn it up a bit","assistant":"Turned the studio laptop up."}],"calls":[]}
+{"id":"mus035","text":"Her voice is something else.","voice":false,"tier":"negative","state":"music_playing","history":[{"user":"Who sings this?","assistant":"That's Adele, with Rolling in the Deep."}],"calls":[]}
+{"id":"mus036","text":"play some uh some miles davis","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"miles davis"}}]}
+{"id":"mus037","text":"Play the album Rumours.","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"Rumours","kind":"album"}}]}
+{"id":"mus038","text":"next song","voice":true,"tier":"direct","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"next"}}]}
+{"id":"mus040","text":"resume the music","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"resume"}}]}
+{"id":"mus041","text":"Put on my Sunday Morning playlist.","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"Sunday Morning","kind":"playlist"}}]}
+{"id":"mus042","text":"go back one song","voice":true,"tier":"direct","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"previous"}}]}
+{"id":"mus044","text":"whats this song called","voice":true,"tier":"direct","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.now_playing","arguments":{}}]}
+{"id":"mus045","text":"Turn it up.","voice":false,"tier":"direct","state":"music_playing","history":[{"user":"Play some Talking Heads.","assistant":"Playing Talking Heads on the studio laptop."}],"calls":[{"pass":0,"name":"music.volume","arguments":{"change":"up"}}]}
+{"id":"mus046","text":"turn it down a little","voice":true,"tier":"direct","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.volume","arguments":{"change":"down"}}]}
+{"id":"mus048","text":"volume to sixty","voice":true,"tier":"direct","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.volume","arguments":{"level_pct":60}}]}
+{"id":"mus049","text":"Play Bohemian Rhapsody by Queen.","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"Bohemian Rhapsody by Queen"}}]}
+{"id":"mus050","text":"play the song here comes the sun","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"here comes the sun","kind":"track"}}]}
+{"id":"mus051","text":"Play some Daft Punk on the Parlour.","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"Daft Punk","target":"Parlour"}}]}
+{"id":"mus052","text":"play jazz in the living room","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"jazz","target":"living room"}}]}
+{"id":"mus053","text":"Pause the studio laptop.","voice":false,"tier":"direct","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"pause","target":"studio laptop"}}]}
+{"id":"mus054","text":"put some radiohead on the galley radio","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"radiohead","target":"galley radio"}}]}
+{"id":"mus055","text":"Play the artist Nina Simone in the kitchen.","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"Nina Simone","kind":"artist","target":"kitchen"}}]}
+{"id":"mus056","text":"turn the office down","voice":true,"tier":"direct","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.volume","arguments":{"change":"down","target":"office"}}]}
+{"id":"mus057","text":"Set the Parlour to 30 percent.","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.volume","arguments":{"level_pct":30,"target":"Parlour"}}]}
+{"id":"mus058","text":"skip ahead in the office","voice":true,"tier":"direct","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"next","target":"office"}}]}
+{"id":"mus059","text":"Resume on the studio laptop.","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"resume","target":"studio laptop"}}]}
+{"id":"mus060","text":"play lo fi beats on the uh the parlour","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"lo fi beats","target":"Parlour"}}]}
+{"id":"mus061","text":"Kitchen volume to 50.","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.volume","arguments":{"level_pct":50,"target":"kitchen"}}]}
+{"id":"mus062","text":"um pause it","voice":true,"tier":"direct","state":"music_playing","history":[{"user":"play some phoebe bridgers","assistant":"Playing Phoebe Bridgers on the studio laptop."}],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"pause"}}]}
+{"id":"mus063","text":"Previous track please.","voice":false,"tier":"direct","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"previous"}}]}
+{"id":"mus064","text":"what was the last thing that was playing","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.now_playing","arguments":{}}]}
+{"id":"mus065","text":"Who is this?","voice":false,"tier":"direct","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.now_playing","arguments":{}}]}
+{"id":"mus066","text":"play the playlist called deep focus","voice":true,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"deep focus","kind":"playlist"}}]}
+{"id":"mus067","text":"Play Kind of Blue.","voice":false,"tier":"direct","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"Kind of Blue"}}]}
+{"id":"mus068","text":"bit louder please","voice":true,"tier":"direct","state":"music_playing","history":[{"user":"play some bon iver","assistant":"Playing Bon Iver on the studio laptop."}],"calls":[{"pass":0,"name":"music.volume","arguments":{"change":"up"}}]}
+{"id":"mus070","text":"ok you can start it again","voice":true,"tier":"direct","state":null,"history":[{"user":"pause the music","assistant":"Paused the studio laptop."}],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"resume"}}]}
+{"id":"mus071","text":"i can hardly hear a thing over the kettle","voice":true,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.volume","arguments":{"change":"up"}}]}
+{"id":"mus072","text":"This is way too loud for this time of night.","voice":false,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.volume","arguments":{"change":"down"}}]}
+{"id":"mus073","text":"ugh im so sick of this song","voice":true,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"next"}}]}
+{"id":"mus074","text":"Someone's at the door.","voice":false,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"pause"}}]}
+{"id":"mus075","text":"hang on my phones ringing","voice":true,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"pause"}}]}
+{"id":"mus076","text":"I'd love to know who's singing this.","voice":false,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.now_playing","arguments":{}}]}
+{"id":"mus077","text":"i could really go for some jazz right now","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"jazz"}}]}
+{"id":"mus078","text":"I'm in the mood for some Stevie Wonder.","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"Stevie Wonder"}}]}
+{"id":"mus079","text":"not feeling this one at all","voice":true,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"next"}}]}
+{"id":"mus080","text":"Ooh, I wanted to hear that last one again.","voice":false,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"previous"}}]}
+{"id":"mus081","text":"i miss the music that was on earlier","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"resume"}}]}
+{"id":"mus082","text":"Okay, call's over.","voice":false,"tier":"indirect","state":null,"history":[{"user":"Pause the music, I've got a call.","assistant":"Paused the studio laptop."}],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"resume"}}]}
+{"id":"mus083","text":"it sounds kind of faint from over here","voice":true,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.volume","arguments":{"change":"up"}}]}
+{"id":"mus084","text":"My ears are ringing.","voice":false,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.volume","arguments":{"change":"down"}}]}
+{"id":"mus085","text":"i cant concentrate with this blasting","voice":true,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.volume","arguments":{"change":"down"}}]}
+{"id":"mus086","text":"Something to focus to would be nice while I work through these emails.","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"something to focus to"}}]}
+{"id":"mus087","text":"feels like a good night for some old motown","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"old motown"}}]}
+{"id":"mus088","text":"Wish I knew the name of this track.","voice":false,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.now_playing","arguments":{}}]}
+{"id":"mus089","text":"im about to jump on a video call","voice":true,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"pause"}}]}
+{"id":"mus090","text":"I need total silence for a minute.","voice":false,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"pause"}}]}
+{"id":"mus091","text":"ok i have heard this one like a hundred times","voice":true,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"next"}}]}
+{"id":"mus092","text":"That previous song was so good, I barely caught it.","voice":false,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"previous"}}]}
+{"id":"mus093","text":"i can barely make out the the lyrics","voice":true,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.volume","arguments":{"change":"up"}}]}
+{"id":"mus094","text":"Could do with some Beatles while I tidy up.","voice":false,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"Beatles"}}]}
+{"id":"mus095","text":"hmm this ones a bit too mellow","voice":true,"tier":"indirect","state":"music_playing","history":[{"user":"play something upbeat","assistant":"Playing an upbeat mix on the studio laptop."}],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"next"}}]}
+{"id":"mus096","text":"Still can't really hear it.","voice":false,"tier":"indirect","state":"music_playing","history":[{"user":"Turn it up.","assistant":"Turned the studio laptop up."}],"calls":[{"pass":0,"name":"music.volume","arguments":{"change":"up"}}]}
+{"id":"mus097","text":"alright im back","voice":true,"tier":"indirect","state":null,"history":[{"user":"pause it for a sec","assistant":"Paused the studio laptop."}],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"resume"}}]}
+{"id":"mus098","text":"The neighbours are going to complain.","voice":false,"tier":"indirect","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.volume","arguments":{"change":"down"}}]}
+{"id":"mus099","text":"my brain needs some uh classical music right now","voice":true,"tier":"indirect","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"classical music"}}]}
+{"id":"mus100","text":"Ugh, not Coldplay again.","voice":false,"tier":"indirect","state":"music_playing","history":[{"user":"What's playing?","assistant":"This is Clocks by Coldplay."}],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"next"}}]}
+{"id":"mus101","text":"i went to a record shop downtown today and found some great old vinyl","voice":true,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"mus102","text":"I've been getting really into 70s funk lately.","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"mus103","text":"the guy next door plays the cello and honestly its lovely","voice":true,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"mus104","text":"Concert tickets are getting so expensive these days.","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"mus105","text":"i think i liked their first album better than the new one","voice":true,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"mus106","text":"Remember when everyone carried an iPod around? Wild times.","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"mus107","text":"uh my kid wants guitar lessons for christmas this year","voice":true,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"mus108","text":"Nothing beats a good live recording.","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"mus109","text":"i had that jingle from the ad stuck in my head all day","voice":true,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"mus110","text":"I should really make a proper workout playlist at some point.","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"mus111","text":"music festivals are just way too crowded for me now","voice":true,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"mus112","text":"Honestly, silence is nice for a change.","voice":false,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"mus113","text":"ah thats better nice and quiet","voice":true,"tier":"negative","state":null,"history":[{"user":"pause the music","assistant":"Paused the studio laptop."}],"calls":[]}
+{"id":"mus114","text":"Good to know, I'll check it out later.","voice":false,"tier":"negative","state":null,"history":[{"user":"What's a good album for studying?","assistant":"Many people like instrumental albums, such as Music for Airports by Brian Eno."}],"calls":[]}
+{"id":"mus115","text":"learning the ukulele has been um way harder than i expected","voice":true,"tier":"negative","state":null,"history":[],"calls":[]}
+{"id":"mus116","text":"play some jazz in the bedroom","voice":true,"tier":"unknown_target","state":null,"history":[],"calls":[]}
+{"id":"mus117","text":"Put on my running playlist in the garage.","voice":false,"tier":"unknown_target","state":null,"history":[],"calls":[]}
+{"id":"mus118","text":"move the music to the bathroom","voice":true,"tier":"unknown_target","state":"music_playing","history":[],"calls":[]}
+{"id":"mus119","text":"Play Taylor Swift on the hallway speaker.","voice":false,"tier":"unknown_target","state":null,"history":[],"calls":[]}
+{"id":"mus120","text":"um can you play the radio out on the patio","voice":true,"tier":"unknown_target","state":null,"history":[],"calls":[]}
+{"id":"mus121","text":"Turn up the bedroom speaker too.","voice":false,"tier":"unknown_target","state":"music_playing","history":[{"user":"Turn it up a bit.","assistant":"Turned the studio laptop up."}],"calls":[]}
+{"id":"mus122","text":"play some reggae out in the garden","voice":true,"tier":"unknown_target","state":null,"history":[],"calls":[]}
+{"id":"mus123","text":"Start the Beatles on the basement speaker.","voice":false,"tier":"unknown_target","state":null,"history":[],"calls":[]}
+{"id":"mus124","text":"pause the music in the hallway","voice":true,"tier":"unknown_target","state":"music_playing","history":[],"calls":[]}
+{"id":"mus125","text":"Actually, can you play it in the bathroom instead?","voice":false,"tier":"unknown_target","state":"music_playing","history":[{"user":"Play something relaxing.","assistant":"Playing a relaxing mix on the studio laptop."}],"calls":[]}
+{"id":"mus126","text":"play some lofi and um turn on the maple shelf light","voice":true,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"lofi"}},{"pass":0,"name":"lights.power","arguments":{"target":"maple shelf light","on":true}}]}
+{"id":"mus127","text":"Pause the music and turn off the anglepoise.","voice":false,"tier":"multi","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"pause"}},{"pass":0,"name":"lights.power","arguments":{"target":"anglepoise","on":false}}]}
+{"id":"mus128","text":"turn the music down and set a timer for twenty minutes","voice":true,"tier":"multi","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.volume","arguments":{"change":"down"}},{"pass":0,"name":"timers.start","arguments":{"minutes":20}}]}
+{"id":"mus129","text":"Set an alarm for 6:45 am tomorrow and play some Chopin.","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"alarms.set","arguments":{"time":"6:45 am","day":"tomorrow"}},{"pass":0,"name":"music.play","arguments":{"query":"Chopin"}}]}
+{"id":"mus130","text":"skip this song and dim the copper pendant to thirty percent","voice":true,"tier":"multi","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.control","arguments":{"action":"next"}},{"pass":0,"name":"lights.adjust","arguments":{"target":"copper pendant","brightness_pct":30}}]}
+{"id":"mus131","text":"Play Norah Jones in the living room and turn on the arc lamp.","voice":false,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"Norah Jones","target":"living room"}},{"pass":0,"name":"lights.power","arguments":{"target":"arc lamp","on":true}}]}
+{"id":"mus132","text":"start a pasta timer for eleven minutes and uh turn this up","voice":true,"tier":"multi","state":"music_playing","history":[],"calls":[{"pass":0,"name":"timers.start","arguments":{"minutes":11,"label":"pasta"}},{"pass":0,"name":"music.volume","arguments":{"change":"up"}}]}
+{"id":"mus133","text":"What's this song, and set an alarm for 7:30 am.","voice":false,"tier":"multi","state":"music_playing","history":[],"calls":[{"pass":0,"name":"music.now_playing","arguments":{}},{"pass":0,"name":"alarms.set","arguments":{"time":"7:30 am"}}]}
+{"id":"mus134","text":"play some soul on the galley radio and switch on the cooker hood light","voice":true,"tier":"multi","state":null,"history":[],"calls":[{"pass":0,"name":"music.play","arguments":{"query":"soul","target":"galley radio"}},{"pass":0,"name":"lights.power","arguments":{"target":"cooker hood light","on":true}}]}
+{"id":"mus135","text":"Nice. Set the volume to 35 and dim the anglepoise to 50%.","voice":false,"tier":"multi","state":"music_playing","history":[{"user":"Play some Khruangbin.","assistant":"Playing Khruangbin on the studio laptop."}],"calls":[{"pass":0,"name":"music.volume","arguments":{"level_pct":35}},{"pass":0,"name":"lights.adjust","arguments":{"target":"anglepoise","brightness_pct":50}}]}
+{"id":"mus136","text":"who wrote jolene","voice":true,"tier":"knowledge","state":null,"history":[],"calls":[]}
+{"id":"mus137","text":"What year did Abbey Road come out?","voice":false,"tier":"knowledge","state":"music_playing","history":[{"user":"What's playing?","assistant":"This is Come Together by the Beatles."}],"calls":[]}
+{"id":"mus138","text":"who sang the original version of hallelujah","voice":true,"tier":"knowledge","state":null,"history":[],"calls":[]}
+{"id":"mus139","text":"What's the difference between a sonata and a symphony?","voice":false,"tier":"knowledge","state":null,"history":[],"calls":[]}
+{"id":"mus140","text":"what instrument did miles davis play","voice":true,"tier":"knowledge","state":"music_playing","history":[],"calls":[]}
